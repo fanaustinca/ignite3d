@@ -145,6 +145,39 @@ export function chooseScrew(grip: number, threadedEnd: boolean, tappedDepth: num
  */
 const tappedLayerStart = (layers: StackLayer[]) => layers.find((l) => l.tapped)?.start;
 
+/**
+ * Two threaded holes face to face (a standoff end on a tapped hub, two tapped blocks): a screw runs in from the far
+ * face of the thinner one, threads all the way through it and on into the other — it holds (that's how it's done on
+ * the real robot), it just doesn't clamp like a clearance hole + nut.
+ */
+function threadedPair(a: WorldSnap, b: WorldSnap, onAxis: WorldSnap[], opts: FastenOptions): FastenPlan | FastenFail {
+  const [thin, thick] = (a.snap.depth ?? 0) <= (b.snap.depth ?? 0) ? [a, b] : [b, a];
+  const outer = onAxis.find((s) => s.instanceId === thin.instanceId && s.snap.holeId === thin.snap.holeId && s !== thin && s.normal.dot(thin.normal) < -0.99);
+  const dThin = thin.snap.depth ?? 0;
+  if (!outer || dThin <= 0)
+    return { ok: false, reason: 'Both holes here are threaded and neither goes all the way through, so no screw can reach — put a part with a clearance hole between them, or use an M4 threaded rod (2808).' };
+  const dir = outer.normal.clone().negate();
+  const gap = Math.max(0, thin.pos.clone().sub(outer.pos).dot(dir) - dThin);
+  const grip = dThin + gap;
+  const pick = chooseScrew(grip, true, thick.snap.depth ?? 0, opts);
+  if (!pick) return { ok: false, reason: `The threaded hole is ${dThin.toFixed(1)} mm long — too long to screw through with the M4 screws in the catalogue.` };
+  const head = outer.pos.clone();
+  return {
+    ok: true,
+    layers: [
+      { instanceId: thin.instanceId, sku: thin.sku, start: 0, depth: dThin, tapped: false },
+      { instanceId: thick.instanceId, sku: thick.sku, start: grip, depth: thick.snap.depth ?? 0, tapped: true },
+    ],
+    grip,
+    threadedEnd: true,
+    screwLength: pick.length,
+    screw: { position: toVec3(head), quaternion: toQuat(new Quaternion().setFromUnitVectors(new Vector3(0, -1, 0), dir)) },
+    head,
+    dir,
+    warning: 'Screwed through a threaded hole into another threaded part',
+  };
+}
+
 export function planFasten(clicked: WorldSnap, all: WorldSnap[], opts: FastenOptions = {}, _depth = 0): FastenPlan | FastenFail {
   if (_depth > 3) return { ok: false, reason: 'Could not resolve the joint direction.' };
   if (!FASTENABLE.has(clicked.snap.type) || clicked.snap.male) return { ok: false, reason: 'Pick an M4 hole to fasten.' };
@@ -169,8 +202,7 @@ export function planFasten(clicked: WorldSnap, all: WorldSnap[], opts: FastenOpt
     const facing = exits.filter((s) => s.instanceId !== clicked.instanceId && Math.abs(tOf(s)) < FACE_TOL && !s.snap.tapped);
     if (!facing.length) {
       const threadedToo = exits.find((s) => s.instanceId !== clicked.instanceId && Math.abs(tOf(s)) < FACE_TOL && s.snap.tapped);
-      if (threadedToo)
-        return { ok: false, reason: 'Both holes here are threaded (e.g. a standoff end on a tapped hub) — a screw can’t clamp two threaded parts. Put a part with a clearance hole between them, or join them with an M4 threaded rod (2808).' };
+      if (threadedToo) return threadedPair(clicked, threadedToo, onAxis, opts);
       return { ok: false, reason: 'That threaded hole has no part bolted over it yet.' };
     }
     // restart from the outer face of the clearance part covering it

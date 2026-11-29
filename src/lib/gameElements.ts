@@ -18,7 +18,7 @@ export const GAME_ELEMENT_PARTS: CatalogPart[] = GAME_ELEMENTS.map((g) => {
     name: g.name,
     category: 'Game Elements',
     series: g.short,
-    massGrams: g.kind === 'pollen' ? 28 : 45,
+    massGrams: g.kind === 'pollen' ? 25 : 45,
     priceUsd: 0,
     snapPoints: [],
     dimensions: [2 * r, 2 * r, 2 * r],

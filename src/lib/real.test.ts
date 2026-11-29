@@ -232,15 +232,25 @@ describe.skipIf(!real)('Smart Fasten: parts drawn touching but not exactly snapp
       expect(plan.grip).toBeLessThan(3.5);
     }
   });
-  it('two threaded parts face to face: says why a screw can’t join them', () => {
+  it('two threaded parts face to face: the screw threads through the thinner one into the other (as on the real robot)', () => {
+    // a 6 mm REX threaded spacer stood on the end of a 48 mm REX standoff
     const A = standoff(0, 'A');
-    // a second standoff end to end on the first one's top (threaded) end
     const top = worldSnaps(A, cat[SO]).filter((s) => s.snap.type === 'm4_hole' && s.snap.tapped).sort((a, b) => b.pos.y - a.pos.y)[0];
-    const m = mateTransform(end, { pos: top.pos, normal: top.normal, up: new Vector3(1, 0, 0) });
-    const B = inst('B', SO, m.position, m.quaternion);
-    const bEnd = worldSnaps(B, cat[SO]).filter((s) => s.snap.type === 'm4_hole' && s.snap.tapped).sort((a, b) => a.pos.y - b.pos.y)[0];
-    const plan = planFastenAt([A, B], cat, 'B', bEnd.snap.id);
-    expect(plan.ok).toBe(false);
-    expect('reason' in plan && plan.reason).toMatch(/Both holes here are threaded/);
+    const T = '1516-4008-0060';
+    const tEnd = cat[T].snapPoints.filter((s) => s.type === 'm4_hole' && s.tapped).sort((a, b) => a.position[1] - b.position[1])[0];
+    const m = mateTransform(tEnd, { pos: top.pos, normal: top.normal, up: new Vector3(1, 0, 0) });
+    const B = inst('B', T, m.position, m.quaternion);
+    const bEnd = worldSnaps(B, cat[T]).filter((s) => s.snap.type === 'm4_hole' && s.snap.tapped).sort((a, b) => a.pos.y - b.pos.y)[0];
+    const plan = planFastenAt([A, B], cat, 'A', worldSnaps(A, cat[SO]).find((s) => s.pos.distanceTo(bEnd.pos) < 0.01 && s.normal.dot(bEnd.normal) < -0.99)!.snap.id);
+    expect(plan.ok, 'reason' in plan ? plan.reason : '').toBe(true);
+    if (!plan.ok) return;
+    expect(plan.threadedEnd).toBe(true);
+    expect(plan.nut).toBeUndefined();
+    expect(plan.head.y).toBeCloseTo(top.pos.y + 6, 3); // head on the spacer's top, screw down through it into the standoff
+    expect(plan.screwLength).toBeGreaterThanOrEqual(8);
+    expect(plan.screwLength).toBeLessThanOrEqual(6 + 6 + 1e-6);
+    // Fasten Joint does the same on its own
+    expect(planJointFasteners([A, B], cat, null, 4).added.filter((i) => i.sku.startsWith('2800-')).length).toBe(1);
   });
+
 });

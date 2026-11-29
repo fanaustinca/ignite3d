@@ -24,7 +24,9 @@ export const isNut = (p: CatalogPart) => /lock ?nut|\bnut\b/i.test(p.name) && !/
 // (a "REX Shaft with E-Clip" is a shaft, not an e-clip)
 export const isHardware = (p: CatalogPart) => isScrew(p) || isNut(p) || (/washer|set screw|shim|e-clip|retaining ring/i.test(p.name) && !/shaft|standoff|spacer/i.test(p.name));
 export const isShaft = (p: CatalogPart) => pre(p.sku, ['2100-', '2101-', '2102-', '2105-', '2106-', '2109-', '2110-', '3501-', '1910-', '1911-', '1922-', '1923-']) || /\bshaft\b/i.test(p.name) && !/motor|coupler|collar|hub(?! shaft)|bearing|spacer/i.test(p.name);
-export const isBearing = (p: CatalogPart) => /^16\d\d-/.test(p.sku) || /bearing|pillow/i.test(p.name);
+// goBILDA's 96 / 140 mm mecanum wheels have "Bearing Supported Rollers" in their name: they are wheels, not bearings
+const NOT_A_BEARING = /bearing supported|mount for/i;
+export const isBearing = (p: CatalogPart) => /^16\d\d-/.test(p.sku) || (/bearing|pillow/i.test(p.name) && !NOT_A_BEARING.test(p.name));
 export const isMotor = (p: CatalogPart) => p.category === 'Motors & Servos' && /motor/i.test(p.name) && !/mount|bracket|horn|arm|clamp|cable|encoder only/i.test(p.name);
 export const isServo = (p: CatalogPart) => p.category === 'Motors & Servos' && /servo\b/i.test(p.name) && !/plate|frame|bracket|arm|hub|shaft|horn|spline|block|mount|extension|cable|programmer|tester/i.test(p.name);
 const isSpline = (p: CatalogPart) => /spline/i.test(p.name);
@@ -175,10 +177,15 @@ class DSU {
     while (this.p[x] !== x) x = this.p[x] = this.p[this.p[x]];
     return x;
   }
+  /** the joins that actually merged two groups, with why: Live Test explains a wheel that doesn't turn from these */
+  edges: { a: number; b: number; why: string }[] = [];
   union(a: number, b: number, why = '') {
     if ((globalThis as { __rigDebug?: (a: number, b: number, why: string) => void }).__rigDebug) (globalThis as unknown as { __rigDebug: (a: number, b: number, why: string) => void }).__rigDebug(a, b, why);
     const ra = this.find(a), rb = this.find(b);
-    if (ra !== rb) this.p[ra] = rb;
+    if (ra !== rb) {
+      this.p[ra] = rb;
+      this.edges.push({ a, b, why });
+    }
   }
 }
 
@@ -318,12 +325,9 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
         for (let dy = -1; dy <= 1; dy++)
           for (let dz = -1; dz <= 1; dz++)
             for (const t of grid.get(`${x + dx},${y + dy},${z + dz}`) ?? []) {
-              if (t.i <= i || t.s.normal.dot(s.normal) > -0.98) continue;
-              {
-                // flush, or a hair apart / into each other (parts drawn touching but not exactly snapped)
-                const off = t.s.pos.clone().sub(s.pos), along = off.dot(s.normal);
-                if (Math.abs(along) > 0.8 || off.addScaledVector(s.normal, -along).length() > 0.6) continue;
-              }
+              // (exactly snapped faces only: a gear on a motor shaft sits ~0.6 mm off the motor face and must not weld to
+              // it — parts drawn a hair apart are joined by their screws instead, see 1b)
+              if (t.i <= i || t.s.pos.distanceTo(s.pos) > 0.6 || t.s.normal.dot(s.normal) > -0.98) continue;
               // shafts are handled by axis below: a shaft end flush with a plate (an E-clip shoulder on a channel face)
               // turns against it, it is never welded to it
               const shaftish = isShaft(n.rp.part) || isShaft(nodes[t.i].rp.part);
@@ -414,7 +418,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       if (oi === si || hw[oi] || !o.box.intersectsBox(near)) return;
       let lock = false, spin = false;
       for (const s of o.snaps) {
-        if (s.snap.male || Math.abs(s.normal.dot(ax.d)) < 0.995 || distToLine(s.pos, ax.o, ax.d) > 0.6) continue;
+        // (a bore drawn up to 1.5 mm off the shaft's centre line is still meant to be on it — wheels stacked by hand)
+        if (s.snap.male || Math.abs(s.normal.dot(ax.d)) < 0.995 || distToLine(s.pos, ax.o, ax.d) > 1.5) continue;
         const t = s.pos.clone().sub(ax.o).dot(ax.d);
         if (t < ax.lo - 1 || t > ax.hi + 1) continue;
         if (BORE.has(s.snap.type) && !bearingLike(oi)) lock = true;
@@ -620,7 +625,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   // ---- 5. bodies
   const rootOf = new Map<number, number>(); // dsu root -> body id
   const bodies: RigBody[] = [];
-  const bodyOfNode = (i: number) => rootOf.get(rigid.find(i));
+  const bodyMoved = new Map<number, number>(); // node -> body, where a later rule moved a part (see 8b)
+  const bodyOfNode = (i: number) => bodyMoved.get(i) ?? rootOf.get(rigid.find(i));
   for (let i = 0; i < total; i++) {
     const r = rigid.find(i);
     if (!rootOf.has(r)) {
@@ -847,6 +853,47 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     }
   }
 
+  // ---- 8b. a wheel sitting on a powered hub / hub-shaft / shaft, on the same axle and touching it, turns with it —
+  // however it is bolted (screws not drawn, holes a hair off, a hub pattern the snaps don't know). On a real robot a
+  // wheel pressed on a turning hub is bolted to it; nothing else makes sense for a wheel down at the floor.
+  {
+    let moved = 0;
+    nodes.forEach((n, i) => {
+      const wi = wheelInfo(n.rp.part);
+      if (!wi || n.rp.part.tubing || /gecko|compliant|intake|flex|tubing/i.test(n.rp.part.name)) return;
+      const from = bodyOfNode(i);
+      if (from === undefined) return;
+      const fb = bodies[from];
+      if (fb.drive && fb.axis && from !== chassis) return;
+      const c = new Vector3().applyMatrix4(n.m);
+      const d = new Vector3(1, 0, 0).applyQuaternion(n.q).normalize();
+      const near = n.box.clone().expandByScalar(1.5);
+      const to = bodies.find((D) => {
+        if (!D.drive || !D.axis || D.id === chassis || D.id === from || Math.abs(D.axis.dot(d)) < 0.995 || distToLine(c, D.pivot ?? c, D.axis) > 1.5) return false;
+        return D.parts.some((p) => {
+          const j = nodeIndex.get(p.instanceId);
+          return j !== undefined && !hw[j] && nodes[j].box.intersectsBox(near);
+        });
+      });
+      if (!to) return;
+      // take the wheel (and, if it was on its own, everything that came with it) onto the powered body
+      const rest = fb.parts.filter((p) => p.instanceId !== n.rp.instanceId);
+      const alone = from !== chassis && rest.every((p) => isHardware(p.part));
+      const take = alone ? fb.parts.slice() : [n.rp];
+      for (const p of take) {
+        const j = nodeIndex.get(p.instanceId);
+        if (j !== undefined) bodyMoved.set(j, to.id);
+        to.parts.push(p);
+        to.mass += p.part.massGrams;
+        fb.mass -= p.part.massGrams;
+      }
+      fb.parts = fb.parts.filter((p) => !take.includes(p));
+      if (!fb.parts.length) fb.axis = fb.pivot = fb.drive = undefined; // nothing left: no joint to simulate
+      moved++;
+    });
+    if (moved) notes.push(`${moved} wheel${moved > 1 ? 's sit' : ' sits'} on a powered hub / shaft without a bolt Live Test could find — taken to turn with ${moved > 1 ? 'them' : 'it'}.`);
+  }
+
   // ---- 9. ground, wheels, rollers
   // lowest point: a wheel's real bottom is centre − radius (its box grows when it's turned about the axle)
   const bottomOf = (n: Node) => {
@@ -975,7 +1022,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     if (o && o !== 'drive') a.role = o;
     else if (driven.some((b) => b.wheels.length)) a.role = 'drive';
     else if (driven.some(turretRing)) a.role = 'arm';
-    else if (a.kind === 'motor' && driven.every((b) => b.round)) a.role = 'spinner';
+    // a continuous-rotation servo (goBILDA 2000 Series "Dual Mode", CR servos) turning only rollers spins them too
+    else if ((a.kind === 'motor' || (driven.some((b) => b.rollers.length) && /dual mode|continuous|\bCR\b/i.test(a.name))) && driven.every((b) => b.round)) a.role = 'spinner';
     else a.role = 'arm';
   }
   const motors = actuators.filter((a) => a.role === 'drive');
@@ -1051,6 +1099,60 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     b.passive = true;
     b.label = 'Free pivot';
     passive++;
+  }
+
+  // ---- 10b. a wheel near the floor that doesn't turn: say what holds it, so a wrong join can be found and fixed
+  {
+    const shortName = (i: number) => (i < N ? nodes[i].rp.part.name.replace(/\s*\(.*$/, '').slice(0, 48) : 'the motor shaft');
+    const how = (why: string) =>
+      why.startsWith('contact (axle)') ? 'sits flat against' :
+      why.startsWith('contact') ? 'has a hole face pressed on' :
+      why === 'screw' ? 'is screwed to' :
+      why === 'screw head' ? 'is screwed to' :
+      why.startsWith('carried') ? 'isn’t joined by holes or a shaft, so it rides along with' :
+      why === 'shaft-lock' ? 'is locked on the shaft' :
+      why.includes('hub') ? 'is bolted to the hub' :
+      why === 'motor-out' || why === 'on motor shaft' ? 'is on the shaft of' :
+      'is joined to';
+    let told = 0;
+    nodes.forEach((n, i) => {
+      const wi = wheelInfo(n.rp.part);
+      if (!wi || n.rp.part.tubing || told >= 4) return;
+      const bi = bodyOfNode(i);
+      if (bi === undefined) return;
+      const b = bodies[bi];
+      if (b.drive && b.axis && bi !== chassis) {
+        // powered but not counted as a drive wheel (so its motor reads as an intake / spinner): say exactly why
+        if (onFloorIds.has(n.rp.instanceId) || (INTAKE_WHEEL.test(n.rp.part.name) && !overrideOf(b))) return;
+        const name = n.rp.part.name.replace(/\s*\(.*$/, '');
+        const axle = new Vector3(1, 0, 0).applyQuaternion(n.q).normalize();
+        const motorName = actuators[b.drive.actuator].label || 'its motor';
+        let why: string;
+        if (overrideOf(b)) why = `you set ${motorName} to “${overrideOf(b) === 'arm' ? 'Arm' : 'Intake'}” under Motor roles — set it back to Auto or Drive wheel`;
+        else if (Math.abs(axle.y) >= 0.35) why = `its axle is tilted ${Math.round((Math.asin(Math.min(1, Math.abs(axle.y))) * 180) / Math.PI)}° from level (drive wheels need a level axle)`;
+        else if (intakeOnly) why = 'it is the only powered wheel down at the floor and is a soft intake wheel';
+        else if (INTAKE_WHEEL.test(n.rp.part.name) && bottomOf(n) >= frameBottom - 1.5) why = 'it is a soft intake wheel that doesn’t reach below the frame';
+        else {
+          let lowest = -1;
+          nodes.forEach((o, j) => {
+            if (lowest < 0 || bottomOf(o) < bottomOf(nodes[lowest])) lowest = j;
+          });
+          why = `its bottom is ${Math.round(bottomOf(n) - groundY)} mm above the lowest point of the robot (${lowest >= 0 ? nodes[lowest].rp.part.name.replace(/\s*\(.*$/, '') : '?'}), so it doesn’t reach the floor`;
+        }
+        notes.push(`${name} is turned by ${motorName} but isn’t counted as a drive wheel: ${why}.`);
+        told++;
+        return;
+      }
+      if (bottomOf(n) > groundY + 30 || INTAKE_WHEEL.test(n.rp.part.name)) return; // only drive-type wheels down at the floor
+      const name = n.rp.part.name.replace(/\s*\(.*$/, '');
+      const direct = rigid.edges.filter((e) => e.a === i || e.b === i).map((e) => ({ o: e.a === i ? e.b : e.a, why: e.why }));
+      const list = direct.filter((d) => d.o >= N || !hw[d.o]).slice(0, 2).map((d) => `${how(d.why)} ${shortName(d.o)}`);
+      if (bi === chassis || !b.axis)
+        notes.push(`${name} can’t turn: it’s stuck to the frame — it ${list.join(' and ') || 'touches the frame'}. A wheel turns on a bearing (or a motor shaft) and is screwed only to its hub.`);
+      else
+        notes.push(`${name} turns freely but no motor drives it — it ${list.join(' and ') || 'sits on a shaft'}. Its hub / shaft must reach a motor (directly, or through gears / chain / belt).`);
+      told++;
+    });
   }
 
   // ---- 11. drivetrain kind

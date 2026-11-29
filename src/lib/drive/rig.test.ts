@@ -922,11 +922,11 @@ describe.skipIf(!real)('Live Test hard stops + mechanism sync', () => {
 /** Example mecanum drivetrain with each wheel on its own shaft in a bearing, powered from a motor moved `motorDx` along
  * the rail through `wheelT` / `motorT` (sprockets, pulleys or spur gears in line on the outside of the rail). */
 const V = (a: number[]) => new Vector3(a[0], a[1], a[2]);
-function linkedMec(opts: { motorDx: number; sameHand?: boolean; wheelT?: string; motorT?: string; chain?: boolean; hubShaft?: boolean }) {
+function linkedMec(opts: { motorDx: number; sameHand?: boolean; wheelT?: string; motorT?: string; chain?: boolean; hubShaft?: boolean; wheels?: [string, string] }) {
   const WT = opts.wheelT ?? '3307-4008-0010', MT = opts.motorT ?? WT;
   let n = 0;
   const mk = (sku: string, t: { position: Vector3; quaternion: Quaternion }): PlacedInstance => ({ instanceId: `X${n++}-${sku}`, sku, position: t.position.toArray() as [number, number, number], quaternion: [t.quaternion.x, t.quaternion.y, t.quaternion.z, t.quaternion.w], hidden: false, ghosted: false });
-  let list = buildExampleRobot(cat).map((i) => (cat[i.sku].category === 'Wheels' ? { ...i, sku: opts.sameHand ? '3625-0202-0104' : Math.sign(i.position[0]) * Math.sign(i.position[2]) === -1 ? '3625-0202-0104' : '3625-0202-0104-R' } : i));
+  let list = buildExampleRobot(cat).map((i) => (cat[i.sku].category === 'Wheels' ? { ...i, sku: opts.sameHand ? (opts.wheels?.[0] ?? '3625-0202-0104') : Math.sign(i.position[0]) * Math.sign(i.position[2]) === -1 ? (opts.wheels?.[0] ?? '3625-0202-0104') : (opts.wheels?.[1] ?? '3625-0202-0104-R') } : i));
   const motors = list.filter((i) => i.sku === '5203-2402-0019');
   const rails = list.filter((i) => i.sku === '1120-0013-0336' && Math.abs(i.position[2]) > 100);
   const out: PlacedInstance[] = [];
@@ -1039,8 +1039,17 @@ describe.skipIf(!real)('Live Test mecanum through chain / belt / gears', () => {
 });
 
 describe.skipIf(!real)('Live Test wheels on goBILDA hub-shafts', () => {
-  it('a mecanum wheel bolted to a 2110 hub-shaft turns with it — also drawn a hair off the flange, or with no screws drawn', () => {
-    const base = linkedMec({ motorDx: 24, wheelT: '2303-4008-0040', motorT: '2303-4008-0020', hubShaft: true });
+  it('the 96 mm mecanum wheel ("…Bearing Supported Rollers") is a wheel, not a bearing', async () => {
+    const { isBearing } = await import('./rig');
+    for (const k of ['3213-3606-0002', '3213-3606-0002-R', '3213-3606-0003', '3213-3606-0003-L']) expect(isBearing(cat[k]), k).toBe(false);
+    expect(isBearing(cat['1611-0514-4008'])).toBe(true);
+  });
+
+  it.each([
+    ['GripForce 104 mm', ['3625-0202-0104', '3625-0202-0104-R']],
+    ['96 mm (bearing-supported rollers)', ['3213-3606-0002', '3213-3606-0002-R']],
+  ] as [string, [string, string]][])('a %s mecanum wheel bolted to a 2110 hub-shaft turns with it — also drawn a hair off the flange, or with no screws drawn', (_n, wheelSkus) => {
+    const base = linkedMec({ motorDx: 24, wheelT: '2303-4008-0040', motorT: '2303-4008-0020', hubShaft: true, wheels: wheelSkus });
     const wheels = base.filter((i) => cat[i.sku].category === 'Wheels');
     const axisOf = (w: PlacedInstance) => new Vector3(1, 0, 0).applyQuaternion(new Quaternion(...w.quaternion)).normalize();
     const nearWheel = (i: PlacedInstance, w: PlacedInstance) => V(i.position).distanceTo(V(w.position)) < 40;
@@ -1076,3 +1085,29 @@ describe.skipIf(!real)('Live Test wheels on goBILDA hub-shafts', () => {
     }
   }, 90000);
 });
+
+describe.skipIf(!real)('Live Test wheels that touch a powered hub', () => {
+  it('a wheel 1.2 mm off its hub with no screws drawn still turns with the hub: 4 drive motors, and it drives', async () => {
+    const base = linkedMec({ motorDx: 24, wheelT: '2303-4008-0040', motorT: '2303-4008-0020' });
+    const wheels = base.filter((i) => cat[i.sku].category === 'Wheels');
+    const axisOf = (w: PlacedInstance) => new Vector3(1, 0, 0).applyQuaternion(new Quaternion(...w.quaternion)).normalize();
+    const list = base
+      .filter((i) => !(isHardware(cat[i.sku]) && wheels.some((w) => V(i.position).distanceTo(V(w.position)) < 40)))
+      .map((i) => (wheels.includes(i) ? { ...i, position: V(i.position).addScaledVector(axisOf(i), Math.sign(i.position[2]) * Math.sign(axisOf(i).z) * 1.2).toArray() as [number, number, number] } : i));
+    const rig = buildRig(list, cat);
+    expect(rig.drive.motors, `${rig.actuators.map((a) => a.role + ':' + a.label).join(', ')} | ${rig.notes.join(' | ')}`).toBe(4);
+    for (const w of wheels) expect(rig.bodies.find((b) => b.parts.some((p) => p.instanceId === w.instanceId))!.drive).toBeTruthy();
+    const f = await drive(list, { fwd: 1 });
+    expect(f.along).toBeGreaterThan(0.5);
+  });
+
+  it('a powered wheel that isn’t counted as a drive wheel says why, in plain words', () => {
+    const list = mecanumRobot((x, z) => Math.sign(x) * Math.sign(z) === -1);
+    const auto = buildRig(list, cat);
+    const m = auto.actuators[0];
+    const rig = buildRig(list, cat, { roles: { [m.instanceId]: 'spinner' } });
+    expect(rig.notes.join(' ')).toMatch(/isn’t counted as a drive wheel: you set .* to “Intake” under Motor roles/);
+    expect(auto.notes.join(' ')).not.toMatch(/isn’t counted as a drive wheel|can’t turn/);
+  });
+});
+

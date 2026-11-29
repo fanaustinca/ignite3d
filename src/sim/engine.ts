@@ -35,7 +35,7 @@ export const TILE = 24 * IN;
 export const FIELD_TILES = 4;
 export const HALF = (FIELD_TILES * TILE) / 2;
 export const ELEMENTS = {
-  pollen: { r: (GAME_ELEMENTS[0].d * MM) / 2, m: 0.028, color: 0xf2cf1d },
+  pollen: { r: (GAME_ELEMENTS[0].d * MM) / 2, m: 0.025, color: 0xf2cf1d },
   nectar: { r: (GAME_ELEMENTS[1].d * MM) / 2, m: 0.045, color: 0xd8262c },
 } as const;
 export type ElementKind = 'pollen' | 'nectarRed' | 'nectarBlue';

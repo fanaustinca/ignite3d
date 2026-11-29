@@ -61,7 +61,9 @@ export const isNutPart = (p: CatalogPart) => /lock ?nut|\bnut\b/i.test(p.name) &
 const isWasherOrSet = (p: CatalogPart) => /washer|set screw|shim/i.test(p.name);
 export const isFastenerPart = (p: CatalogPart) => isScrewPart(p) || isNutPart(p) || isWasherOrSet(p);
 export const isShaftPart = (p: CatalogPart) => pre(p.sku, ['2100-', '2101-', '2102-', '2105-', '2106-', '2109-', '2110-', '3501-']);
-const isBearingPart = (p: CatalogPart) => /^16\d\d-/.test(p.sku) || /bearing|pillow/i.test(p.name);
+// goBILDA's 96 / 140 mm mecanum wheels have "Bearing Supported Rollers" in their name: they are wheels, not bearings
+const NOT_A_BEARING = /bearing supported|mount for/i;
+const isBearingPart = (p: CatalogPart) => /^16\d\d-/.test(p.sku) || (/bearing|pillow/i.test(p.name) && !NOT_A_BEARING.test(p.name));
 const isMotorPart = (p: CatalogPart) => p.category === 'Motors & Servos' && /motor|servo/i.test(p.name) && !/mount|bracket|horn|arm|gear\b/i.test(p.name);
 const isBeamPart = (p: CatalogPart) => p.category === 'Structure' && /channel|rail|beam|tube|gotube|gorail/i.test(p.name);
 const isLoadOnShaft = (p: CatalogPart) => p.category === 'Wheels' || /gear|sprocket|pulley|hub|wheel|arm/i.test(p.name);
