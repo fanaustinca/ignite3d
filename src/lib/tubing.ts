@@ -72,7 +72,9 @@ export const tubeSizeLabel = (s: TubingSpec) => `${fmtIn(s.id)} ID × ${fmtIn(s.
 
 const LATEX = '#d39a5b';
 const SILICONE = '#c9cdd4';
-const HOLDER = '#2b2d31';
+/** colour of the printed holder (Live Test draws the tubes itself, bent) */
+export const TUBING_HOLDER_COLOR = '#2b2d31';
+const HOLDER = TUBING_HOLDER_COLOR;
 
 export function tubingPart(sku: string): CatalogPart | null {
   const s = parseTubingSku(sku);

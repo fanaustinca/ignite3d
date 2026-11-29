@@ -14,6 +14,7 @@ import type { CatalogPart } from '../types/cad';
 import { instanceMatrix, q4, v3 } from '../lib/snap';
 import { isHardware, isMotor, type Rig, type RigBody } from '../lib/drive/rig';
 import { GAME_ELEMENTS } from '../lib/gameElements';
+import { holderDims, type TubingSpec } from '../lib/tubing';
 
 type R = typeof RAPIER_NS;
 let rapierP: Promise<R> | null = null;
@@ -73,9 +74,34 @@ interface StopShape {
   box: Box3;
   /** owner: chassis id or a moving body id */
   owner: number;
+  /** hull points (rest frame, CAD m), for the floor check */
+  pts: Vector3[];
+}
+/** One piece of surgical tubing: bends back when it meets the floor, the frame or a game element. */
+export interface SimTube {
+  /** rig body the holder is on (the joint it spins with) */
+  body: number;
+  /** body whose pose carries it (moving ancestor or chassis) */
+  owner: number;
+  /** where the free length starts, its straight direction, the holder axle (rest frame, CAD m) */
+  base: Vector3;
+  dir: Vector3;
+  axle: Vector3;
+  L: number; // free length (m)
+  rad: number; // outer radius (m)
+  /** current bend (rad over its length) and which way (+1 / −1 about the axle) */
+  phi: number;
+  side: number;
+  /** tip force per radian of bend when still (N/rad) and the tube's mass per length (kg/m) */
+  k: number;
+  lam: number;
+  silicone: boolean;
 }
 interface MovingBody {
   rig: RigBody;
+  /** free pivot: swings under gravity (no motor) */
+  passive: boolean;
+  omega: number;
   rb: RAPIER_NS.RigidBody | null; // kinematic, null when it has no colliders
   angle: number;
   speed: number; // rad/s about its axis (relative to parent), this step
@@ -98,6 +124,8 @@ export interface Telemetry {
   heading: number; // deg
   motors: Record<number, number>; // power
   angles: Record<number, number>; // deg, per actuator (arms / servos)
+  /** deg, per free pivot (rig body id) */
+  pivots: Record<number, number>;
   tipped: boolean;
   /** actuators held at a hard stop this step */
   stopped: Record<number, boolean>;
@@ -138,6 +166,16 @@ export class Sim {
   private obstacles: StopShape[] = [];
   private restOverlap = new Set<string>();
   stopped: Record<number, boolean> = {};
+  /** free pivots: mass points (owner body, rest-frame CAD m, kg) of everything that swings with each */
+  private swingMass = new Map<number, { owner: number; p: Vector3; m: number }[]>();
+  /** rest-frame (CAD m) points that must stay above the floor, per moving body (its parts + its rollers' rims) */
+  private floorPts = new Map<number, Vector3[]>();
+  /** angular impulse (N·m·s) on free pivots from rollers / tubing pushing on things, applied next step */
+  private extImpulse = new Map<number, number>();
+  private prevV = new Vector3();
+  private accel = new Vector3();
+  tubes: SimTube[] = [];
+  private elementOf = new Map<number, SimElement>();
 
   constructor(R: R, rig: Rig, _catalog: Record<string, CatalogPart>, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
     this.R = R;
@@ -149,7 +187,7 @@ export class Sim {
     this.chassisId = chassis.id;
 
     // which bodies move on their own (have a joint + a driver); everything else is welded to its moving ancestor
-    const movingIds = new Set(rig.bodies.filter((b) => b.axis && b.drive && b.parent !== null).map((b) => b.id));
+    const movingIds = new Set(rig.bodies.filter((b) => b.axis && (b.drive || b.passive) && b.parent !== null).map((b) => b.id));
     const ownerOf = (b: RigBody): number => {
       let cur: RigBody | undefined = b;
       while (cur && cur.id !== chassis.id && !movingIds.has(cur.id)) cur = cur.parent === null ? undefined : rig.bodies[cur.parent];
@@ -193,7 +231,7 @@ export class Sim {
       if (parentOwner !== chassis.id) visit(parentOwner);
       const hasDriveWheels = b.wheels.length > 0;
       const rb = hasDriveWheels ? null : this.world.createRigidBody(R.RigidBodyDesc.kinematicPositionBased().setTranslation(this.spawn.p.x, this.spawn.p.y, this.spawn.p.z));
-      this.moving.set(id, { rig: b, rb, angle: 0, speed: 0, axis: b.axis!.clone().normalize(), pivot: b.pivot!.clone().multiplyScalar(MM), world: new Matrix4() });
+      this.moving.set(id, { rig: b, passive: !b.drive && !!b.passive, omega: 0, rb, angle: 0, speed: 0, axis: b.axis!.clone().normalize(), pivot: b.pivot!.clone().multiplyScalar(MM), world: new Matrix4() });
       this.order.push(id);
     };
     for (const id of movingIds) visit(id);
@@ -212,7 +250,19 @@ export class Sim {
         if (roller) {
           // soft intake wheel: a rigid core (radius − squish); the squish is modelled as a spring in step()
           // the rigid core leaves room for the tread AND the foam ball to squish (POLLEN / NECTAR give ~6 mm)
-          const core = Math.max(roller.radius * 0.45, roller.radius - roller.squish - 6);
+          const tubing = p.part.tubing;
+          const core = tubing ? holderDims(tubing).r + 1 : Math.max(roller.radius * 0.45, roller.radius - roller.squish - 6);
+          if (tubing) this.addTubes(b.id, owner, p.inst, tubing);
+          // rim (after the tread squishes) must stay above the floor when an arm / free pivot carries it
+          const rim = (tubing ? core : roller.radius - roller.squish * 0.6) * MM;
+          const e1 = Math.abs(roller.axle.y) < 0.9 ? new Vector3(0, 1, 0).cross(roller.axle).normalize() : new Vector3(1, 0, 0);
+          const e2 = roller.axle.clone().cross(e1).normalize();
+          const fp = this.floorPts.get(owner) ?? this.floorPts.set(owner, []).get(owner)!;
+          for (let k = 0; k < 16; k++)
+            for (const sd of [-0.5, 0.5]) {
+              const a = (k / 16) * Math.PI * 2;
+              fp.push(roller.centre.clone().multiplyScalar(MM).addScaledVector(roller.axle, sd * roller.width * MM).addScaledVector(e1, Math.cos(a) * rim).addScaledVector(e2, Math.sin(a) * rim));
+            }
           const q = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), roller.axle);
           this.world.createCollider(
             R.ColliderDesc.cylinder((roller.width / 2) * MM, core * MM)
@@ -240,7 +290,10 @@ export class Sim {
         }
         const st = stopShape(R, p.part, p.inst, meshOf, owner);
         if (st) {
-          if (owner !== chassis.id) (this.armShapes.get(owner) ?? this.armShapes.set(owner, []).get(owner)!).push(st.shrunk);
+          if (owner !== chassis.id) {
+            (this.armShapes.get(owner) ?? this.armShapes.set(owner, []).get(owner)!).push(st.shrunk);
+            (this.floorPts.get(owner) ?? this.floorPts.set(owner, []).get(owner)!).push(...st.shrunk.pts);
+          }
           this.obstacles.push(st.full);
         }
       }
@@ -273,6 +326,23 @@ export class Sim {
         const sgn = b.axis ? Math.sign(b.axis.dot(w.axle)) || 1 : 1;
         this.wheels.push({ c, a: w.axle.clone(), e, r, body: driven ? b.id : -1, driven, sgn });
       }
+    // free pivots: everything that swings with each one (its parts + whatever rides on it)
+    for (const [id, m] of this.moving) {
+      if (!m.passive) continue;
+      const list: { owner: number; p: Vector3; m: number }[] = [];
+      for (const b of rig.bodies) {
+        const o = ownerOf(b);
+        if (o === chassis.id || !this.chainOf(o).has(id)) continue;
+        for (const p of b.parts) list.push({ owner: o, p: partBox(p.part, p.inst).getCenter(new Vector3()).multiplyScalar(MM), m: p.part.massGrams / 1000 });
+      }
+      this.swingMass.set(id, list);
+      // a free pivot also keeps its riders' rollers off the floor
+      for (const [o, pts] of this.floorPts) if (o !== id && this.chainOf(o).has(id) && this.rig.bodies[o].round) (this.floorPts.get(id) ?? this.floorPts.set(id, []).get(id)!).push(...pts);
+    }
+    for (const [id] of this.moving)
+      for (const [o, pts] of this.floorPts)
+        if (o !== id && !this.moving.get(id)!.passive && this.rig.bodies[id].drive && this.rig.actuators[this.rig.bodies[id].drive!.actuator].role === 'arm' && this.chainOf(o).has(id) && this.rig.bodies[o].round)
+          this.floorPts.get(id)?.push(...pts);
     this.computeLimits();
     this.computeInSigns();
     this.frontYaw = this.autoFront();
@@ -300,7 +370,7 @@ export class Sim {
     for (const [id, list] of this.armShapes) {
       const act = this.rig.actuators[this.rig.bodies[id].drive?.actuator ?? -1];
       const m = this.moving.get(id);
-      if (!act || act.role !== 'arm' || !m) {
+      if (!m || (!m.passive && (!act || act.role !== 'arm'))) {
         this.armShapes.delete(id);
         continue;
       }
@@ -361,6 +431,174 @@ export class Sim {
       }
     }
     return false;
+  }
+
+  /** How far (m) a moving body's parts / rollers would sink into the floor at this angle (0 = clear). */
+  private floorPen(id: number, angle: number) {
+    const pts = this.floorPts.get(id);
+    if (!pts?.length) return 0;
+    const W = this.chassisMatrix().multiply(this.relPose(id, angle));
+    const e = W.elements;
+    let pen = 0;
+    for (const p of pts) pen = Math.max(pen, -(e[1] * p.x + e[5] * p.y + e[9] * p.z + e[13]));
+    return pen;
+  }
+  /** Moving `id` to `angle` runs it into the frame / a stopper / the floor. */
+  private wouldHit(id: number, angle: number, cur: number) {
+    if (this.armShapes.has(id) && this.blockedAt(id, angle) && !this.blockedAt(id, cur)) return true;
+    const p1 = this.floorPen(id, angle);
+    return p1 > 0.0015 && p1 > this.floorPen(id, cur) + 1e-5;
+  }
+  /** Free pivots above body `id` (nearest first), for reaction torques. */
+  private passiveAbove(id: number) {
+    const out: MovingBody[] = [];
+    for (let cur: number | null = id; cur !== null && cur !== this.chassisId; cur = this.rig.bodies[cur].parent) {
+      const m = this.moving.get(cur);
+      if (m?.passive) out.push(m);
+    }
+    return out;
+  }
+  /** An impulse J (N·s, world) on the robot at world point P: torque it about every free pivot it hangs from. */
+  private pushPivots(id: number, P: Vector3, J: Vector3) {
+    for (const m of this.passiveAbove(id)) {
+      const piv = m.pivot.clone().applyMatrix4(m.world);
+      const ax = m.axis.clone().transformDirection(m.world);
+      this.extImpulse.set(m.rig.id, (this.extImpulse.get(m.rig.id) ?? 0) + P.clone().sub(piv).cross(J).dot(ax));
+    }
+  }
+  /** Gravity (+ the chassis' acceleration) on a free pivot: torque about its axis and its inertia. */
+  private swingTorque(m: MovingBody) {
+    const piv = m.pivot.clone().applyMatrix4(m.world);
+    const ax = m.axis.clone().transformDirection(m.world);
+    const g = new Vector3(0, -G, 0).sub(this.accel);
+    let tau = 0, I = 1e-5;
+    const r = new Vector3();
+    for (const q of this.swingMass.get(m.rig.id) ?? []) {
+      const W = q.owner === m.rig.id ? m.world : this.moving.get(q.owner)?.world ?? m.world;
+      r.copy(q.p).applyMatrix4(W).sub(piv);
+      tau += q.m * r.clone().cross(g).dot(ax);
+      r.addScaledVector(ax, -r.dot(ax));
+      I += q.m * r.lengthSq();
+    }
+    return { tau, I };
+  }
+
+  // ------------------------------------------------------------------ surgical tubing
+  private addTubes(body: number, owner: number, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, t: TubingSpec) {
+    const d = holderDims(t);
+    const M = instanceMatrix(inst);
+    const q = q4(inst.quaternion);
+    // flexural stiffness from Shore A (Gent): E ≈ 0.0981(56 + 7.66A) / (0.137505(254 − 2.54A)) MPa
+    const E = ((0.0981 * (56 + 7.66 * t.duro)) / (0.137505 * (254 - 2.54 * t.duro))) * 1e6;
+    const Iarea = (Math.PI / 64) * ((t.od * MM) ** 4 - (t.id * MM) ** 4);
+    const L = d.out * MM;
+    const lam = (t.duro >= 45 ? 1150 : 930) * (Math.PI / 4) * ((t.od * MM) ** 2 - (t.id * MM) ** 2);
+    for (let k = 0; k < t.count; k++) {
+      const a = (2 * Math.PI * k) / t.count;
+      const rad = new Vector3(0, Math.cos(a), Math.sin(a));
+      this.tubes.push({
+        body,
+        owner,
+        base: rad.clone().multiplyScalar(d.r).applyMatrix4(M).multiplyScalar(MM),
+        dir: rad.clone().applyQuaternion(q).normalize(),
+        axle: new Vector3(1, 0, 0).applyQuaternion(q).normalize(),
+        L,
+        rad: (t.od / 2) * MM,
+        phi: 0,
+        side: 1,
+        k: (E * Iarea) / (L * L),
+        lam,
+        silicone: t.duro >= 45,
+      });
+    }
+  }
+  private tubeFrame(t: SimTube, cm = this.chassisMatrix()) {
+    const M = t.owner === this.chassisId ? cm : this.moving.get(t.owner)?.world ?? cm;
+    const base = t.base.clone().applyMatrix4(M);
+    const dir = t.dir.clone().transformDirection(M);
+    const axle = t.axle.clone().transformDirection(M);
+    // bend direction: in the plane across the axle, `side` = which way round
+    const b = axle.clone().cross(dir).multiplyScalar(t.side).normalize();
+    return { base, dir, axle, b, M };
+  }
+  /** Points along a tube bent by `phi` (constant curvature), world. */
+  tubePoints(t: SimTube, phi = t.phi, n = 6, cm?: Matrix4) {
+    const { base, dir, b } = this.tubeFrame(t, cm);
+    const out: Vector3[] = [];
+    for (let i = 0; i <= n; i++) {
+      const sLen = (t.L * i) / n;
+      if (Math.abs(phi) < 1e-4) out.push(base.clone().addScaledVector(dir, sLen));
+      else {
+        const kap = phi / t.L;
+        out.push(base.clone().addScaledVector(dir, Math.sin(kap * sLen) / kap).addScaledVector(b, (1 - Math.cos(kap * sLen)) / kap));
+      }
+    }
+    return out;
+  }
+  /** Bend each tube just enough to clear what it touches; it pushes back on that with its stiffness. */
+  private bendTubes(dt: number) {
+    if (!this.tubes.length) return;
+    const R = this.R;
+    const groups = grp(ELEM, GROUND | ROBOT | ELEM);
+    const cm = this.chassisMatrix();
+    const hitAt = (t: SimTube, phi: number, rb: RAPIER_NS.RigidBody | undefined) => {
+      const pts = this.tubePoints(t, phi, 4, cm);
+      for (let i = 0; i < 4; i++) {
+        const d = pts[i + 1].clone().sub(pts[i]);
+        const len = d.length();
+        if (len < 1e-6) continue;
+        d.multiplyScalar(1 / len);
+        const h = this.world.castRay(new R.Ray(pts[i], d), len + (i === 3 ? t.rad : 0), true, undefined, groups, undefined, rb);
+        if (h) return h;
+      }
+      return null;
+    };
+    const MAX = 2.6;
+    for (const t of this.tubes) {
+      const mv = this.moving.get(t.body) ?? this.moving.get(t.owner);
+      const rb = (t.owner === this.chassisId ? this.chassis : this.moving.get(t.owner)?.rb) ?? undefined;
+      const spin = mv && !mv.passive ? mv.speed : 0;
+      // spinning: the tube trails (bends against the spin); still: it keeps the side it last bent to
+      if (Math.abs(spin) > 2 && mv) {
+        const { dir, axle } = this.tubeFrame(t, cm);
+        const J = mv.axis.clone().transformDirection(mv.world);
+        const trail = J.cross(dir).multiplyScalar(-Math.sign(spin));
+        t.side = Math.sign(axle.clone().cross(dir).dot(trail)) || 1;
+      }
+      let need = 0;
+      let hit = hitAt(t, 0, rb);
+      if (hit) {
+        let lo = 0, hi = MAX;
+        if (t.phi > 0.05 && !hitAt(t, t.phi, rb)) hi = t.phi;
+        else lo = t.phi;
+        if (lo > 0 && hitAt(t, MAX, rb)) need = MAX;
+        else {
+          for (let it = 0; it < 5; it++) {
+            const mid = (lo + hi) / 2;
+            if (hitAt(t, mid, rb)) lo = mid;
+            else hi = mid;
+          }
+          need = hi;
+        }
+        hit = hitAt(t, Math.max(0, need - 0.08), rb) ?? hit;
+      }
+      // latex snaps back fast but not instantly (unless springing back would curl it into something)
+      let next = need >= t.phi ? need : Math.max(need, t.phi - 30 * dt);
+      if (next > need + 1e-3 && hitAt(t, next, rb)) next = need;
+      t.phi = next;
+      if (!hit || t.phi < 0.02) continue;
+      // push back: bending stiffness + the stiffening from spinning (centrifugal tension)
+      const pts = this.tubePoints(t, t.phi, 4, cm);
+      const tip = pts[4];
+      const { b, base } = this.tubeFrame(t, cm);
+      const rMid = mv ? base.clone().add(tip).multiplyScalar(0.5).sub(mv.pivot.clone().applyMatrix4(mv.world)).length() : 0;
+      const F = (t.k + t.lam * t.L * spin * spin * rMid) * Math.min(t.phi, 1.6);
+      const J = b.clone().multiplyScalar(-F * dt); // what the tube does to the obstacle
+      const el = this.elementOf.get(hit.collider.handle);
+      if (el) el.body.applyImpulseAtPoint({ x: J.x, y: J.y, z: J.z }, { x: tip.x, y: tip.y, z: tip.z }, true);
+      // the obstacle pushes the tube (and whatever free pivot carries it) the other way
+      if (hit.collider.parent() !== rb) this.pushPivots(t.body, tip, J.clone().negate());
+    }
   }
 
   /**
@@ -444,17 +682,19 @@ export class Sim {
     p = p!;
     const body = this.world.createRigidBody(this.R.RigidBodyDesc.dynamic().setTranslation(p.x, p.y, p.z).setCcdEnabled(true).setLinearDamping(0.05).setAngularDamping(0.35));
     // squishy foam balls: the collider is a little smaller than the ball you see
-    this.world.createCollider(
+    const col = this.world.createCollider(
       this.R.ColliderDesc.ball(spec.r * 0.95).setMass(spec.m).setFriction(0.8).setRestitution(0.35).setCollisionGroups(grp(ELEM, GROUND | ROBOT | ELEM)),
       body,
     );
     const el: SimElement = { id: this.nextEl++, kind, r: spec.r, m: spec.m, body };
     this.elements.push(el);
+    this.elementOf.set(col.handle, el);
     return el;
   }
   removeElements() {
     for (const e of this.elements) this.world.removeRigidBody(e.body);
     this.elements = [];
+    this.elementOf.clear();
   }
 
   // ------------------------------------------------------------------ robot pose
@@ -468,7 +708,11 @@ export class Sim {
     this.chassis.setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }, true);
     this.chassis.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.chassis.setAngvel({ x: 0, y: 0, z: 0 }, true);
-    for (const m of this.moving.values()) m.angle = 0;
+    for (const m of this.moving.values()) {
+      m.angle = 0;
+      m.omega = 0;
+    }
+    for (const t of this.tubes) t.phi = 0;
     this.updateKinematics(0);
     this.syncWorld();
   }
@@ -611,7 +855,13 @@ export class Sim {
       power[a.id] = cmd.act[a.id] ?? 0;
     }
     this.motorPower = power;
+    // chassis acceleration (free pivots feel it: an intake swings when the robot brakes)
+    const lv0 = this.chassis.linvel();
+    const v0 = new Vector3(lv0.x, lv0.y, lv0.z);
+    if (dt > 0) this.accel.lerp(v0.clone().sub(this.prevV).multiplyScalar(1 / dt), 0.3);
+    this.prevV.copy(v0);
     for (const m of this.moving.values()) {
+      if (m.passive) continue;
       const d = m.rig.drive!;
       const a = this.rig.actuators[d.actuator];
       let w = (power[a.id] ?? 0) * a.freeRadS * d.ratio;
@@ -623,17 +873,29 @@ export class Sim {
       }
       m.speed = w;
     }
-    // hard stops: an arm that would run into the frame / a stopper stays where it is
+    // hard stops: an arm that would run into the frame / a stopper / the floor stays where it is
     this.stopped = {};
     for (const a of this.rig.actuators) {
       if (a.role !== 'arm') continue;
       const bodies = [...this.moving.values()].filter((m) => m.rig.drive?.actuator === a.id && m.speed !== 0);
       if (!bodies.length) continue;
-      if (bodies.some((m) => this.armShapes.has(m.rig.id) && this.blockedAt(m.rig.id, m.angle + m.speed * dt) && !this.blockedAt(m.rig.id, m.angle))) {
+      if (bodies.some((m) => this.wouldHit(m.rig.id, m.angle + m.speed * dt, m.angle))) {
         for (const m of bodies) m.speed = 0;
         this.stopped[a.id] = true;
       }
     }
+    // free pivots: gravity (+ what pushes on them) swings them until they rest on a stopper / the floor
+    for (const id of this.order) {
+      const m = this.moving.get(id)!;
+      if (!m.passive) continue;
+      const { tau, I } = this.swingTorque(m);
+      m.omega += (tau / I) * dt + (this.extImpulse.get(id) ?? 0) / I;
+      m.omega *= Math.exp(-3 * dt); // bearing friction + air
+      m.omega = Math.max(-25, Math.min(25, m.omega));
+      if (Math.abs(m.omega) > 1e-6 && this.wouldHit(id, m.angle + m.omega * dt, m.angle)) m.omega = 0;
+      m.speed = m.omega;
+    }
+    this.extImpulse.clear();
 
     // 2. traction
     this.traction(power, dt);
@@ -647,6 +909,8 @@ export class Sim {
     this.world.step();
     this.t += dt;
     this.syncWorld();
+    // 5. tubing bends round what it meets (60 Hz is plenty)
+    if (this.tubes.length) this.bendTubes(dt);
 
     // safety net: anything that escapes the field comes back
     for (const e of this.elements) {
@@ -779,6 +1043,8 @@ export class Sim {
         e.body.applyImpulse({ x: Jn.x, y: Jn.y, z: Jn.z }, true);
         const onBall = P.clone().addScaledVector(n, -e.r);
         e.body.applyImpulseAtPoint({ x: want.x, y: want.y, z: want.z }, { x: onBall.x, y: onBall.y, z: onBall.z }, true);
+        // the ball pushes back: a free-swinging intake rides up over it
+        this.pushPivots(r.body, onBall, Jn.clone().add(want).negate());
       }
     }
   }
@@ -791,12 +1057,17 @@ export class Sim {
     const f = fwd.clone().applyQuaternion(q);
     const up = new Vector3(0, 1, 0).applyQuaternion(q);
     const angles: Record<number, number> = {};
+    const pivots: Record<number, number> = {};
     for (const m of this.moving.values()) {
+      if (m.passive) {
+        pivots[m.rig.id] = (m.angle * 180) / Math.PI;
+        continue;
+      }
       const d = m.rig.drive!;
       const a = this.rig.actuators[d.actuator];
       if (a.role === 'arm') angles[a.id] = ((m.angle / (d.ratio || 1)) * 180) / Math.PI;
     }
-    return { speed: Math.hypot(lv.x, lv.z), heading: (Math.atan2(f.x, f.z) * 180) / Math.PI, motors: this.motorPower, angles, tipped: up.y < 0.5, stopped: { ...this.stopped } };
+    return { speed: Math.hypot(lv.x, lv.z), heading: (Math.atan2(f.x, f.z) * 180) / Math.PI, motors: this.motorPower, angles, pivots, tipped: up.y < 0.5, stopped: { ...this.stopped } };
   }
 
   dispose() {
@@ -907,7 +1178,8 @@ function stopShape(R: R, part: CatalogPart, inst: { position: [number, number, n
       arr[i * 3 + 2] = q.z;
     });
     const shape = new R.ConvexPolyhedron(arr, null);
-    return { shape, box: new Box3().setFromPoints(pts.map((p) => p.clone().sub(c).multiplyScalar(scale).add(c))), owner };
+    const sp = pts.map((p) => p.clone().sub(c).multiplyScalar(scale).add(c));
+    return { shape, box: new Box3().setFromPoints(sp), owner, pts: sp };
   };
   const full = make(1), shrunk = make(k);
   if (!full || !shrunk) return null;

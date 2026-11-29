@@ -7,6 +7,7 @@ import {
   BoxGeometry,
   CanvasTexture,
   Color,
+  CylinderGeometry,
   DirectionalLight,
   Group,
   HemisphereLight,
@@ -15,6 +16,7 @@ import {
   Mesh,
   MeshStandardMaterial,
   PerspectiveCamera,
+  Quaternion,
   PlaneGeometry,
   Raycaster,
   RepeatWrapping,
@@ -36,6 +38,7 @@ import { buildRig, isHardware, type Actuator, type Rig, type RoleOverride } from
 import { chainKind, chainLinkMatrices, linkGeometry } from '../lib/chain';
 import { ELEMENTS, FIELD_TILES, HALF, loadRapier, MM, Sim, TILE, type Commands, type ElementKind, type Telemetry } from './engine';
 import { Btn } from '../components/ui';
+import { TUBING_HOLDER_COLOR } from '../lib/tubing';
 
 const KEY_PAIRS: [string, string][] = [
   ['1', '2'],
@@ -78,7 +81,8 @@ export default function TestDrive() {
   const [rig, setRig] = useState<Rig | null>(null);
   const [tele, setTele] = useState<Telemetry | null>(null);
   const [follow, setFollow] = useState(true);
-  const [toggles, setToggles] = useState<Record<number, number>>({}); // spinner on/off state per actuator
+  const [toggles, setToggles] = useState<Record<number, number>>({}); // spinner power per actuator, −1…1 (+ = in)
+  const lastMag = useRef<Record<number, number>>({}); // slider speed a key toggles back on to
   const [frontYaw, setFrontYaw] = useState(0);
   const [pad, setPad] = useState(false);
   const togglesRef = useRef(toggles);
@@ -189,6 +193,8 @@ export default function TestDrive() {
             const v = peekVisual(p.sku) ?? visualFor(p.part);
             const m = instanceMatrix(p.inst);
             for (const { geometry, material } of v.meshes) {
+              // surgical tubing: only the holder here; the tubes are drawn bent (below)
+              if (p.part.tubing && (material as MeshStandardMaterial).color?.getHexString() !== new Color(TUBING_HOLDER_COLOR).getHexString()) continue;
               const mesh = new Mesh(geometry, material);
               mesh.matrixAutoUpdate = false;
               mesh.matrix.copy(m);
@@ -224,6 +230,35 @@ export default function TestDrive() {
             chainLinkMatrices(c.rc, phase, frame).forEach((m, i) => mesh.setMatrixAt(i, m));
             mesh.instanceMatrix.needsUpdate = true;
           }
+        };
+
+        // surgical tubing: each piece is a chain of short cylinders following its bend
+        const SEG = 6;
+        const tubeMesh = sim.tubes.length ? new InstancedMesh(new CylinderGeometry(1, 1, 1, 10, 1), new MeshStandardMaterial({ roughness: 0.5, metalness: 0 }), sim.tubes.length * SEG) : null;
+        if (tubeMesh) {
+          tubeMesh.frustumCulled = false;
+          tubeMesh.castShadow = true;
+          const latex = new Color('#d39a5b'), silicone = new Color('#c9cdd4');
+          sim.tubes.forEach((t, k) => {
+            for (let i = 0; i < SEG; i++) tubeMesh.setColorAt(k * SEG + i, t.silicone ? silicone : latex);
+          });
+          scene.add(tubeMesh);
+        }
+        const segM = new Matrix4(), segQ = new Quaternion(), segS = new Vector3(), segD = new Vector3(), segP = new Vector3(), Y = new Vector3(0, 1, 0);
+        const syncTubes = (cm: Matrix4) => {
+          if (!tubeMesh) return;
+          sim.tubes.forEach((t, k) => {
+            const pts = sim.tubePoints(t, t.phi, SEG, cm);
+            for (let i = 0; i < SEG; i++) {
+              segD.subVectors(pts[i + 1], pts[i]);
+              const len = segD.length();
+              segP.addVectors(pts[i], pts[i + 1]).multiplyScalar(0.5);
+              segQ.setFromUnitVectors(Y, segD.multiplyScalar(1 / Math.max(1e-9, len)));
+              segS.set(t.rad, len * 1.08, t.rad);
+              tubeMesh.setMatrixAt(k * SEG + i, segM.compose(segP, segQ, segS));
+            }
+          });
+          tubeMesh.instanceMatrix.needsUpdate = true;
         };
 
         // game elements
@@ -282,7 +317,7 @@ export default function TestDrive() {
         const keys = new Set<string>();
         const onDown = (e: KeyboardEvent) => {
           const t = e.target as HTMLElement;
-          if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
+          if (t && ((t.tagName === 'INPUT' && (t as HTMLInputElement).type !== 'range') || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
           const k = e.key.toLowerCase();
           if (k === 'escape') return;
           keys.add(k);
@@ -291,8 +326,9 @@ export default function TestDrive() {
           controlsRef.current.forEach((a, i) => {
             const pair = KEY_PAIRS[i];
             if (!pair || a.role !== 'spinner') return;
-            if (k === pair[0]) setToggles((s) => ({ ...s, [a.id]: s[a.id] === 1 ? 0 : 1 }));
-            if (k === pair[1]) setToggles((s) => ({ ...s, [a.id]: s[a.id] === -1 ? 0 : -1 }));
+            const mag = lastMag.current[a.id] ?? 1;
+            if (k === pair[0]) setToggles((s) => ({ ...s, [a.id]: (s[a.id] ?? 0) > 0 ? 0 : mag }));
+            if (k === pair[1]) setToggles((s) => ({ ...s, [a.id]: (s[a.id] ?? 0) < 0 ? 0 : -mag }));
           });
           if (k === 'backspace') sim.resetRobot();
           if (['w', 'a', 's', 'd', 'q', 'e', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
@@ -372,6 +408,7 @@ export default function TestDrive() {
             g.matrixWorldNeedsUpdate = true;
           }
           syncChains(cm);
+          syncTubes(cm);
           for (const e of sim.elements) {
             const m = balls.get(e.id);
             if (!m) continue;
@@ -403,7 +440,7 @@ export default function TestDrive() {
         prevChassis.copy(c0);
         raf = requestAnimationFrame(tick);
         setStatus({ phase: 'ready', msg: '' });
-        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read };
+        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read, cam, orbit, setFollow };
 
         cleanup.push(() => {
           ro.disconnect();
@@ -519,35 +556,76 @@ export default function TestDrive() {
 
             <section className="rounded-lg bg-white/5 p-3" data-testid="sim-mechanisms">
               <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-white/50">Mechanisms</div>
-              {controls.length ? (
-                <ul className="space-y-2">
+              {controls.length || rig.bodies.some((b) => b.passive) ? (
+                <ul className="space-y-2.5">
                   {controls.map((a, i) => {
                     const pair = KEY_PAIRS[i];
                     const on = toggles[a.id] ?? 0;
+                    const pct = Math.round(on * 100);
+                    const setPower = (v: number) => {
+                      if (v) lastMag.current[a.id] = Math.abs(v);
+                      setToggles((s) => ({ ...s, [a.id]: v }));
+                    };
                     return (
-                      <li key={a.id} className="flex items-center gap-2" data-testid="sim-mech" data-role={a.role}>
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate font-medium">{a.label}</div>
+                      <li key={a.id} data-testid="sim-mech" data-role={a.role}>
+                        <div className="min-w-0">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className="truncate font-medium">{a.label}</span>
+                            {a.role === 'spinner' && (
+                              <span className={`shrink-0 font-mono text-[11.5px] num ${pct ? 'text-white' : 'text-white/40'}`} data-testid="sim-spin-pct">
+                                {pct > 0 ? `+${pct}% in` : pct < 0 ? `${pct}% out` : 'off'}
+                              </span>
+                            )}
+                          </div>
                           <div className="truncate text-[11px] text-white/45" title={a.name}>
-                            {a.role === 'spinner' ? 'toggle' : 'hold'} {pair ? <><Kbd>{pair[0].toUpperCase()}</Kbd><Kbd>{pair[1].toUpperCase()}</Kbd></> : null}
+                            {a.role === 'spinner' ? 'on / off' : 'hold'} {pair ? <><Kbd>{pair[0].toUpperCase()}</Kbd><Kbd>{pair[1].toUpperCase()}</Kbd></> : null}
                             {pad && PAD_LABELS[i] ? ` · pad ${PAD_LABELS[i]}` : ''}
                             {a.role === 'arm' && tele?.angles[a.id] !== undefined ? ` · ${tele.angles[a.id].toFixed(0)}°` : ''}
                             {tele?.stopped[a.id] ? <span className="text-amber-300" data-testid="sim-stop"> · hard stop</span> : ''}
                           </div>
                         </div>
                         {a.role === 'spinner' && (
-                          <div className="flex gap-1">
-                            <Btn active={on === 1} data-testid="sim-spin-in" onClick={() => setToggles((s) => ({ ...s, [a.id]: on === 1 ? 0 : 1 }))}>
-                              In
-                            </Btn>
-                            <Btn active={on === -1} onClick={() => setToggles((s) => ({ ...s, [a.id]: on === -1 ? 0 : -1 }))}>
-                              Out
+                          <div className="mt-1 flex items-center gap-1.5">
+                            <span className="text-[10.5px] text-sky-300/80">Out</span>
+                            <div className="relative flex-1">
+                              <span className="pointer-events-none absolute left-1/2 top-1/2 h-3 w-px -translate-y-1/2 bg-white/30" />
+                              <input
+                                type="range"
+                                min={-100}
+                                max={100}
+                                step={5}
+                                value={pct}
+                                aria-label={`${a.label} speed`}
+                                data-testid="sim-spin-power"
+                                className="relative w-full cursor-pointer accent-[#ff6a13]"
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  setPower(Math.abs(v) < 8 ? 0 : v / 100);
+                                }}
+                                onPointerUp={(e) => e.currentTarget.blur()}
+                                onKeyUp={(e) => e.currentTarget.blur()}
+                              />
+                            </div>
+                            <span className="text-[10.5px] text-accent">In</span>
+                            <Btn tone="ghost" data-testid="sim-spin-stop" disabled={!pct} onClick={() => setPower(0)} title="Stop">
+                              ■
                             </Btn>
                           </div>
                         )}
                       </li>
                     );
                   })}
+                  {rig.bodies
+                    .filter((b) => b.passive)
+                    .map((b, k) => (
+                      <li key={`p${b.id}`} className="flex items-baseline justify-between gap-2 text-white/75" data-testid="sim-pivot">
+                        <span className="truncate">
+                          Free pivot {rig.bodies.filter((x) => x.passive).length > 1 ? k + 1 : ''}
+                          <span className="ml-1 text-[11px] text-white/40">swings on gravity</span>
+                        </span>
+                        <span className="font-mono text-[11.5px] num">{(tele?.pivots[b.id] ?? 0).toFixed(0)}°</span>
+                      </li>
+                    ))}
                 </ul>
               ) : (
                 <p className="text-[12px] text-white/50">No motor or servo drives anything besides the wheels.</p>

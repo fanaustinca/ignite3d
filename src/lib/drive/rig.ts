@@ -93,6 +93,9 @@ export interface RigBody {
   /** Intake-style rollers (wheels not on the floor) that grab game elements. */
   rollers: RigRoller[];
   label: string;
+  /** A joint with no motor whose parts hang off to one side (a dropped intake, a flip-out arm): it swings under
+   * gravity in the sim and rests on its stops / the floor. */
+  passive?: boolean;
 }
 export interface RigWheel {
   instanceId: string;
@@ -145,12 +148,16 @@ export interface Rig {
   /** Chains drawn with the Chain tool, with the bodies of their two sprockets. */
   chains: { rc: ResolvedChain; a: number; b: number }[];
   notes: string[];
+  /** Parts left out because they don't touch the robot (an assembly placed in the air, not attached yet). */
+  detached: string[];
 }
 
 export type RoleOverride = 'spinner' | 'arm';
 export interface RigOptions {
   /** Per motor / servo instance id: what the user says it is (beats the guess). */
   roles?: Record<string, RoleOverride>;
+  /** Keep assemblies that don't touch the robot (tests build mechanisms in the air next to a drivetrain). */
+  keepDetached?: boolean;
 }
 
 class DSU {
@@ -198,6 +205,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     const b = part.bounds ? new Box3(v3(part.bounds[0]), v3(part.bounds[1])) : new Box3().setFromCenterAndSize(new Vector3(), v3(part.dimensions ?? [10, 10, 10]));
     nodes.push({ rp: { instanceId: inst.instanceId, sku: inst.sku, part, inst }, snaps: worldSnaps(inst, part), box: b.applyMatrix4(m), m, q: q4(inst.quaternion) });
   }
+  const chainLinks = resolveChains(instances, catalog).flatMap(({ resolved }) => (resolved ? [[resolved.a.inst.instanceId, resolved.b.inst.instanceId] as [string, string]] : []));
+  const detached = opts.keepDetached ? [] : dropDetached(nodes, notes, chainLinks);
   const N = nodes.length;
   // virtual nodes: one "output" per motor/servo (the shaft/spline that turns)
   const outOf = new Map<number, number>();
@@ -263,12 +272,22 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   // after everything else is joined (see `deferred`): they are refused when they would weld a shaft to the plate
   // holding its bearings, or a motor's output to the motor's own mount — otherwise the motor "drives" its frame,
   // and an intake on a swinging frame looks like an arm.
-  const motorAx: { ni: number; out: number; o: Vector3; d: Vector3 }[] = [];
+  const motorAx: { ni: number; out: number; o: Vector3; d: Vector3; reach: number }[] = [];
   for (const [ni, out] of outOf) {
     if (!isMotor(nodes[ni].rp.part)) continue;
     const ws = nodes[ni].snaps.find((w) => w.snap.male && BORE.has(w.snap.type));
-    if (ws) motorAx.push({ ni, out, o: ws.pos.clone(), d: ws.normal.clone() });
+    const lb = nodes[ni].rp.part.bounds ?? [[0, 0, 0], [0, 40, 0]];
+    const ms = nodes[ni].rp.part.snapPoints.find((s) => s.male && BORE.has(s.type));
+    if (ws) motorAx.push({ ni, out, o: ws.pos.clone(), d: ws.normal.clone(), reach: Math.max(10, lb[1][1] - (ms?.position[1] ?? 0)) + 2 });
   }
+  /** a round part on motor k's shaft, within the shaft's length (+ a hub's thickness) */
+  const onMotorShaft = (i: number, k: number) => {
+    const ax = motorAx[k];
+    if (!onAxis(i, ax)) return false;
+    const t = spinLine(i).c.clone().sub(ax.o).dot(ax.d);
+    const half = nodes[i].box.getSize(new Vector3()).dot(new Vector3(Math.abs(ax.d.x), Math.abs(ax.d.y), Math.abs(ax.d.z))) / 2;
+    return t > -half - 2 && t - half < ax.reach + 14;
+  };
   const onAxis = (i: number, ax: { o: Vector3; d: Vector3 }) => {
     if (!roundish(i)) return false;
     const { c, d } = spinLine(i);
@@ -291,8 +310,10 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
           for (let dz = -1; dz <= 1; dz++)
             for (const t of grid.get(`${x + dx},${y + dy},${z + dz}`) ?? []) {
               if (t.i <= i || t.s.pos.distanceTo(s.pos) > 0.6 || t.s.normal.dot(s.normal) > -0.98) continue;
-              const shaftish = (isShaft(n.rp.part) && !s.snap.male) || (isShaft(nodes[t.i].rp.part) && !t.s.snap.male);
-              if (shaftish && !BOLT.has(s.snap.type)) continue; // shafts are handled by axis below
+              // shafts are handled by axis below: a shaft end flush with a plate (an E-clip shoulder on a channel face)
+              // turns against it, it is never welded to it
+              const shaftish = isShaft(n.rp.part) || isShaft(nodes[t.i].rp.part);
+              if (shaftish && !(BOLT.has(s.snap.type) && BOLT.has(t.s.snap.type))) continue;
               // a motor's male output snap touching a bore: that bore turns with the motor output, not the motor body
               const outA = s.snap.male && BORE.has(s.snap.type) && outOf.has(i);
               const outB = t.s.snap.male && BORE.has(t.s.snap.type) && outOf.has(t.i);
@@ -309,8 +330,12 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
                 const ca = axleContact(i, t.i), cb = !ca && axleContact(t.i, i);
                 if (ca || cb) {
                   const [a, b] = ca ? [i, t.i] : [t.i, i];
-                  deferred.push({ a, b, k: motorAx.findIndex((ax) => onAxis(a, ax)) });
-                  continue;
+                  const k = motorAx.findIndex((ax) => onAxis(a, ax));
+                  // (the motor's own mounting screws pass right there: they don't bolt the gear to the plate)
+                  if (!screwed(s.pos) || (k >= 0 && onMotorShaft(a, k))) {
+                    deferred.push({ a, b, k });
+                    continue;
+                  }
                 }
                 rigid.union(i, t.i, 'contact ' + s.snap.type + '/' + t.s.snap.type);
               }
@@ -337,6 +362,15 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       else if (spin) revolute.push({ a: oi, b: si, o: ax.o.clone(), d: ax.d.clone(), weak: !bearingLike(oi) });
     });
   });
+  // a 14 mm-bore wheel / gear / sprocket on a shaft, up against a hub that is locked on that shaft: it is bolted to
+  // the hub (hub-mount parts), screws drawn or not
+  for (const e of revolute) {
+    if (!e.weak || !roundish(e.a) || !(wheelInfo(nodes[e.a].rp.part) || toothInfo(nodes[e.a].rp.part))) continue;
+    const r = rigid.find(e.b);
+    const eb = nodes[e.a].box.clone().expandByScalar(0.8);
+    const hub = nodes.findIndex((o, j) => j !== e.a && j !== e.b && !hw[j] && rigid.find(j) === r && roundish(j) && /hub/i.test(o.rp.part.name) && o.box.intersectsBox(eb));
+    if (hub >= 0) rigid.union(e.a, hub, 'hub-mount');
+  }
 
   // ---- 3. motor outputs: bores on the output axis within the shaft's reach
   for (const ni of actuatorNodes) {
@@ -356,6 +390,9 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
         })());
         if (!on) return;
         if (!bearingLike(oi)) rigid.union(out, oi, 'motor-out');
+        // the motor shaft turning in a bearing of another part: that part can swing about the motor axis (an intake
+        // that pivots on its roller motor's shaft)
+        else revolute.push({ a: oi, b: ni, o: ws.pos.clone(), d: ws.normal.clone(), weak: true });
       });
       revolute.push({ a: ni, b: out, o: ws.pos.clone(), d: ws.normal.clone() });
     } else {
@@ -392,6 +429,9 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   for (const { a, b, k } of deferred) {
     // a motor bolted to nothing: the plate its shaft runs through is its mount (screws just not drawn)
     if (k >= 0 && alone(motorAx[k].ni) && rigid.find(b) !== rigid.find(motorAx[k].out)) rigid.union(motorAx[k].ni, b, 'motor mount (assumed)');
+    // a gear / sprocket / hub on the motor's shaft turns with the motor (a hub-mount gear on a hub), not with the
+    // plate it rubs against: power is traced from the motor through its gears
+    else if (k >= 0 && !bearingLike(a) && onMotorShaft(a, k)) rigid.union(a, motorAx[k].out, 'on motor shaft');
     else if (!weldsJoint(a, b)) rigid.union(a, b, 'contact (axle)');
   }
 
@@ -672,7 +712,9 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       const axle = new Vector3(1, 0, 0).applyQuaternion(n.q);
       const c = new Vector3().applyMatrix4(n.m);
       const s = Math.sqrt(Math.max(0, 1 - axle.y * axle.y)); // rim reach in Y
-      return Math.max(n.box.min.y, c.y - wi.radius * s - (wi.width / 2) * Math.abs(axle.y));
+      // surgical tubing folds out of the way: only its printed holder can hold the robot up
+      const r = n.rp.part.tubing ? holderDims(n.rp.part.tubing).r : wi.radius;
+      return Math.max(n.box.min.y, c.y - r * s - (wi.width / 2) * Math.abs(axle.y));
     }
     return n.box.min.y;
   };
@@ -702,7 +744,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       if (!wi) continue;
       const centre = new Vector3().applyMatrix4(instanceMatrix(p.inst));
       const axle = new Vector3(1, 0, 0).applyQuaternion(q4(p.inst.quaternion)).normalize();
-      if (Math.abs(axle.y) < 0.35 && centre.y - wi.radius < groundY + 6 && (b.axis || b.id !== chassis) && !overrideOf(b) && (!INTAKE_WHEEL.test(p.part.name) || centre.y - wi.radius < frameBottom - 1.5)) floorCandidates.push({ b, p });
+      const reach = p.part.tubing ? holderDims(p.part.tubing).r : wi.radius; // tubing folds; its holder is what rolls
+      if (Math.abs(axle.y) < 0.35 && centre.y - reach < groundY + 6 && (b.axis || b.id !== chassis) && !overrideOf(b) && (!INTAKE_WHEEL.test(p.part.name) || centre.y - reach < frameBottom - 1.5)) floorCandidates.push({ b, p });
     }
   }
   // soft intake wheels on a single shaft near the floor are an intake that reaches the ground, not a drivetrain
@@ -788,6 +831,48 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     else if (b.axis) b.label = 'Free joint';
     else b.label = 'Welded';
   }
+  // a frame that only holds the bearings a roller / wheel shaft spins in doesn't spin with that shaft: hang it on
+  // whatever the shaft itself is mounted on
+  const spinning = (id: number) => {
+    const d = bodies[id].drive;
+    return !!d && !!bodies[id].axis && (actuators[d.actuator].role === 'spinner' || actuators[d.actuator].role === 'drive');
+  };
+  for (const b of bodies) {
+    if (b.drive || b.parent === null) continue;
+    let p: number | null = b.parent;
+    while (p !== null && p !== chassis && spinning(p)) p = bodies[p].parent;
+    if (p !== b.parent) b.parent = p ?? chassis;
+  }
+  // free pivots: no motor, parts hanging off to one side of a level-ish axis -> they swing under gravity in the sim
+  const under = (b: RigBody, anc: number) => {
+    for (let cur: number | null = b.id; cur !== null; cur = bodies[cur].parent) if (cur === anc) return true;
+    return false;
+  };
+  let passive = 0;
+  for (const b of bodies) {
+    if (!b.axis || !b.pivot || b.drive || b.parent === null || b.id === chassis || b.round || b.wheels.length || Math.abs(b.axis.y) > 0.6) continue;
+    let m = 0;
+    const c = new Vector3();
+    for (const o of bodies) {
+      if (!under(o, b.id)) continue;
+      if (o.wheels.length) {
+        m = -1; // a free pivot carrying drive wheels (a rocker / bogie): out of scope, keep it held
+        break;
+      }
+      for (const p of o.parts) {
+        const pb = p.part.bounds ? new Box3(v3(p.part.bounds[0]), v3(p.part.bounds[1])).applyMatrix4(instanceMatrix(p.inst)) : null;
+        if (!pb) continue;
+        m += p.part.massGrams;
+        c.addScaledVector(pb.getCenter(new Vector3()), p.part.massGrams);
+      }
+    }
+    if (m < 25) continue;
+    c.multiplyScalar(1 / m);
+    if (distToLine(c, b.pivot, b.axis) < 12) continue;
+    b.passive = true;
+    b.label = 'Free pivot';
+    passive++;
+  }
 
   // ---- 11. drivetrain kind
   let kind: Rig['drive']['kind'] = 'none';
@@ -812,7 +897,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   if (carried) notes.push(`${carried} part${carried > 1 ? 's' : ''} not joined by holes ride along with what they touch.`);
   if (welded) notes.push(`${welded} loose assembl${welded > 1 ? 'ies are' : 'y is'} held to the chassis.`);
   if (nodes.some((n) => isSlide(n.rp.part))) notes.push('Linear slides are held at their current extension in this beta.');
-  const freeJoints = bodies.filter((b) => b.axis && !b.drive && b.id !== chassis).length;
+  if (passive) notes.push(`${passive} free pivot${passive > 1 ? 's' : ''} with no motor swing${passive > 1 ? '' : 's'} on gravity and rest${passive > 1 ? '' : 's'} on stoppers / the floor.`);
+  const freeJoints = bodies.filter((b) => b.axis && !b.drive && !b.passive && b.id !== chassis && b.parts.some((p) => !isBearing(p.part) && !isHardware(p.part))).length;
   if (freeJoints) notes.push(`${freeJoints} joint${freeJoints > 1 ? 's turn' : ' turns'} freely with no motor — held still.`);
   for (const j of jammed) notes.push(`${j}: what’s on its shaft is joined to the frame it’s mounted on, so it can’t turn. Is a part on the shaft screwed to, or touching, a plate without a bearing?`);
   for (const a of actuators) if (a.role === 'idle' && !jammed.includes(a.name.split('(')[0].trim())) notes.push(`${a.name.split('(')[0].trim()}: nothing is mounted on its output.`);
@@ -835,7 +921,60 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     }
   }
   // tidy: drop empty virtual bodies from the list order but keep ids stable
-  return { bodies, actuators, couplings, groundY, mass, cog, drive: { kind, wheels: driveWheels.length, motors: motors.length }, chains, notes };
+  return { bodies, actuators, couplings, groundY, mass, cog, drive: { kind, wheels: driveWheels.length, motors: motors.length }, chains, notes, detached };
+}
+
+/**
+ * Leave out assemblies that don't touch the robot (a turret built in the air, not mounted yet): they would
+ * otherwise be glued to the chassis, and their motors / rollers counted as the robot's. Touching = bounding boxes
+ * within ~3 mm. The robot is the heaviest group that reaches the floor.
+ */
+function dropDetached(nodes: Node[], notes: string[], chains: [string, string][]): string[] {
+  const n = nodes.length;
+  if (n < 2) return [];
+  const dsu = new DSU(n);
+  const boxes = nodes.map((x) => x.box.clone().expandByScalar(1.5));
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) if (boxes[i].intersectsBox(boxes[j])) dsu.union(i, j);
+  // a drawn chain ties its two sprockets together (a motor hung on its chain counts as attached)
+  const idx = new Map(nodes.map((x, i) => [x.rp.instanceId, i]));
+  for (const [a, b] of chains) if (idx.has(a) && idx.has(b)) dsu.union(idx.get(a)!, idx.get(b)!);
+  const groups = new Map<number, number[]>();
+  for (let i = 0; i < n; i++) (groups.get(dsu.find(i)) ?? groups.set(dsu.find(i), []).get(dsu.find(i))!).push(i);
+  if (groups.size < 2) return [];
+  let floor = Infinity;
+  for (const x of nodes) floor = Math.min(floor, x.box.min.y);
+  const stat = [...groups.values()].map((ids) => {
+    let mass = 0, bottom = Infinity;
+    for (const i of ids) {
+      mass += Math.max(0.5, nodes[i].rp.part.massGrams);
+      bottom = Math.min(bottom, nodes[i].box.min.y);
+    }
+    return { ids, mass, bottom, score: mass * (bottom < floor + 30 ? 1 : 0.02) };
+  });
+  stat.sort((a, b) => b.score - a.score);
+  const drop = new Set<number>();
+  let loose = 0;
+  for (const g of stat.slice(1)) {
+    for (const i of g.ids) drop.add(i);
+    const real = g.ids.filter((i) => !isHardware(nodes[i].rp.part));
+    if (real.length < 3) {
+      loose += real.length;
+      continue;
+    }
+    const names = new Map<string, number>();
+    for (const i of real) {
+      const gn = nodes[i].rp.inst.groupName;
+      if (gn) names.set(gn, (names.get(gn) ?? 0) + 1);
+    }
+    const top = [...names.entries()].sort((a, b) => b[1] - a[1])[0];
+    const what = top && top[1] >= real.length * 0.6 ? `“${top[0]}”` : `An assembly of ${real.length} parts`;
+    const where = g.bottom > floor + 30 ? `, ${Math.round(g.bottom - floor)} mm up in the air,` : '';
+    notes.push(`${what}${where} doesn’t touch the robot, so it is left out of Live Test. Attach it to try it.`);
+  }
+  if (loose) notes.push(`${loose} loose part${loose > 1 ? 's' : ''} not touching the robot ${loose > 1 ? 'are' : 'is'} left out.`);
+  const out = [...drop].map((i) => nodes[i].rp.instanceId);
+  for (let i = n - 1; i >= 0; i--) if (drop.has(i)) nodes.splice(i, 1);
+  return out;
 }
 
 export const rigChassis = (rig: Rig) => rig.bodies.find((b) => b.label === 'Chassis')!;

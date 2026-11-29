@@ -4,7 +4,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import type { CatalogPart, PlacedInstance, SnapPoint } from '../../types/cad';
 import { BUILTIN_CATALOG, USING_REAL_CATALOG } from '../../data/catalog';
 import { buildExampleRobot } from '../example';
-import { buildRig } from './rig';
+import { buildRig as buildRig0, type RigOptions } from './rig';
+
+// these tests build mechanisms in the air beside a drivetrain: keep them (Live Test itself leaves such parts out)
+const buildRig = (l: PlacedInstance[], c: Record<string, CatalogPart>, o: RigOptions = {}) => buildRig0(l, c, { keepDetached: true, ...o });
 import { loadRapier, Sim } from '../../sim/engine';
 
 const PARTS = 'public/parts';
@@ -230,48 +233,53 @@ describe.skipIf(!real)('Live Test surgical tubing', () => {
 });
 
 // ---------------------------------------------------------------- StarterBot-style swinging intake (user report)
+async function swingingIntake(origin: [number, number, number] = [0, 260, 0]) {
+  const { Quaternion, Vector3 } = await import('three');
+  const { mateTransform, worldSnaps, snapUp } = await import('../snap');
+  let n = 0;
+  const mk = (sku: string, t: { position: InstanceType<typeof Vector3>; quaternion: InstanceType<typeof Quaternion> }, id?: string): PlacedInstance => ({ instanceId: id ?? `P${n++}-${sku}`, sku, position: t.position.toArray() as [number, number, number], quaternion: [t.quaternion.x, t.quaternion.y, t.quaternion.z, t.quaternion.w], hidden: false, ghosted: false });
+  const C = mk('1120-0013-0336', { position: new Vector3(...origin), quaternion: new Quaternion() }, 'FRAME');
+  const cs = worldSnaps(C, cat[C.sku]);
+  const cc = new Vector3(...origin);
+  const face = cs.filter((s) => s.snap.type === 'bearing_14mm' && !s.snap.male && Math.abs(s.normal.y) < 0.1 && s.pos.clone().sub(cc).dot(s.normal) > 10);
+  const n0 = face[0].normal.clone();
+  const holes = face.filter((s) => s.normal.dot(n0) > 0.99).sort((a, b) => a.pos.x + a.pos.z - (b.pos.x + b.pos.z));
+  const inner = (s: (typeof holes)[0]) => cs.find((t) => t.snap.holeId === s.snap.holeId && t.normal.dot(n0) < -0.99)!;
+  const [S1, S2] = [holes[0], holes[1]];
+  const Sp = holes[holes.length - 1];
+  expect(S1.pos.distanceTo(S2.pos)).toBeCloseTo(24, 3); // 20T + 40T MOD 0.8 mesh at one hole pitch
+  const list: PlacedInstance[] = [...buildExampleRobot(cat), C];
+  const onto = (sku: string, pick: (s: SnapPoint) => boolean, target: { pos: InstanceType<typeof Vector3>; normal: InstanceType<typeof Vector3> }, id?: string) => {
+    const inst = mk(sku, mateTransform(cat[sku].snapPoints.find(pick)!, { ...target, up: snapUp(S1.snap) }), id);
+    list.push(inst);
+    return inst;
+  };
+  const outerRex = (inst: PlacedInstance) => worldSnaps(inst, cat[inst.sku]).filter((s) => s.snap.type === 'rex_8mm' && !s.snap.male && s.normal.dot(n0) > 0.99).sort((a, b) => b.pos.dot(n0) - a.pos.dot(n0))[0];
+  const shaftAlong = (at: InstanceType<typeof Vector3>, id: string) => {
+    const sh = '2106-4008-0800';
+    const q = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), n0);
+    list.push(mk(sh, { position: at.clone().addScaledVector(n0, 30), quaternion: q }, id));
+  };
+  // roller: bearing pressed in from the inside, 40T gear against the OUTSIDE face of the plate, gecko wheel beyond it
+  onto('1611-0514-4008', (s) => s.type === 'bearing_14mm' && !!s.male, { pos: inner(S1).pos, normal: inner(S1).normal }, 'BEARING');
+  const G = onto('2303-4008-0040', (s) => s.type === 'rex_8mm', { pos: S1.pos, normal: S1.normal }, 'GEAR');
+  onto('3613-4008-0048', (s) => s.type === 'rex_8mm', { pos: outerRex(G).pos, normal: outerRex(G).normal }, 'WHEEL');
+  shaftAlong(S1.pos, 'ROLLERSHAFT');
+  // motor inside the frame, output through the next hole, 20T pinion against the outside face
+  const ms = cat['5203-2402-0019'].snapPoints.find((s) => s.male && s.type === 'rex_8mm')!;
+  list.push(mk('5203-2402-0019', mateTransform(ms, { pos: inner(S2).pos, normal: n0.clone().negate(), up: new Vector3(0, 1, 0) }), 'MOTOR'));
+  onto('2303-4008-0020', (s) => s.type === 'rex_8mm', { pos: S2.pos, normal: S2.normal }, 'PINION');
+  // pivot: a hub on the frame's far hole, a shaft through it, turning in a bearing (the frame swings freely)
+  const H = onto('1309-0016-4008', (s) => s.type === 'rex_8mm', { pos: Sp.pos, normal: Sp.normal }, 'PIVOTHUB');
+  onto('1611-0514-4008', (s) => s.type === 'rex_8mm' && !s.male, { pos: outerRex(H).pos, normal: outerRex(H).normal }, 'PIVOTBEARING');
+  shaftAlong(Sp.pos, 'PIVOTSHAFT');
+  return list;
+}
+
+
 describe.skipIf(!real)('Live Test intake on a swinging frame', () => {
   it('a geared intake whose motor rides on a free-pivoting frame is an intake, not an arm (gears touching the plate)', async () => {
-    const { Quaternion, Vector3 } = await import('three');
-    const { mateTransform, worldSnaps, snapUp } = await import('../snap');
-    let n = 0;
-    const mk = (sku: string, t: { position: InstanceType<typeof Vector3>; quaternion: InstanceType<typeof Quaternion> }, id?: string): PlacedInstance => ({ instanceId: id ?? `P${n++}-${sku}`, sku, position: t.position.toArray() as [number, number, number], quaternion: [t.quaternion.x, t.quaternion.y, t.quaternion.z, t.quaternion.w], hidden: false, ghosted: false });
-    const origin: [number, number, number] = [0, 260, 0];
-    const C = mk('1120-0013-0336', { position: new Vector3(...origin), quaternion: new Quaternion() }, 'FRAME');
-    const cs = worldSnaps(C, cat[C.sku]);
-    const cc = new Vector3(...origin);
-    const face = cs.filter((s) => s.snap.type === 'bearing_14mm' && !s.snap.male && Math.abs(s.normal.y) < 0.1 && s.pos.clone().sub(cc).dot(s.normal) > 10);
-    const n0 = face[0].normal.clone();
-    const holes = face.filter((s) => s.normal.dot(n0) > 0.99).sort((a, b) => a.pos.x + a.pos.z - (b.pos.x + b.pos.z));
-    const inner = (s: (typeof holes)[0]) => cs.find((t) => t.snap.holeId === s.snap.holeId && t.normal.dot(n0) < -0.99)!;
-    const [S1, S2] = [holes[0], holes[1]];
-    const Sp = holes[holes.length - 1];
-    expect(S1.pos.distanceTo(S2.pos)).toBeCloseTo(24, 3); // 20T + 40T MOD 0.8 mesh at one hole pitch
-    const list: PlacedInstance[] = [...buildExampleRobot(cat), C];
-    const onto = (sku: string, pick: (s: SnapPoint) => boolean, target: { pos: InstanceType<typeof Vector3>; normal: InstanceType<typeof Vector3> }, id?: string) => {
-      const inst = mk(sku, mateTransform(cat[sku].snapPoints.find(pick)!, { ...target, up: snapUp(S1.snap) }), id);
-      list.push(inst);
-      return inst;
-    };
-    const outerRex = (inst: PlacedInstance) => worldSnaps(inst, cat[inst.sku]).filter((s) => s.snap.type === 'rex_8mm' && !s.snap.male && s.normal.dot(n0) > 0.99).sort((a, b) => b.pos.dot(n0) - a.pos.dot(n0))[0];
-    const shaftAlong = (at: InstanceType<typeof Vector3>, id: string) => {
-      const sh = '2106-4008-0800';
-      const q = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), n0);
-      list.push(mk(sh, { position: at.clone().addScaledVector(n0, 30), quaternion: q }, id));
-    };
-    // roller: bearing pressed in from the inside, 40T gear against the OUTSIDE face of the plate, gecko wheel beyond it
-    onto('1611-0514-4008', (s) => s.type === 'bearing_14mm' && !!s.male, { pos: inner(S1).pos, normal: inner(S1).normal }, 'BEARING');
-    const G = onto('2303-4008-0040', (s) => s.type === 'rex_8mm', { pos: S1.pos, normal: S1.normal }, 'GEAR');
-    onto('3613-4008-0048', (s) => s.type === 'rex_8mm', { pos: outerRex(G).pos, normal: outerRex(G).normal }, 'WHEEL');
-    shaftAlong(S1.pos, 'ROLLERSHAFT');
-    // motor inside the frame, output through the next hole, 20T pinion against the outside face
-    const ms = cat['5203-2402-0019'].snapPoints.find((s) => s.male && s.type === 'rex_8mm')!;
-    list.push(mk('5203-2402-0019', mateTransform(ms, { pos: inner(S2).pos, normal: n0.clone().negate(), up: new Vector3(0, 1, 0) }), 'MOTOR'));
-    onto('2303-4008-0020', (s) => s.type === 'rex_8mm', { pos: S2.pos, normal: S2.normal }, 'PINION');
-    // pivot: a hub on the frame's far hole, a shaft through it, turning in a bearing (the frame swings freely)
-    const H = onto('1309-0016-4008', (s) => s.type === 'rex_8mm', { pos: Sp.pos, normal: Sp.normal }, 'PIVOTHUB');
-    onto('1611-0514-4008', (s) => s.type === 'rex_8mm' && !s.male, { pos: outerRex(H).pos, normal: outerRex(H).normal }, 'PIVOTBEARING');
-    shaftAlong(Sp.pos, 'PIVOTSHAFT');
+    const list = await swingingIntake();
 
     const rig = buildRig(list, cat);
     const bodyOf = (id: string) => rig.bodies.find((b) => b.parts.some((p) => p.instanceId === id))!;
@@ -285,13 +293,210 @@ describe.skipIf(!real)('Live Test intake on a swinging frame', () => {
     expect(motor.label).toBe('Intake');
     expect(bodyOf('WHEEL').drive?.actuator).toBe(motor.id);
     expect(Math.abs(bodyOf('WHEEL').drive!.ratio)).toBeCloseTo(0.5, 3);
-    // the sim spins the roller and leaves the frame where it is
+    // nothing drives the frame: it is a free pivot (it swings on gravity, the motor doesn't swing it)
+    expect(bodyOf('FRAME').passive).toBe(true);
+    expect(bodyOf('FRAME').drive).toBeUndefined();
+    const R = await loadRapier();
+    const run = (power: number) => {
+      const sim = new Sim(R, rig, cat, () => null);
+      for (let i = 0; i < 60; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: { [motor.id]: power } }, 1 / 120);
+      const out = { roller: sim.moving.get(bodyOf('WHEEL').id)!.angle, frame: sim.moving.get(bodyOf('FRAME').id)!.angle };
+      sim.dispose();
+      return out;
+    };
+    const on = run(1), off = run(0);
+    expect(Math.abs(on.roller)).toBeGreaterThan(5); // roller spun (rad)
+    expect(Math.abs(off.roller)).toBeLessThan(1e-6);
+    expect(on.frame).toBeCloseTo(off.frame, 3); // the motor didn't swing the frame like an arm
+  });
+});
+
+// ---------------------------------------------------------------- StarterBot intake (user report #2)
+/**
+ * Motor bolted inside a channel; a 100T hub-mount gear on its shaft outside, its holes lined up with the motor's
+ * screws; a 20T pinion on the roller shaft two holes along, the roller's E-clip shaft end flush with the channel.
+ */
+async function starterIntake(origin: [number, number, number]) {
+  const { Quaternion, Vector3 } = await import('three');
+  const { mateTransform, worldSnaps, snapUp } = await import('../snap');
+  const { planJointFasteners } = await import('../../store/useCadStore');
+  let n = 0;
+  const mk = (sku: string, t: { position: InstanceType<typeof Vector3>; quaternion: InstanceType<typeof Quaternion> }, id?: string): PlacedInstance => ({ instanceId: id ?? `Q${n++}-${sku}`, sku, position: t.position.toArray() as [number, number, number], quaternion: [t.quaternion.x, t.quaternion.y, t.quaternion.z, t.quaternion.w], hidden: false, ghosted: false });
+  const C = mk('1120-0013-0336', { position: new Vector3(...origin), quaternion: new Quaternion() }, 'CHANNEL');
+  const cs = worldSnaps(C, cat[C.sku]);
+  const cc = new Vector3(...origin);
+  const face = cs.filter((s) => s.snap.type === 'bearing_14mm' && !s.snap.male && Math.abs(s.normal.y) < 0.1 && s.pos.clone().sub(cc).dot(s.normal) > 10);
+  const n0 = face[0].normal.clone();
+  const holes = face.filter((s) => s.normal.dot(n0) > 0.99).sort((a, b) => a.pos.x + a.pos.z - (b.pos.x + b.pos.z));
+  const inner = (s: (typeof holes)[0]) => cs.find((t) => t.snap.holeId === s.snap.holeId && t.normal.dot(n0) < -0.99)!;
+  const [S1, , S3] = holes;
+  expect(S1.pos.distanceTo(S3.pos)).toBeCloseTo(48, 3); // 100T + 20T MOD 0.8
+  const list: PlacedInstance[] = [C];
+  const up = snapUp(S1.snap);
+  const onto = (sku: string, pick: (s: SnapPoint) => boolean, target: { pos: InstanceType<typeof Vector3>; normal: InstanceType<typeof Vector3> }, id: string) => {
+    const inst = mk(sku, mateTransform(cat[sku].snapPoints.find(pick)!, { ...target, up }), id);
+    list.push(inst);
+    return inst;
+  };
+  // motor inside, shaft out through S3, bolted with screws through the channel
+  const ms = cat['5203-2402-0051'].snapPoints.find((s) => s.male && s.type === 'rex_8mm')!;
+  list.push(mk('5203-2402-0051', mateTransform(ms, { pos: inner(S3).pos, normal: n0.clone().negate(), up: new Vector3(0, 1, 0) }), 'MOTOR'));
+  // 100T hub-mount gear flat on the outside face round the motor shaft, hub on the shaft beyond it
+  const G = onto('2302-0014-0100', (s) => s.type === 'bearing_14mm' && v(s.normal).y < 0, { pos: S3.pos, normal: S3.normal }, 'BIGGEAR');
+  const gOut = worldSnaps(G, cat[G.sku]).find((s) => s.snap.type === 'bearing_14mm' && s.normal.dot(n0) > 0.99)!;
+  onto('1309-0016-4008', (s) => s.type === 'rex_8mm' && v(s.normal).y < 0, { pos: gOut.pos, normal: gOut.normal }, 'HUB');
+  list.push(...planJointFasteners(list, cat, null, 4).added);
+  // roller: bearing from the inside, 20T pinion on the outside face (in line with the 100T), gecko wheel beyond
+  onto('1611-0514-4008', (s) => s.type === 'bearing_14mm' && !!s.male, { pos: inner(S1).pos, normal: inner(S1).normal }, 'BEARING');
+  const P = onto('2303-4008-0020', (s) => s.type === 'rex_8mm', { pos: S1.pos, normal: S1.normal }, 'PINION');
+  const pOut = worldSnaps(P, cat[P.sku]).filter((s) => s.snap.type === 'rex_8mm' && s.normal.dot(n0) > 0.99).sort((a, b) => b.pos.dot(n0) - a.pos.dot(n0))[0];
+  const W = onto('3613-4008-0048', (s) => s.type === 'rex_8mm', { pos: pOut.pos, normal: pOut.normal }, 'WHEEL');
+  // then a hub, and a 14 mm-bore gecko wheel pressed on the hub's face (hub-mount, screws not drawn)
+  const outerOf = (inst: PlacedInstance, type: string) => worldSnaps(inst, cat[inst.sku]).filter((s) => s.snap.type === type && s.normal.dot(n0) > 0.99).sort((a, b) => b.pos.dot(n0) - a.pos.dot(n0))[0];
+  const H2 = onto('1309-0016-4008', (s) => s.type === 'rex_8mm' && v(s.normal).y < 0, outerOf(W, 'rex_8mm'), 'HUB2');
+  onto('3613-0014-0072', (s) => s.type === 'bearing_14mm' && s.normal[0] > 0, outerOf(H2, 'rex_8mm'), 'BIGWHEEL');
+  // E-clip shaft whose clip end sits exactly on the channel's inside face
+  const sh = '2106-4008-1200';
+  const half = cat[sh].bounds![1][1];
+  list.push(mk(sh, { position: inner(S1).pos.clone().addScaledVector(n0, half), quaternion: new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), n0) }, 'SHAFT'));
+  return { list, n0 };
+}
+const v = (a: [number, number, number]) => ({ x: a[0], y: a[1], z: a[2] });
+
+describe.skipIf(!real)('Live Test StarterBot-style intake', () => {
+  it('power is traced motor -> 100T gear -> 20T pinion -> roller; the channel never spins with the roller', async () => {
+    const { worldSnaps } = await import('../snap');
+    const { list } = await starterIntake([0, 300, 0]);
+    // the shaft end really is flush with the channel face (the old weld)
+    const sEnds = worldSnaps(list.find((i) => i.instanceId === 'SHAFT')!, cat['2106-4008-1200']).filter((s) => s.snap.male);
+    const ch = worldSnaps(list.find((i) => i.instanceId === 'CHANNEL')!, cat['1120-0013-0336']);
+    expect(sEnds.some((e) => ch.some((c) => c.pos.distanceTo(e.pos) < 0.6 && c.normal.dot(e.normal) < -0.98))).toBe(true);
+    expect(list.some((i) => /^2800-/.test(i.sku)), 'motor screws were planned').toBe(true);
+    const rig = buildRig([...buildExampleRobot(cat), ...list], cat);
+    const bodyOf = (id: string) => rig.bodies.find((b) => b.parts.some((p) => p.instanceId === id))!;
+    const motor = rig.actuators.find((a) => a.instanceId === 'MOTOR')!;
+    expect(bodyOf('BIGGEAR').id, 'the hub-mount gear turns with the motor').toBe(motor.body);
+    expect(bodyOf('HUB').id).toBe(motor.body);
+    expect(bodyOf('SHAFT').id).toBe(bodyOf('WHEEL').id);
+    expect(bodyOf('PINION').id).toBe(bodyOf('WHEEL').id);
+    expect(bodyOf('BIGWHEEL').id, 'a 14 mm-bore wheel on a hub turns with the shaft').toBe(bodyOf('WHEEL').id);
+    expect(bodyOf('SHAFT').id, 'the roller is not welded to the channel').not.toBe(bodyOf('CHANNEL').id);
+    expect(bodyOf('CHANNEL').drive).toBeUndefined();
+    expect(rig.couplings.some((c) => c.kind === 'gear')).toBe(true);
+    expect(motor.role, rig.notes.join(' | ')).toBe('spinner');
+    expect(motor.label).toBe('Intake');
+    expect(Math.abs(bodyOf('WHEEL').drive!.ratio)).toBeCloseTo(5, 3);
+    expect(bodyOf('WHEEL').round).toBe(true);
+  });
+
+  it('a turret built in the air (not attached yet) is left out instead of joining the transfer', async () => {
+    const { list } = await starterIntake([0, 600, 0]);
+    const base = [...buildExampleRobot(cat), ...(await mechModule([0, 120, 0])).list];
+    const turret = list.map((i) => ({ ...i, groupName: 'Turret' }));
+    const withTurret = buildRig0([...base, ...turret], cat);
+    const without = buildRig0(base, cat);
+    expect(withTurret.detached.filter((id) => !turret.some((t) => t.instanceId === id)).map((id) => base.find((b) => b.instanceId === id)?.sku)).toEqual([]);
+    expect(withTurret.detached.length).toBe(turret.length);
+    expect(withTurret.notes.some((x) => /Turret/.test(x) && /left out/.test(x))).toBe(true);
+    expect(withTurret.actuators.map((a) => a.label)).toEqual(without.actuators.map((a) => a.label));
+    expect(withTurret.mass).toBeCloseTo(without.mass, 6);
+  });
+});
+
+describe.skipIf(!real)('Live Test free pivots + bending tubing', () => {
+  const settle = async (list: PlacedInstance[], sec = 2, act: (rig: ReturnType<typeof buildRig>) => Record<number, number> = () => ({})) => {
+    const rig = buildRig(list, cat);
     const R = await loadRapier();
     const sim = new Sim(R, rig, cat, () => null);
-    for (let i = 0; i < 60; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: { [motor.id]: 1 } }, 1 / 120);
-    expect(Math.abs(sim.moving.get(bodyOf('WHEEL').id)!.angle)).toBeGreaterThan(5); // roller spun (rad)
-    const frame = sim.moving.get(bodyOf('FRAME').id);
-    expect(frame ? Math.abs(frame.angle) : 0).toBeLessThan(1e-6); // the frame didn't swing like an arm
+    const a = act(rig);
+    for (let i = 0; i < sec * 120; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: a }, 1 / 120);
+    return { rig, sim };
+  };
+  const frameBox = async (sim: Sim, rig: ReturnType<typeof buildRig>, id: string) => {
+    const { Box3, Vector3 } = await import('three');
+    const { instanceMatrix, v3 } = await import('../snap');
+    const b = rig.bodies.find((x) => x.parts.some((p) => p.instanceId === id))!;
+    const p = b.parts.find((x) => x.instanceId === id)!;
+    const box = new Box3(v3(p.part.bounds![0]), v3(p.part.bounds![1])).applyMatrix4(instanceMatrix(p.inst));
+    const W = sim.bodyWorld(b.id).clone().multiply(new (await import('three')).Matrix4().makeScale(0.001, 0.001, 0.001));
+    const pts: InstanceType<typeof Vector3>[] = [];
+    for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) pts.push(new Vector3(x, y, z).applyMatrix4(W));
+    return pts;
+  };
+
+  it('an intake on a free pivot drops under gravity and comes to rest on a stopper', async () => {
+    const { Box3, Vector3 } = await import('three');
+    const { instanceMatrix, v3 } = await import('../snap');
+    const base = await swingingIntake([0, 260, 460]);
+    const free = await settle(base);
+    const fb = free.rig.bodies.find((b) => b.parts.some((p) => p.instanceId === 'FRAME'))!;
+    expect(fb.passive).toBe(true);
+    const freeAngle = Math.abs(free.sim.moving.get(fb.id)!.angle);
+    expect(freeAngle, 'swings down a long way with nothing under it').toBeGreaterThan(0.8);
+    free.sim.dispose();
+    // a stopper block on the robot, 10 mm under the frame
+    const F = base.find((i) => i.instanceId === 'FRAME')!;
+    const fbox = new Box3(v3(cat[F.sku].bounds![0]), v3(cat[F.sku].bounds![1])).applyMatrix4(instanceMatrix(F));
+    const stopSku = '1602-0032-0004';
+    const sb = cat[stopSku].bounds!;
+    const c = fbox.getCenter(new Vector3());
+    const stop: PlacedInstance = { instanceId: 'STOP', sku: stopSku, position: [c.x, fbox.min.y - 10 - sb[1][1], c.z], quaternion: [0, 0, 0, 1], hidden: false, ghosted: false };
+    const withStop = await settle([...base, stop]);
+    const sbody = withStop.rig.bodies.find((b) => b.parts.some((p) => p.instanceId === 'FRAME'))!;
+    const m = withStop.sim.moving.get(sbody.id)!;
+    expect(Math.abs(m.angle), `free ${freeAngle}`).toBeLessThan(freeAngle * 0.4);
+    expect(Math.abs(m.angle)).toBeGreaterThan(0.01); // it did drop onto it
+    expect(Math.abs(m.omega)).toBeLessThan(0.05); // at rest
+    withStop.sim.dispose();
+  });
+
+  it('a free pivot stops on the floor instead of passing through it', async () => {
+    const { sim, rig } = await settle(await swingingIntake([0, 150, 460]));
+    const pts = await frameBox(sim, rig, 'FRAME');
+    const low = Math.min(...pts.map((p) => p.y));
+    expect(low).toBeGreaterThan(-0.004);
+    expect(low).toBeLessThan(0.03); // it came down to the floor
+    sim.dispose();
+  });
+
+  it('spinning surgical tubing bends back on the floor (and pushes on it) instead of going through it', async () => {
+    const { Quaternion, Vector3 } = await import('three');
+    const { tubingPart, tubingSku, holderDims } = await import('../tubing');
+    const mod = await mechModule([0, 200, 420]);
+    const shaft = mod.list.find((i) => /REX Shaft/i.test(cat[i.sku]?.name ?? '') && mod.list.indexOf(i) < mod.list.indexOf(mod.transfer.motor))!;
+    const spec = { count: 6, id: 3.18, od: 6.35, duro: 35, length: 70 };
+    const sku = tubingSku(spec);
+    const catT = { ...cat, [sku]: tubingPart(sku)! };
+    const axis = new Vector3(0, 1, 0).applyQuaternion(new Quaternion(...shaft.quaternion));
+    const q = new Quaternion().setFromUnitVectors(new Vector3(1, 0, 0), axis);
+    const pos = new Vector3(...shaft.position).addScaledVector(axis, (cat[shaft.sku].bounds![1][1] ?? 40) - 8);
+    // drop the whole module so the tube tips would reach 20 mm into the floor
+    const base = buildExampleRobot(cat);
+    const ground = buildRig(base, cat).groundY;
+    const dy = ground + holderDims(spec).tip - 20 - pos.y;
+    const shift = (i: PlacedInstance): PlacedInstance => ({ ...i, position: [i.position[0], i.position[1] + dy, i.position[2]] });
+    const T: PlacedInstance = { instanceId: 'TUBE', sku, position: [pos.x, pos.y + dy, pos.z], quaternion: [q.x, q.y, q.z, q.w], hidden: false, ghosted: false };
+    const list = [...base, ...mod.list.map(shift), T];
+    const rig = buildRig(list, catT);
+    const motor = rig.actuators.find((a) => a.instanceId === mod.intake.motor.instanceId)!;
+    const R = await loadRapier();
+    const sim = new Sim(R, rig, catT, () => null);
+    expect(sim.tubes.length).toBe(6);
+    const straightLow = Math.min(...sim.tubes.flatMap((t) => sim.tubePoints(t, 0).map((p) => p.y)));
+    expect(straightLow, 'straight tubes would go into the floor').toBeLessThan(-0.01);
+    const y0 = sim.chassis.translation().y;
+    let maxBend = 0, low = Infinity;
+    for (let i = 0; i < 240; i++) {
+      sim.step({ fwd: 0, strafe: 0, turn: 0, act: { [motor.id]: 1 } }, 1 / 120);
+      if (i > 60)
+        for (const t of sim.tubes) {
+          maxBend = Math.max(maxBend, t.phi);
+          for (const p of sim.tubePoints(t)) low = Math.min(low, p.y);
+        }
+    }
+    expect(maxBend).toBeGreaterThan(0.3);
+    expect(low, 'bent tubes stay out of the floor').toBeGreaterThan(-0.006);
+    expect(Math.abs(sim.chassis.translation().y - y0)).toBeLessThan(0.01); // nothing blew up
     sim.dispose();
   });
 });
@@ -460,6 +665,57 @@ describe.skipIf(!real)('Live Test miter gears', () => {
   });
 });
 
+/** Example drivetrain re-powered through miter gears: each motor stands upright, a miter on its shaft turns a miter on
+ * the wheel shaft (which runs in a bearing in the rail). */
+async function miterDrive() {
+  const { Quaternion, Vector3 } = await import('three');
+  const { mateTransform, worldSnaps, instanceMatrix } = await import('../snap');
+  const { spinAxisLocal, toothCentreLocal } = await import('./partInfo');
+  const base = buildExampleRobot(cat);
+  const motors = base.filter((i) => i.sku === '5203-2402-0019');
+  const list = base.filter((i) => i.sku !== '5203-2402-0019');
+  const G = '2317-4008-0024';
+  const r = 9.6;
+  const P = (sku: string, t: { position: InstanceType<typeof Vector3>; quaternion: InstanceType<typeof Quaternion> }, id: string): PlacedInstance => ({ instanceId: id, sku, position: t.position.toArray() as [number, number, number], quaternion: [t.quaternion.x, t.quaternion.y, t.quaternion.z, t.quaternion.w], hidden: false, ghosted: false });
+  const centre = (i: PlacedInstance) => toothCentreLocal(cat[i.sku], spinAxisLocal(cat[i.sku])).applyMatrix4(instanceMatrix(i));
+  const ms = cat['5203-2402-0019'].snapPoints.find((s) => s.male && s.type === 'rex_8mm')!;
+  const gs = cat[G].snapPoints.find((s) => s.type === 'rex_8mm')!;
+  const bm = cat['1611-0514-4008'].snapPoints.find((s) => s.type === 'bearing_14mm' && !!s.male)!;
+  motors.forEach((m, k) => {
+    const out = worldSnaps(m, cat[m.sku]).find((s) => s.snap.male && s.snap.type === 'rex_8mm')!;
+    const d = out.normal.clone(); // outward, along the wheel axle
+    const up = new Vector3(0, 1, 0);
+    list.push(P('1611-0514-4008', mateTransform(bm, { pos: out.pos, normal: d.clone().negate(), up }), `B${k}`));
+    list.push(P('2106-4008-0800', { position: out.pos.clone(), quaternion: new Quaternion().setFromUnitVectors(up, d) }, `S${k}`));
+    const g1 = P(G, mateTransform(gs, { pos: out.pos.clone().addScaledVector(d, -28), normal: d, up }), `WG${k}`);
+    list.push(g1);
+    const apex = centre(g1).addScaledVector(d, -r);
+    // motor standing above the axle, shaft pointing down at the apex
+    const M = P('5203-2402-0019', mateTransform(ms, { pos: apex.clone().add(new Vector3(0, 40, 0)), normal: up, up: d }), `M${k}`);
+    const mo = worldSnaps(M, cat[M.sku]).find((s) => s.snap.male)!;
+    const g2 = P(G, mateTransform(gs, { pos: mo.pos, normal: mo.normal, up: d }), `MG${k}`);
+    const shift = apex.clone().add(new Vector3(0, r, 0)).sub(centre(g2));
+    for (const i of [M, g2]) i.position = new Vector3(...i.position).add(shift).toArray() as [number, number, number];
+    list.push(M, g2);
+  });
+  return list;
+}
+
+describe.skipIf(!real)('Live Test miter-gear drivetrain', () => {
+  it('upright motors driving the wheels through miter gears: 4 drive motors, it drives straight and turns', async () => {
+    const list = await miterDrive();
+    const rig = buildRig0(list, cat);
+    expect(rig.drive.motors, rig.notes.join(' | ')).toBe(4);
+    expect(rig.couplings.filter((c) => c.kind === 'miter').length).toBe(4);
+    for (const a of rig.actuators) expect(a.role).toBe('drive');
+    const f = await drive(list, { fwd: 1 });
+    expect(f.along).toBeGreaterThan(0.5);
+    expect(Math.abs(f.yawDeg)).toBeLessThan(4);
+    const t = await drive(list, { turn: 1 }, 0.5);
+    expect(Math.abs(t.yawDeg)).toBeGreaterThan(25);
+  });
+});
+
 describe.skipIf(!real)('Live Test hard stops + mechanism sync', () => {
   it('an arm stops at a stopper on the frame instead of swinging through it, and can move back off it', async () => {
     const { Quaternion, Vector3, Box3, Matrix4 } = await import('three');
@@ -538,3 +794,4 @@ describe.skipIf(!real)('Live Test hard stops + mechanism sync', () => {
     void Vector3;
   });
 });
+

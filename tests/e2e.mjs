@@ -1121,6 +1121,33 @@ await test('Live Test (beta): finds the drivetrain, drives with the keyboard map
   // the user can correct a motor's role: making one drive motor an "intake" rebuilds the rig with 3 drive motors
   await page.select('[data-testid="sim-role"]', 'spinner');
   await page.waitForFunction(() => window.__igniteSim && window.__igniteSim.rig.drive.motors === 3, { timeout: 60000 });
+  // intake speed slider: −100 % (out) … +100 % (in); the key toggles it off and back on at that speed
+  await page.waitForSelector('[data-testid="sim-spin-power"]');
+  await page.$eval('[data-testid="sim-spin-power"]', (el) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, '50');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await sleep(150);
+  const spinPower = () =>
+    st(() => {
+      const { rig, read, sim } = window.__igniteSim;
+      const a = rig.actuators.find((x) => x.role === 'spinner');
+      return read().act[a.id] * (sim.inSign[a.id] ?? 1);
+    });
+  assert(Math.abs((await spinPower()) - 0.5) < 1e-6, 'slider at +50 % runs the intake in at half power: ' + (await spinPower()));
+  assert(/\+50% in/.test(await page.$eval('[data-testid="sim-spin-pct"]', (e) => e.textContent)), 'shows +50% in');
+  await page.keyboard.press('1');
+  await sleep(150);
+  assert((await spinPower()) === 0, 'key 1 turns it off');
+  await page.keyboard.press('1');
+  await sleep(150);
+  assert(Math.abs((await spinPower()) - 0.5) < 1e-6, 'key 1 turns it back on at the slider speed');
+  await page.keyboard.press('2');
+  await sleep(150);
+  assert(Math.abs((await spinPower()) + 0.5) < 1e-6, 'key 2 reverses it (out)');
+  await page.click('[data-testid="sim-spin-stop"]');
+  await sleep(150);
+  assert((await spinPower()) === 0, 'stop button');
   await page.select('[data-testid="sim-role"]', 'auto');
   await page.waitForFunction(() => window.__igniteSim && window.__igniteSim.rig.drive.motors === 4, { timeout: 60000 });
   await page.click('[data-testid="sim-add-pollen"]');
