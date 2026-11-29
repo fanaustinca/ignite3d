@@ -43,6 +43,7 @@ export type Category =
   | 'Wheels'
   | 'Fasteners & Spacers'
   | 'Electronics'
+  | 'Game Elements'
   | 'Custom';
 
 export const CATEGORIES: Category[] = [
@@ -54,6 +55,7 @@ export const CATEGORIES: Category[] = [
   'Wheels',
   'Fasteners & Spacers',
   'Electronics',
+  'Game Elements',
   'Custom',
 ];
 
@@ -131,6 +133,8 @@ export interface CatalogPart {
   pack?: number;
   /** Product page on gobilda.com. */
   sourceUrl?: string;
+  /** Surgical tubing roller made with the Tubing tool (the SKU encodes the same settings). */
+  tubing?: { count: number; id: number; od: number; duro: number; length: number };
 }
 
 export interface PlacedInstance {
@@ -141,6 +145,8 @@ export interface PlacedInstance {
   hidden: boolean;
   ghosted: boolean;
   groupId?: string;
+  /** Name of that group (shown in the Groups list); every member carries it. */
+  groupName?: string;
   /** World-space axis of the last snap mate, used by [ / ] nudge and R rotate. */
   snapAxis?: Vec3;
   /** World-space point on that axis (the mated hole centre). */

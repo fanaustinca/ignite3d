@@ -1,18 +1,20 @@
 import { create } from 'zustand';
 import { temporal } from 'zundo';
-import { Vector3 } from 'three';
+import { Quaternion, Vector3 } from 'three';
 import type { CatalogPart, PlacedInstance, Quat, Vec3 } from '../types/cad';
 import { BUILTIN_CATALOG, LOCKNUT_SKU, shcsSku } from '../data/catalog';
 import { type AssetSource } from '../services/assetLoader';
 import { type AssetConfig, loadAssetConfig } from '../config/assets';
-import { q4, rotateAbout, toVec3, v3, worldSnaps, type WorldSnap } from '../lib/snap';
+import { q4, rotateAbout, toQuat, toVec3, v3, worldSnaps, type WorldSnap } from '../lib/snap';
 import { CHAIN_KINDS, CHAIN_PITCH, chainInstance, chainKind, checkChain, isChainSku, resolveChains, sprocketOf } from '../lib/chain';
 import { toothInfo } from '../lib/drive/partInfo';
+import { isShaft } from '../lib/drive/rig';
+import { DEFAULT_TUBING, holderDims, missingTubingParts, tubingPart, tubingSku, type TubingSpec } from '../lib/tubing';
 import { axisKey, planFasten, spreadPick, type FastenOptions, type FastenPlan, type ScrewSeg } from '../lib/fasten';
 
 export type Theme = 'dark' | 'light';
-export type Tool = 'select' | 'fasten' | 'chain';
-export type Modal = null | 'help' | 'settings' | 'bom' | 'export' | 'upload' | 'share' | 'cloud' | 'projects' | 'test';
+export type Tool = 'select' | 'fasten' | 'chain' | 'tubing' | 'measure' | 'group';
+export type Modal = null | 'help' | 'settings' | 'bom' | 'export' | 'upload' | 'share' | 'cloud' | 'projects' | 'test' | 'tubing' | 'group';
 
 export interface Toast {
   id: number;
@@ -48,6 +50,12 @@ interface CadState {
   /** Chain tool: which chain to draw, and the first sprocket picked. */
   chainSku: string;
   chainFirst: string | null;
+  /** Tubing tool: the shaft clicked (and where), waiting for the tubing dialog. */
+  tubingTarget: { instanceId: string; point: Vec3 } | null;
+  /** Last tubing settings (remembered in this browser). */
+  tubingSpec: TubingSpec;
+  /** Measure tool: two points (world mm); `active` is the one the arrows / arrow keys move. */
+  measure: { a: Vec3 | null; b: Vec3 | null; active: 'a' | 'b' | null };
   gizmoMode: 'translate' | 'rotate';
   gridStep: number; // 0 = free
   angleStep: number; // degrees, 0 = free
@@ -82,8 +90,16 @@ interface CadState {
   toggleHidden: () => void;
   unhideAll: () => void;
   toggleGhost: () => void;
-  groupSelected: () => void;
+  /** Group the selection (2+ parts) under a name; their relative positions stay locked. */
+  groupSelected: (name?: string) => void;
   ungroupSelected: () => void;
+  renameGroup: (groupId: string, name: string) => void;
+  /** Select every part of a group. */
+  selectGroup: (groupId: string) => void;
+  /** Select one part of a group without the rest of the group (Alt+click). */
+  selectSingle: (id: string) => void;
+  /** Put surgical tubing roller(s) on the shaft picked with the Tubing tool. */
+  addTubing: (spec: TubingSpec, holders: number, spacing: number) => number;
   mirrorSelected: (axis: 'x' | 'z') => void;
   nudgeSelected: (mm: number) => void;
   rotateSelected: (deg: number) => void;
@@ -98,6 +114,17 @@ interface CadState {
 }
 
 const idxCatalog = (parts: CatalogPart[]) => Object.fromEntries(parts.map((p) => [p.sku, p]));
+
+/** "Group 3", or the next free "<base> N". */
+export function nextGroupName(instances: PlacedInstance[], base = 'Group') {
+  const used = new Set(instances.map((i) => i.groupName).filter(Boolean));
+  for (let k = 1; ; k++) if (!used.has(`${base} ${k}`)) return `${base} ${k}`;
+}
+
+/** Tubing tool: the clicked part must be a shaft. */
+export function tubingShaftOk(part: CatalogPart | undefined) {
+  return !!part && isShaft(part);
+}
 
 /** The nyloc nut used by Smart Fasten: real goBILDA 2812 when present, else the procedural one. */
 export function lockNutSku(catalog: Record<string, CatalogPart>) {
@@ -126,6 +153,16 @@ export const useCadStore = create<CadState>()(
       tool: 'select',
       chainSku: CHAIN_KINDS[0].sku,
       chainFirst: null,
+      tubingTarget: null,
+      tubingSpec: (() => {
+        try {
+          const t = JSON.parse(localStorage.getItem('ignite3d-tubing') ?? 'null');
+          return t && typeof t.count === 'number' ? { ...DEFAULT_TUBING, ...t } : DEFAULT_TUBING;
+        } catch {
+          return DEFAULT_TUBING;
+        }
+      })(),
+      measure: { a: null, b: null, active: null },
       gizmoMode: 'translate',
       gridStep: 8,
       angleStep: 45,
@@ -148,11 +185,13 @@ export const useCadStore = create<CadState>()(
       backupBuild: null,
 
       setCatalog: (parts) =>
-        set((st) => ({
+        set((st) => {
           // keep snap points that were already lazy-loaded
-          catalog: idxCatalog(parts.map((p) => (p.remoteSnaps && !p.snapPoints.length && st.catalog[p.sku]?.snapPoints.length ? { ...p, snapPoints: st.catalog[p.sku].snapPoints } : p))),
-          catalogOrder: parts.map((p) => p.sku),
-        })),
+          const catalog = idxCatalog(parts.map((p) => (p.remoteSnaps && !p.snapPoints.length && st.catalog[p.sku]?.snapPoints.length ? { ...p, snapPoints: st.catalog[p.sku].snapPoints } : p)));
+          // generated parts (surgical tubing rollers) live outside the catalogue files
+          for (const p of Object.values(st.catalog)) if (p.tubing && !catalog[p.sku]) catalog[p.sku] = p;
+          return { catalog, catalogOrder: parts.map((p) => p.sku) };
+        }),
       updatePart: (sku, patch) => set((st) => (st.catalog[sku] ? { catalog: { ...st.catalog, [sku]: { ...st.catalog[sku], ...patch } } } : {})),
       setAssetStatus: (sku, s) => set((st) => ({ assetStatus: { ...st.assetStatus, [sku]: s } })),
       bumpVisuals: () => set((st) => ({ visualVersion: st.visualVersion + 1 })),
@@ -191,7 +230,7 @@ export const useCadStore = create<CadState>()(
               if (!groupMap.has(groupId)) groupMap.set(groupId, uid());
               groupId = groupMap.get(groupId);
             }
-            return { ...i, instanceId: uid(), groupId, position: [i.position[0] + 48, i.position[1], i.position[2]] as Vec3 };
+            return { ...i, instanceId: uid(), groupId, groupName: i.groupName ? `${i.groupName} copy` : undefined, position: [i.position[0] + 48, i.position[1], i.position[2]] as Vec3 };
           });
         set((st) => ({ instances: [...st.instances, ...copies], selection: copies.map((c) => c.instanceId) }));
       },
@@ -219,16 +258,85 @@ export const useCadStore = create<CadState>()(
         const anyOff = get().instances.some((i) => sel.has(i.instanceId) && !i.ghosted);
         set((st) => ({ instances: st.instances.map((i) => (sel.has(i.instanceId) ? { ...i, ghosted: anyOff } : i)) }));
       },
-      groupSelected: () => {
-        const sel = new Set(get().selection);
-        if (sel.size < 2) return get().toast('Select 2+ parts to group', 'warn');
+      groupSelected: (name) => {
+        const st = get();
+        const sel = new Set(st.selection);
+        if (sel.size < 2) return st.toast('Select 2+ parts to group (drag a box with the Group tool, or Shift-drag)', 'warn');
         const g = uid();
-        set((st) => ({ instances: st.instances.map((i) => (sel.has(i.instanceId) ? { ...i, groupId: g } : i)) }));
-        get().toast(`Grouped ${sel.size} parts`, 'ok');
+        const label = (name ?? '').trim() || nextGroupName(st.instances);
+        // a part is in one group at a time: say which groups gave parts up
+        const from = [...new Set(st.instances.filter((i) => sel.has(i.instanceId) && i.groupId).map((i) => i.groupName || 'Group'))];
+        set((s2) => ({ instances: s2.instances.map((i) => (sel.has(i.instanceId) ? { ...i, groupId: g, groupName: label } : i)), lastSnapInfo: null }));
+        st.toast(`Grouped ${sel.size} parts as “${label}” — they move together${from.length ? ` (taken from ${from.map((f) => `“${f}”`).join(', ')})` : ''}`, 'ok');
       },
       ungroupSelected: () => {
         const sel = new Set(get().selection);
-        set((st) => ({ instances: st.instances.map((i) => (sel.has(i.instanceId) ? { ...i, groupId: undefined } : i)) }));
+        set((st) => ({ instances: st.instances.map((i) => (sel.has(i.instanceId) ? { ...i, groupId: undefined, groupName: undefined } : i)) }));
+      },
+      renameGroup: (groupId, name) => {
+        const label = name.trim();
+        if (!label) return;
+        set((st) => ({ instances: st.instances.map((i) => (i.groupId === groupId ? { ...i, groupName: label } : i)) }));
+      },
+      selectGroup: (groupId) => set((st) => ({ selection: st.instances.filter((i) => i.groupId === groupId && !i.hidden).map((i) => i.instanceId) })),
+      selectSingle: (id) => set({ selection: [id] }),
+      addTubing: (spec, holders, spacing) => {
+        const st = get();
+        const t = st.tubingTarget;
+        const shaft = t && st.instances.find((i) => i.instanceId === t.instanceId);
+        const sp = shaft && st.catalog[shaft.sku];
+        if (!t || !shaft || !sp) return 0;
+        const sku = tubingSku(spec);
+        const part = st.catalog[sku] ?? tubingPart(sku);
+        if (!part) return 0;
+        const d = holderDims(spec);
+        // shafts are canonical along Y; slide the holders along it, centred on the click, kept on the shaft
+        const q = q4(shaft.quaternion);
+        const axis = new Vector3(0, 1, 0).applyQuaternion(q).normalize();
+        const o = v3(shaft.position);
+        const lo = sp.bounds?.[0][1] ?? -40, hi = sp.bounds?.[1][1] ?? 40;
+        const n = Math.max(1, Math.min(8, Math.round(holders)));
+        const pitch = Math.max(d.w, spacing);
+        const span = (n - 1) * pitch;
+        let c = v3(t.point).sub(o).dot(axis);
+        c = Math.min(Math.max(c, lo + d.w / 2 + span / 2), hi - d.w / 2 - span / 2);
+        if (span + d.w > hi - lo) c = (lo + hi) / 2;
+        const base = new Quaternion().setFromUnitVectors(new Vector3(1, 0, 0), axis);
+        const groupId = n > 1 ? uid() : undefined;
+        const added: PlacedInstance[] = [];
+        for (let k = 0; k < n; k++) {
+          const at = c - span / 2 + k * pitch;
+          // neighbours staggered by half a tube spacing so the tubes don't line up in rows
+          const spin = new Quaternion().setFromAxisAngle(axis, k % 2 ? Math.PI / spec.count : 0);
+          const pos = o.clone().addScaledVector(axis, Math.round(at * 2) / 2);
+          added.push({
+            instanceId: uid(),
+            sku,
+            position: toVec3(pos),
+            quaternion: toQuat(spin.multiply(base)),
+            hidden: false,
+            ghosted: false,
+            snapAxis: toVec3(axis),
+            snapPivot: toVec3(pos),
+            groupId,
+            groupName: groupId ? nextGroupName(st.instances, 'Tubing roller') : undefined,
+          });
+        }
+        set((s2) => ({
+          catalog: s2.catalog[sku] ? s2.catalog : { ...s2.catalog, [sku]: part },
+          instances: [...s2.instances, ...added],
+          selection: added.map((a) => a.instanceId),
+          tubingTarget: null,
+          tubingSpec: spec,
+          tool: 'select',
+        }));
+        try {
+          localStorage.setItem('ignite3d-tubing', JSON.stringify(spec));
+        } catch {
+          /* private mode */
+        }
+        st.toast(`Added ${n} tubing roller${n > 1 ? 's' : ''}: ${spec.count} × ${spec.length} mm pieces each (${n * spec.count * spec.length} mm of tubing). [ ] slides it on the shaft.`, 'ok');
+        return n;
       },
       mirrorSelected: (axis) => {
         const st = get();
@@ -255,6 +363,7 @@ export const useCadStore = create<CadState>()(
               position,
               quaternion,
               groupId,
+              groupName: i.groupName ? `${i.groupName} (mirror)` : undefined,
               snapAxis: undefined,
               snapPivot: undefined,
             };
@@ -369,6 +478,20 @@ export const useCadStore = create<CadState>()(
     },
   ),
 );
+
+useCadStore.subscribe((s, p) => {
+  // leaving a tool drops its half-done state
+  if (s.tool !== p.tool) {
+    if (p.tool === 'measure' && (s.measure.a || s.measure.b)) useCadStore.setState({ measure: { a: null, b: null, active: null } });
+    if (p.tool === 'tubing' && s.tubingTarget && s.modal !== 'tubing') useCadStore.setState({ tubingTarget: null });
+  }
+  if (s.instances === p.instances && s.catalog === p.catalog) return;
+  const missing = missingTubingParts(
+    s.instances.map((i) => i.sku),
+    s.catalog,
+  );
+  if (missing.length) useCadStore.setState({ catalog: { ...s.catalog, ...Object.fromEntries(missing.map((m) => [m.sku, m])) } });
+});
 
 /** Move an instance and carry its mated hole axis/pivot along, so R and [ ] keep working about the right axis. */
 function carrySnapFrame(i: PlacedInstance, t: { position: Vec3; quaternion: Quat }): PlacedInstance {

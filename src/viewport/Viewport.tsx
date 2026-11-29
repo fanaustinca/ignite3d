@@ -4,6 +4,7 @@ import { GizmoHelper, GizmoViewcube, Grid, Html, OrbitControls, TransformControl
 import {
   Box3,
   BoxGeometry,
+  BufferAttribute,
   BufferGeometry,
   Color,
   DoubleSide,
@@ -28,14 +29,14 @@ import {
   type Intersection,
 } from 'three';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
-import { isFastener, isScrewSku, lockNutSku, planFastenAt, useCadStore } from '../store/useCadStore';
+import { isFastener, isScrewSku, lockNutSku, planFastenAt, tubingShaftOk, useCadStore } from '../store/useCadStore';
 import { shcsSku } from '../data/catalog';
 import { bestAlignment, occupiedFaces } from '../lib/placement';
 import type { CatalogPart, PlacedInstance, Quat, SnapPoint, Vec3 } from '../types/cad';
 import { useVisual } from '../services/visuals';
 import { visualFor } from '../services/assetLoader';
 import { compatible, instanceMatrix, mateTransform, q4, SNAP_COLORS, toQuat, toVec3, v3, worldSnaps, type WorldSnap } from '../lib/snap';
-import { massProps, robotBounds, sizeCheck, SIZE_LIMIT_MM } from '../lib/metrics';
+import { instanceWorldBox, massProps, robotBounds, sizeCheck, SIZE_LIMIT_MM } from '../lib/metrics';
 import { useCheckStore } from '../services/robotCheck';
 import { chainKind, chainLinkMatrices, isChainSku, linkGeometry, resolveChains } from '../lib/chain';
 
@@ -52,6 +53,8 @@ export const viewportBus = {
   gizmoDragging: false,
   /** Latest hover hit, exposed for tests and the status bar. */
   hover: null as null | { instanceId: string | null; point: Vec3 },
+  /** Measure tool: where a click would put the next point (hole centres snap). */
+  measureHover: null as null | Vec3,
 };
 
 function ghostMaterial(m: Material, color = '#ff6a13') {
@@ -284,11 +287,14 @@ const targetGeo = new TorusGeometry(4.2, 0.8, 8, 28);
 const Z = new Vector3(0, 0, 1);
 
 function Interaction() {
-  const { camera, gl, scene } = useThree();
+  const { camera, gl, scene, controls } = useThree();
   const raycaster = useMemo(() => new Raycaster(), []);
   const ndc = useRef(new Vector2(-9, -9));
   const dirty = useRef(true);
   const down = useRef<{ x: number; y: number; b: number } | null>(null);
+  const boxSel = useRef<{ x: number; y: number; additive: boolean } | null>(null);
+  const boxDivRef = useRef<HTMLDivElement | null>(null);
+  const altKey = useRef(false);
   const ghostRef = useRef<Group>(null);
   const markersRef = useRef<InstancedMesh>(null);
   const targetRef = useRef<Mesh>(null);
@@ -342,8 +348,39 @@ function Interaction() {
     };
     const pdown = (e: PointerEvent) => {
       down.current = { x: e.clientX, y: e.clientY, b: e.button };
+      // box select: drag with the Group tool, or Shift-drag with Select (the orbit waits)
+      const st = useCadStore.getState();
+      if (e.button === 0 && !st.placingSku && (st.tool === 'group' || (st.tool === 'select' && e.shiftKey))) {
+        boxSel.current = { x: e.clientX, y: e.clientY, additive: e.shiftKey || e.ctrlKey || e.metaKey };
+        const oc = controls as unknown as { enabled: boolean } | null;
+        if (oc) oc.enabled = false;
+      }
+    };
+    const boxMove = (e: PointerEvent) => {
+      const b = boxSel.current;
+      if (!b) return;
+      const div = boxDiv();
+      const r = el.getBoundingClientRect();
+      const x0 = Math.min(b.x, e.clientX), x1 = Math.max(b.x, e.clientX), y0 = Math.min(b.y, e.clientY), y1 = Math.max(b.y, e.clientY);
+      div.style.display = x1 - x0 > 5 || y1 - y0 > 5 ? 'block' : 'none';
+      div.style.left = `${x0 - r.left}px`;
+      div.style.top = `${y0 - r.top}px`;
+      div.style.width = `${x1 - x0}px`;
+      div.style.height = `${y1 - y0}px`;
+    };
+    const boxEnd = (e: PointerEvent) => {
+      const b = boxSel.current;
+      if (!b) return;
+      boxSel.current = null;
+      boxDiv().style.display = 'none';
+      const oc = controls as unknown as { enabled: boolean } | null;
+      if (oc) oc.enabled = true;
+      if (Math.hypot(e.clientX - b.x, e.clientY - b.y) <= 5 || viewportBus.gizmoDragging) return;
+      down.current = null; // not a click
+      selectInRect(Math.min(b.x, e.clientX), Math.min(b.y, e.clientY), Math.max(b.x, e.clientX), Math.max(b.y, e.clientY), b.additive);
     };
     const pup = (e: PointerEvent) => {
+      boxEnd(e);
       const d = down.current;
       down.current = null;
       if (!d || viewportBus.gizmoDragging) return;
@@ -352,11 +389,13 @@ function Interaction() {
       if (d.b === 2) {
         const st = useCadStore.getState();
         if (st.placingSku) st.startPlacing(null);
-        else if (st.tool === 'fasten' || st.tool === 'chain') st.set({ tool: 'select', chainFirst: null });
+        else if (st.tool !== 'select') st.set({ tool: 'select', chainFirst: null });
         return;
       }
       if (d.b !== 0) return;
+      altKey.current = e.altKey;
       onClick(e.shiftKey || e.ctrlKey || e.metaKey);
+      altKey.current = false;
     };
     const leave = () => {
       ndc.current.set(-9, -9);
@@ -364,14 +403,19 @@ function Interaction() {
     };
     const ctx = (e: Event) => e.preventDefault();
     el.addEventListener('pointermove', move);
-    el.addEventListener('pointerdown', pdown);
+    // capture: runs before the orbit controls see the press, so a box drag doesn't also orbit
+    el.addEventListener('pointerdown', pdown, { capture: true });
+    window.addEventListener('pointermove', boxMove);
     el.addEventListener('pointerup', pup);
+    window.addEventListener('pointerup', boxEnd);
     el.addEventListener('pointerleave', leave);
     el.addEventListener('contextmenu', ctx);
     return () => {
       el.removeEventListener('pointermove', move);
-      el.removeEventListener('pointerdown', pdown);
+      el.removeEventListener('pointerdown', pdown, { capture: true });
+      window.removeEventListener('pointermove', boxMove);
       el.removeEventListener('pointerup', pup);
+      window.removeEventListener('pointerup', boxEnd);
       el.removeEventListener('pointerleave', leave);
       el.removeEventListener('contextmenu', ctx);
     };
@@ -429,6 +473,71 @@ function Interaction() {
 
   function snapRadius() {
     return Math.min(40, Math.max(7, camera.position.length() * 0.018));
+  }
+
+  /** The rubber-band rectangle (a plain div over the canvas). */
+  function boxDiv() {
+    let d = boxDivRef.current;
+    if (!d) {
+      d = document.createElement('div');
+      d.dataset.testid = 'box-select';
+      Object.assign(d.style, { position: 'absolute', display: 'none', pointerEvents: 'none', border: '1.5px dashed #ff6a13', background: 'rgba(255,106,19,0.08)', borderRadius: '2px', zIndex: '5' });
+      gl.domElement.parentElement?.appendChild(d);
+      boxDivRef.current = d;
+    }
+    return d;
+  }
+
+  /** Select every visible part whose centre is inside the client-pixel rectangle (whole groups come along). */
+  function selectInRect(x0: number, y0: number, x1: number, y1: number, additive: boolean) {
+    const st = useCadStore.getState();
+    const r = gl.domElement.getBoundingClientRect();
+    camera.updateMatrixWorld();
+    const ids: string[] = [];
+    const c = new Vector3();
+    for (const i of st.instances) {
+      const part = st.catalog[i.sku];
+      if (i.hidden || !part) continue;
+      instanceWorldBox(i, part).getCenter(c).project(camera);
+      if (c.z > 1) continue; // behind the camera
+      const x = r.left + ((c.x + 1) / 2) * r.width, y = r.top + ((1 - c.y) / 2) * r.height;
+      if (x >= x0 && x <= x1 && y >= y0 && y <= y1) ids.push(i.instanceId);
+    }
+    const prev = st.selection;
+    st.select(ids);
+    if (additive) st.set({ selection: [...new Set([...prev, ...useCadStore.getState().selection])] });
+    const n = useCadStore.getState().selection.length;
+    st.set({ lastSnapInfo: `${n} part${n === 1 ? '' : 's'} selected${n >= 2 ? ' — Ctrl+G to group' : ''}` });
+    dirty.current = true;
+  }
+
+  /**
+   * Measure tool: the hole centre nearest the mouse ray (a click on a hole usually goes down the bore, or straight
+   * through it to the floor), else the surface point under the mouse.
+   */
+  function measurePoint(hit: Hit, _inst?: PlacedInstance, _part?: CatalogPart): { p: Vector3; snap: WorldSnap | null } {
+    const st = useCadStore.getState();
+    const ray = raycaster.ray;
+    const lat = Math.max(snapRadius() * 0.7, 7.5);
+    const far = hit.instanceId ? ray.origin.distanceTo(hit.point) + 30 : Infinity;
+    let best: WorldSnap | null = null;
+    let bs = Infinity;
+    const q = new Vector3();
+    for (const i of st.instances) {
+      const part = st.catalog[i.sku];
+      if (i.hidden || !part || !ray.intersectsBox(instanceWorldBox(i, part).expandByScalar(lat))) continue;
+      for (const s of worldSnapsCached(i, part)) {
+        if (s.normal.dot(ray.direction) > -0.2) continue; // faces toward the viewer
+        const t = q.copy(s.pos).sub(ray.origin).dot(ray.direction);
+        if (t < 0 || t > far) continue;
+        const d = q.copy(ray.origin).addScaledVector(ray.direction, t).distanceTo(s.pos);
+        if (d > lat) continue;
+        const score = t + d * 4; // front-most hole, then the one most centred on the mouse
+        if (score < bs) (bs = score), (best = s);
+      }
+    }
+    if (best) return { p: best.pos.clone(), snap: best };
+    return { p: hit.point.clone(), snap: null };
   }
 
   function setMarkers(list: WorldSnap[]) {
@@ -521,6 +630,23 @@ function Interaction() {
     }
     fastenTarget.current = null;
     if (fastenGhostRef.current) fastenGhostRef.current.visible = false;
+
+    // ---------- measure tool: preview where the click lands (hole centres snap)
+    if (st.tool === 'measure' && !st.placingSku) {
+      setMarkers([]);
+      const mp = hit ? measurePoint(hit, hovInst, hovPart) : null;
+      showTarget(mp?.snap ?? null);
+      viewportBus.measureHover = mp ? toVec3(mp.p) : null;
+      gl.domElement.style.cursor = 'crosshair';
+      return;
+    }
+    viewportBus.measureHover = null;
+    if (st.tool === 'tubing' && !st.placingSku) {
+      setMarkers([]);
+      showTarget(null);
+      gl.domElement.style.cursor = hovPart ? (tubingShaftOk(hovPart) ? 'copy' : 'not-allowed') : 'default';
+      return;
+    }
 
     // ---------- placing (read from the store, not React state, so the first mouse move after
     // picking a part is never lost to a render that has not committed yet)
@@ -656,6 +782,50 @@ function Interaction() {
       st.chainClick(pick()?.instanceId ?? null);
       return;
     }
+    if (st.tool === 'tubing' && !st.placingSku) {
+      raycaster.setFromCamera(ndc.current, camera);
+      const hit = pick();
+      const inst = hit?.instanceId ? st.instances.find((i) => i.instanceId === hit.instanceId) : undefined;
+      if (!hit || !inst || !tubingShaftOk(st.catalog[inst.sku])) {
+        st.toast('Click a shaft (8 mm REX or D shaft) to put surgical tubing on it.', 'info');
+        return;
+      }
+      st.set({ tubingTarget: { instanceId: inst.instanceId, point: toVec3(hit.point) }, modal: 'tubing', selection: [inst.instanceId] });
+      return;
+    }
+    if (st.tool === 'measure' && !st.placingSku) {
+      const m = st.measure;
+      // clicking a point picks it up (arrows / arrow keys move it); clicking it again lets go
+      const r = gl.domElement.getBoundingClientRect();
+      const near = (p: Vec3 | null) => {
+        if (!p) return false;
+        const v = new Vector3(...p).project(camera);
+        return Math.hypot(((v.x - ndc.current.x) * r.width) / 2, ((v.y - ndc.current.y) * r.height) / 2) < 14;
+      };
+      for (const k of ['a', 'b'] as const)
+        if (near(m[k])) {
+          st.set({ measure: { ...m, active: m.active === k ? null : k } });
+          return;
+        }
+      if (m.active) {
+        st.set({ measure: { ...m, active: null } });
+        return;
+      }
+      raycaster.setFromCamera(ndc.current, camera);
+      const hit = pick();
+      if (!hit) return;
+      const inst = hit.instanceId ? st.instances.find((i) => i.instanceId === hit.instanceId) : undefined;
+      const p = toVec3(measurePoint(hit, inst, inst ? st.catalog[inst.sku] : undefined).p);
+      st.set({ measure: !m.a || m.b ? { a: p, b: null, active: null } : { a: m.a, b: p, active: null } });
+      return;
+    }
+    if (st.tool === 'group' && !st.placingSku) {
+      raycaster.setFromCamera(ndc.current, camera);
+      const hit = pick();
+      if (hit?.instanceId) st.select([hit.instanceId], true);
+      else if (!additive) st.select([]);
+      return;
+    }
     if (st.placingSku) {
       const gs = ghostState.current;
       if (!gs.valid) return;
@@ -681,7 +851,8 @@ function Interaction() {
     // selection
     raycaster.setFromCamera(ndc.current, camera);
     const hit = pick();
-    if (hit?.instanceId) st.select([hit.instanceId], additive);
+    if (hit?.instanceId && altKey.current) st.selectSingle(hit.instanceId); // one part out of a group
+    else if (hit?.instanceId) st.select([hit.instanceId], additive);
     else if (!additive) st.select([]);
   }
 
@@ -946,6 +1117,116 @@ function SelectionGizmo() {
   );
 }
 
+// ------------------------------------------------------------------ measure tool
+
+const measureDot = new SphereGeometry(1, 20, 14);
+const measureMats = {
+  a: new MeshBasicMaterial({ color: '#ff6a13', depthTest: false, toneMapped: false }),
+  b: new MeshBasicMaterial({ color: '#ff6a13', depthTest: false, toneMapped: false }),
+  active: new MeshBasicMaterial({ color: '#2f80ff', depthTest: false, toneMapped: false }),
+  hover: new MeshBasicMaterial({ color: '#ff6a13', depthTest: false, toneMapped: false, transparent: true, opacity: 0.55 }),
+};
+const measureLineMat = new LineBasicMaterial({ color: '#ff6a13', depthTest: false, toneMapped: false });
+
+/** Two picked points, the line between them with its length, and move arrows on the point being edited. */
+function MeasureLayer() {
+  const tool = useCadStore((s) => s.tool);
+  const m = useCadStore((s) => s.measure);
+  const gridStep = useCadStore((s) => s.gridStep);
+  const { camera } = useThree();
+  const hoverRef = useRef<Mesh>(null);
+  const aRef = useRef<Mesh>(null);
+  const bRef = useRef<Mesh>(null);
+  const line = useMemo(() => {
+    const g = new BufferGeometry();
+    g.setAttribute('position', new BufferAttribute(new Float32Array(6), 3));
+    const l = new Line(g, measureLineMat);
+    l.renderOrder = 20;
+    l.frustumCulled = false;
+    return l;
+  }, []);
+  const handle = useRef<Group>(null);
+  const [handleObj, setHandleObj] = useState<Group | null>(null);
+  const dragging = useRef(false);
+  const active = m.active ? m[m.active] : null;
+  useLayoutEffect(() => {
+    const h = handle.current;
+    if (!h || !active || dragging.current) return;
+    h.position.set(...active);
+    h.updateMatrixWorld();
+    setHandleObj(h);
+  }, [active]);
+  useFrame(() => {
+    const scaleAt = (p: Vector3) => Math.max(1.2, camera.position.distanceTo(p) * 0.006);
+    const hov = viewportBus.measureHover;
+    const hm = hoverRef.current;
+    if (hm) {
+      hm.visible = !!hov && !m.active;
+      if (hov) {
+        hm.position.set(...hov);
+        hm.scale.setScalar(scaleAt(hm.position) * 0.8);
+      }
+    }
+    for (const [ref, p] of [[aRef, m.a], [bRef, m.b]] as const)
+      if (ref.current && p) {
+        ref.current.position.set(...p);
+        ref.current.scale.setScalar(scaleAt(ref.current.position));
+      }
+    // line: a → b, or a → the cursor while choosing b
+    const end = m.b ?? (m.a && !m.active ? hov : null);
+    line.visible = !!(m.a && end);
+    if (m.a && end) {
+      const pos = line.geometry.getAttribute('position') as BufferAttribute;
+      pos.setXYZ(0, ...m.a);
+      pos.setXYZ(1, ...end);
+      pos.needsUpdate = true;
+      line.geometry.computeBoundingSphere();
+    }
+  });
+  if (tool !== 'measure') return null;
+  const d = m.a && m.b ? Math.hypot(m.b[0] - m.a[0], m.b[1] - m.a[1], m.b[2] - m.a[2]) : null;
+  const mid: Vec3 | null = m.a && m.b ? [(m.a[0] + m.b[0]) / 2, (m.a[1] + m.b[1]) / 2, (m.a[2] + m.b[2]) / 2] : null;
+  return (
+    <>
+      <mesh ref={hoverRef} geometry={measureDot} material={measureMats.hover} renderOrder={21} raycast={() => null} visible={false} />
+      {m.a && <mesh ref={aRef} geometry={measureDot} material={m.active === 'a' ? measureMats.active : measureMats.a} renderOrder={22} raycast={() => null} />}
+      {m.b && <mesh ref={bRef} geometry={measureDot} material={m.active === 'b' ? measureMats.active : measureMats.b} renderOrder={22} raycast={() => null} />}
+      <primitive object={line} />
+      {d !== null && mid && (
+        <Html position={mid} center zIndexRange={[20, 10]} style={{ pointerEvents: 'none' }}>
+          <div data-testid="measure-label" className="whitespace-nowrap rounded-md bg-[#ff6a13] px-2 py-0.5 text-[12px] font-semibold text-white shadow-lg num">
+            {d.toFixed(1)} mm <span className="font-normal opacity-80">· {(d / 25.4).toFixed(2)}″</span>
+          </div>
+        </Html>
+      )}
+      <group ref={handle} />
+      {active && handleObj && (
+        <TransformControls
+          object={handleObj}
+          mode="translate"
+          space="world"
+          size={0.8}
+          translationSnap={gridStep > 0 ? gridStep : null}
+          onMouseDown={() => {
+            viewportBus.gizmoDragging = true;
+            dragging.current = true;
+          }}
+          onObjectChange={() => {
+            const h = handle.current;
+            const st = useCadStore.getState();
+            if (!h || !st.measure.active) return;
+            st.set({ measure: { ...st.measure, [st.measure.active]: toVec3(h.position) } });
+          }}
+          onMouseUp={() => {
+            dragging.current = false;
+            setTimeout(() => (viewportBus.gizmoDragging = false), 0);
+          }}
+        />
+      )}
+    </>
+  );
+}
+
 // ------------------------------------------------------------------ overlays
 
 const cubeEdges = new EdgesGeometry(new BoxGeometry(SIZE_LIMIT_MM, SIZE_LIMIT_MM, SIZE_LIMIT_MM));
@@ -1169,6 +1450,7 @@ export function Viewport() {
       <HoverOverlay />
       <Interaction />
       <SelectionGizmo />
+      <MeasureLayer />
       <SizingCube />
       <CoGMarker />
       <CheckOverlay />

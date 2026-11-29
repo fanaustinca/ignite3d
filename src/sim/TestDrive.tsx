@@ -28,6 +28,7 @@ import {
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Gamepad2, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCadStore } from '../store/useCadStore';
+import { gameElement } from '../lib/gameElements';
 import { ensureMeshes, meshOf } from '../services/robotCheck';
 import { peekVisual, visualFor } from '../services/assetLoader';
 import { instanceMatrix } from '../lib/snap';
@@ -251,10 +252,17 @@ export default function TestDrive() {
           for (let i = 0; i < n; i++) sim.addElement(k);
           syncBalls();
         };
-        // a starter set in front of the robot
-        for (let i = 0; i < 8; i++) sim.addElement('pollen');
-        sim.addElement('nectarRed');
-        sim.addElement('nectarBlue');
+        // POLLEN / NECTAR placed in the CAD start where they were put; otherwise a starter set round the robot
+        const placed = insts.filter((i) => gameElement(i.sku));
+        for (const i of placed) {
+          const g = gameElement(i.sku)!;
+          sim.addElement(g.kind, new Vector3(i.position[0] * MM, Math.max(i.position[1] * MM, g.d * MM * 0.5 + 0.002), i.position[2] * MM).add(sim.spawn.p));
+        }
+        if (!placed.length) {
+          for (let i = 0; i < 8; i++) sim.addElement('pollen');
+          sim.addElement('nectarRed');
+          sim.addElement('nectarBlue');
+        }
         syncBalls();
 
         // click the floor to drop a POLLEN there (Shift = NECTAR)

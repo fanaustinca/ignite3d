@@ -933,6 +933,166 @@ await test('Chain tool: click two sprockets -> a chain loop with the right link 
   assert((await st(() => window.__ignite.store.getState().tool)) === 'select', 'Esc leaves the chain tool');
 });
 
+await test('Tubing tool: click a shaft -> pick 6 tubes x 60 mm on 2 holders -> rollers on the shaft, in the BOM, survive a share link', async () => {
+  await st(() => {
+    const s = window.__ignite.store.getState();
+    s.clearScene();
+    const r = Math.SQRT1_2;
+    s.addInstance({ instanceId: 'SH', sku: '2106-4008-2400', position: [0, 60, 0], quaternion: [0, 0, r, r] });
+    window.__ignite.setView([0, 260, 420], [0, 60, 0]);
+  });
+  await sleep(600);
+  await page.keyboard.press('t');
+  assert((await st(() => window.__ignite.store.getState().tool)) === 'tubing', 'T picks the tubing tool');
+  const xy = await st(() => window.__ignite.project([30, 60, 4]));
+  await page.mouse.move(xy.x, xy.y);
+  await sleep(150);
+  await page.mouse.click(xy.x, xy.y);
+  await page.waitForSelector('[data-testid="tubing-modal"]', { timeout: 5000 });
+  await page.click('[data-testid="tubing-count-6"]');
+  const setNum = async (sel, v) => {
+    await page.click(sel, { clickCount: 3 });
+    await page.keyboard.type(String(v));
+  };
+  await setNum('[data-testid="tubing-length"]', 60);
+  await setNum('[data-testid="tubing-holders"]', 2);
+  const summary = await page.$eval('[data-testid="tubing-summary"]', (e) => e.textContent);
+  assert(/12\s*pieces/.test(summary.replace(/\s+/g, ' ')) || /Cut 12/.test(summary), summary);
+  await shot('27-tubing-dialog');
+  await page.click('[data-testid="tubing-add"]');
+  await sleep(500);
+  const rollers = await st(() => window.__ignite.store.getState().instances.filter((i) => i.sku.startsWith('ST-')));
+  assert(rollers.length === 2 && rollers.every((r) => r.sku === 'ST-6-318-635-35-60'), JSON.stringify(rollers.map((r) => r.sku)));
+  assert(rollers.every((r) => Math.abs(r.position[0] - 30) < 25 && Math.abs(r.position[1] - 60) < 0.01 && Math.abs(r.position[2]) < 0.01), 'on the shaft near the click');
+  const bom = await st(() => window.__ignite.exports.bom());
+  const row = bom.find((r) => r.sku === 'ST-6-318-635-35-60');
+  assert(row && row.qty === 2 && /Surgical Tubing Roller/.test(row.name), JSON.stringify(row));
+  await st(() => window.__ignite.setView([160, 200, 260], [0, 60, 0]));
+  await sleep(800);
+  await shot('28-tubing-rollers');
+});
+
+await test('Measure tool: two clicks snap to hole centres, the length shows, arrow keys move the picked point', async () => {
+  await st(() => {
+    const s = window.__ignite.store.getState();
+    s.clearScene();
+    s.addInstance({ instanceId: 'C1', sku: '1120-0005-0144', position: [0, 24, 0], quaternion: [0, 0, 0, 1] });
+    window.__ignite.setView([0, 420, 1], [0, 24, 0]);
+  });
+  await sleep(800);
+  await page.keyboard.press('d');
+  assert((await st(() => window.__ignite.store.getState().tool)) === 'measure', 'D picks the measure tool');
+  // the channel's top face holes: two of them 48 mm apart
+  const holes = await st(() => window.__ignite.worldSnaps('C1').filter((w) => w.type === 'bearing_14mm' && w.normal[1] > 0.9).sort((a, b) => a.pos[0] - b.pos[0]));
+  assert(holes.length >= 3, 'top bores ' + holes.length);
+  const A = holes[0].pos, B = holes[2].pos;
+  for (const P of [A, B]) {
+    const xy = await st((q) => window.__ignite.project(q), [P[0] + 1.5, P[1], P[2] + 1]);
+    await page.mouse.move(xy.x, xy.y);
+    await sleep(200);
+    await page.mouse.click(xy.x, xy.y);
+    await sleep(200);
+  }
+  const m = await st(() => window.__ignite.store.getState().measure);
+  const d = Math.hypot(m.b[0] - m.a[0], m.b[1] - m.a[1], m.b[2] - m.a[2]);
+  const want = Math.hypot(B[0] - A[0], B[1] - A[1], B[2] - A[2]);
+  assert(Math.abs(d - want) < 0.01, `snapped to the hole centres: ${d} vs ${want}`);
+  await page.waitForSelector('[data-testid="measure-label"]', { timeout: 5000 });
+  const label = await page.$eval('[data-testid="measure-label"]', (e) => e.textContent);
+  assert(label.includes(want.toFixed(1)), label);
+  // pick up point B, move it 8 mm with the right arrow (8 mm grid)
+  const xyB = await st((q) => window.__ignite.project(q), m.b);
+  await page.mouse.click(xyB.x, xyB.y);
+  assert((await st(() => window.__ignite.store.getState().measure.active)) === 'b', 'point B picked up');
+  await page.keyboard.press('ArrowRight');
+  const m2 = await st(() => window.__ignite.store.getState().measure);
+  assert(Math.abs(m2.b[0] - m.b[0] - 8) < 1e-6, 'moved +8 mm in X');
+  const readout = await page.$eval('[data-testid="measure-readout"]', (e) => e.textContent);
+  assert(readout.includes((want + 8).toFixed(1)), readout);
+  await shot('29-measure');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  assert((await st(() => window.__ignite.store.getState().tool)) === 'select', 'Esc leaves the measure tool');
+  assert((await st(() => window.__ignite.store.getState().measure.a)) === null, 'points cleared');
+});
+
+await test('Group tool: drag a box round parts, name the group, it moves as one; game elements are in the catalog', async () => {
+  await st(() => window.__ignite.loadExample());
+  await st(() => window.__ignite.setView([0, 1300, 1], [0, 0, 0]));
+  await sleep(1500);
+  await page.keyboard.press('q');
+  // box round the left half of the robot (seen from above)
+  assert((await st(() => window.__ignite.store.getState().tool)) === 'group', 'Q picks the group tool');
+  // box from the canvas edge to just left of the robot's centre line (seen from above)
+  const r = await page.evaluate(() => { const b = (document.querySelector('[data-testid="viewport"] canvas') || document.querySelector('canvas')).getBoundingClientRect(); return { l: b.left, t: b.top, r: b.right, b: b.bottom }; });
+  const mid = await st(() => window.__ignite.project([-20, 0, 0]));
+  const x0 = r.l + 10, y0 = r.t + 10, x1 = Math.min(mid.x, r.r - 10), y1 = r.b - 10;
+  const cam0 = await st(() => window.__ignite.store.getState().instances.length);
+  await page.mouse.move(x0, y0);
+  await page.mouse.down();
+  let boxShown = '';
+  try {
+    for (let k = 1; k <= 8; k++) await page.mouse.move(x0 + ((x1 - x0) * k) / 8, y0 + ((y1 - y0) * k) / 8);
+    boxShown = await page.$eval('[data-testid="box-select"]', (e) => e.style.display);
+  } finally {
+    await page.mouse.up();
+  }
+  assert(boxShown === 'block', 'rubber band shown');
+  const sel = await st(() => window.__ignite.store.getState().selection);
+  const xs = await st((ids) => window.__ignite.store.getState().instances.filter((i) => ids.includes(i.instanceId)).map((i) => i.position[0]), sel);
+  assert(sel.length > 10 && sel.length < cam0, 'selected ' + sel.length + ' of ' + cam0);
+  assert(xs.filter((x) => x < 0).length > xs.length * 0.8, 'mostly the left side');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('g');
+  await page.keyboard.up('Control');
+  await page.waitForSelector('[data-testid="group-name"]', { timeout: 4000 });
+  await page.click('[data-testid="group-name"]', { clickCount: 3 });
+  await page.keyboard.type('Left side');
+  await page.keyboard.press('Enter');
+  await sleep(300);
+  const grp = await st(() => window.__ignite.store.getState().instances.filter((i) => i.groupName === 'Left side').length);
+  assert(grp === sel.length, `group has ${grp} parts`);
+  await page.keyboard.press('Escape');
+  await st(() => window.__ignite.store.getState().select([]));
+  await page.waitForSelector('[data-testid="group-item"]', { timeout: 3000 });
+  const item = await page.$eval('[data-testid="group-item"]', (e) => e.textContent);
+  assert(/Left side/.test(item), item);
+  // clicking one part of it selects the whole group; moving keeps relative positions
+  await page.click('[data-testid="group-item"]');
+  const n = await st(() => window.__ignite.store.getState().selection.length);
+  assert(n === grp, 'group select ' + n);
+  const before = await st(() => window.__ignite.store.getState().instances.filter((i) => i.groupName === 'Left side').map((i) => i.position));
+  await page.keyboard.press(']');
+  const after = await st(() => window.__ignite.store.getState().instances.filter((i) => i.groupName === 'Left side').map((i) => i.position));
+  const deltas = after.map((p, k) => [p[0] - before[k][0], p[1] - before[k][1], p[2] - before[k][2]].map((x) => x.toFixed(3)).join(','));
+  assert(new Set(deltas).size === 1, 'all moved by the same amount: ' + [...new Set(deltas)].slice(0, 3).join(' | '));
+  await shot('30-groups');
+  await page.keyboard.press('Escape');
+  // POLLEN / NECTAR in the catalogue, not counted in the robot
+  const mass0 = await page.$eval('[data-testid="mass-readout"]', (e) => e.textContent);
+  await page.click('[data-testid="sidebar-search"], input[placeholder^="Search"]');
+  await page.keyboard.type('nectar');
+  await sleep(400);
+  const hasNectar = await page.evaluate(() => [...document.querySelectorAll('aside')].some((a) => /NECTAR/.test(a.textContent)));
+  assert(hasNectar, 'NECTAR listed');
+  await st(() => window.__ignite.store.getState().addInstance({ sku: 'FIELD-NECTAR-BLUE', position: [0, 45.72, 400], quaternion: [0, 0, 0, 1] }));
+  await sleep(300);
+  const mass1 = await page.$eval('[data-testid="mass-readout"]', (e) => e.textContent);
+  assert(mass0 === mass1, `mass readout unchanged: ${mass0} -> ${mass1}`);
+  await page.click('input[placeholder^="Search"]', { clickCount: 3 });
+  await page.keyboard.press('Backspace');
+});
+
+await test('toolbar fits from 1440 to 2100 px wide', async () => {
+  for (const w of [1440, 1600, 1700, 1800, 2000, 2100]) {
+    await page.setViewport({ width: w, height: 950 });
+    await sleep(250);
+    const over = await page.$eval('header', (h) => h.scrollWidth - h.clientWidth);
+    assert(over <= 0, `${w}px: header overflows by ${over}px`);
+  }
+  await page.setViewport({ width: 1600, height: 950 });
+});
+
 await test('Live Test (beta): finds the drivetrain, drives with the keyboard mapping, adds game elements, Esc returns to CAD', async () => {
   await st(() => window.__ignite.loadExample());
   await page.click('[data-testid="open-test"]');

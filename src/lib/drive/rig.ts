@@ -13,6 +13,8 @@ import type { CatalogPart, PlacedInstance } from '../../types/cad';
 import { distToLine, instanceMatrix, q4, v3, worldSnaps, type WorldSnap } from '../snap';
 import { plausibleMesh, spinAxisLocal, spinCentreLocal, toothCentreLocal, toothInfo, type ToothInfo } from './partInfo';
 import { isChainSku, resolveChains, type ResolvedChain } from '../chain';
+import { isGameElement } from '../gameElements';
+import { holderDims } from '../tubing';
 
 // ------------------------------------------------------------------ part classes
 const pre = (sku: string, l: string[]) => l.some((p) => sku.startsWith(p));
@@ -61,6 +63,8 @@ export function wheelInfo(p: CatalogPart): WheelInfo | null {
   const hand: 0 | 1 | -1 = !mec ? 0 : /Right-Slant/i.test(n) ? 1 : /Left-Slant/i.test(n) ? -1 : /\bRight\b/i.test(n) ? -1 : 1;
   const duro = Number(/(\d+)A Durometer/i.exec(n)?.[1]) || (/gecko|compliant|intake/i.test(n) ? 30 : 70);
   const softness = duro <= 20 ? 0.22 : duro <= 35 ? 0.16 : duro <= 50 ? 0.08 : 0.03;
+  // surgical tubing: the flaps fold right back, only the printed holder is hard
+  if (p.tubing) return { radius, width, mecanum: 0, omni: false, squish: Math.min(40, holderDims(p.tubing).out * (duro <= 40 ? 1 : 0.8)) };
   return { radius, width, mecanum: hand, omni: /omni/i.test(n), squish: Math.min(8, radius * softness) };
 }
 
@@ -187,7 +191,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   const notes: string[] = [];
   const nodes: Node[] = [];
   for (const inst of instances) {
-    if (inst.hidden || isChainSku(inst.sku)) continue;
+    if (inst.hidden || isChainSku(inst.sku) || isGameElement(inst.sku)) continue;
     const part = catalog[inst.sku];
     if (!part) continue;
     const m = instanceMatrix(inst);
@@ -218,7 +222,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       (grid.get(k) ?? grid.set(k, []).get(k)!).push({ i, s });
     }
   });
-  const revolute: { a: number; b: number; o: Vector3; d: Vector3 }[] = [];
+  /** weak: a shaft through a plain 14 mm hole (turns unless something bolted on locks it) */
+  const revolute: { a: number; b: number; o: Vector3; d: Vector3; weak?: boolean }[] = [];
   const bearingLike = (i: number) => isBearing(nodes[i].rp.part);
   // a screw through a hole: those two parts really are bolted together
   const screwBoxes = nodes.filter((n) => isScrew(n.rp.part)).map((n) => n.box.clone().expandByScalar(0.4));
@@ -247,7 +252,35 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     const { c, d } = spinLine(i);
     if (!boreOn(j, c, d)) return false;
     if (bearingLike(j)) return true;
-    return nodes.some((k, ki) => ki !== j && isBearing(k.rp.part) && k.box.intersectsBox(nodes[j].box.clone().expandByScalar(1)) && boreOn(ki, c, d));
+    // a bearing seated in j (its flange on one of j's hole faces) on this axis
+    return nodes.some((k, ki) => ki !== j && isBearing(k.rp.part) && boreOn(ki, c, d) && seatedIn(ki, j));
+  };
+  function seatedIn(k: number, j: number) {
+    return nodes[k].snaps.some((f) => f.snap.male && nodes[j].snaps.some((t) => !t.snap.male && t.pos.distanceTo(f.pos) < 0.6 && t.normal.dot(f.normal) < -0.98));
+  }
+  // A round part (gear / hub / sprocket / wheel) that sits against a plate its axle passes through is usually turning
+  // next to its support, but can also be bolted to it (an arm channel on a motor hub). Those contacts are decided
+  // after everything else is joined (see `deferred`): they are refused when they would weld a shaft to the plate
+  // holding its bearings, or a motor's output to the motor's own mount — otherwise the motor "drives" its frame,
+  // and an intake on a swinging frame looks like an arm.
+  const motorAx: { ni: number; out: number; o: Vector3; d: Vector3 }[] = [];
+  for (const [ni, out] of outOf) {
+    if (!isMotor(nodes[ni].rp.part)) continue;
+    const ws = nodes[ni].snaps.find((w) => w.snap.male && BORE.has(w.snap.type));
+    if (ws) motorAx.push({ ni, out, o: ws.pos.clone(), d: ws.normal.clone() });
+  }
+  const onAxis = (i: number, ax: { o: Vector3; d: Vector3 }) => {
+    if (!roundish(i)) return false;
+    const { c, d } = spinLine(i);
+    return Math.abs(d.dot(ax.d)) > 0.995 && distToLine(c, ax.o, ax.d) < 1;
+  };
+  /** a: the round part, b: the plate its axle passes through, k: the motor whose shaft that is (or −1) */
+  const deferred: { a: number; b: number; k: number }[] = [];
+  const axleContact = (i: number, j: number) => {
+    if (!roundish(i) || isShaft(nodes[j].rp.part)) return false;
+    const { c, d } = spinLine(i);
+    if (roundish(j) && Math.abs(spinLine(j).d.dot(d)) > 0.995 && distToLine(spinLine(j).c, c, d) < 1) return false; // stacked on the same axle
+    return boreOn(j, c, d);
   };
   nodes.forEach((n, i) => {
     if (hw[i]) return;
@@ -273,6 +306,12 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
                 // inner race turns in it
                 if ((bearingLike(i) && !s.snap.male) || (bearingLike(t.i) && !t.s.snap.male)) continue;
                 if (!screwed(s.pos) && (spinsAgainst(i, t.i) || spinsAgainst(t.i, i))) continue;
+                const ca = axleContact(i, t.i), cb = !ca && axleContact(t.i, i);
+                if (ca || cb) {
+                  const [a, b] = ca ? [i, t.i] : [t.i, i];
+                  deferred.push({ a, b, k: motorAx.findIndex((ax) => onAxis(a, ax)) });
+                  continue;
+                }
                 rigid.union(i, t.i, 'contact ' + s.snap.type + '/' + t.s.snap.type);
               }
             }
@@ -295,7 +334,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
         else if (s.snap.type === 'bearing_14mm' || bearingLike(oi)) spin = true;
       }
       if (lock) rigid.union(si, oi, 'shaft-lock');
-      else if (spin) revolute.push({ a: oi, b: si, o: ax.o.clone(), d: ax.d.clone() });
+      else if (spin) revolute.push({ a: oi, b: si, o: ax.o.clone(), d: ax.d.clone(), weak: !bearingLike(oi) });
     });
   });
 
@@ -333,6 +372,27 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       rigid.union(out, sp);
       revolute.push({ a: ni, b: out, o: c, d });
     }
+  }
+
+  // contacts round an axle: join unless that welds the two sides of a joint (shaft + its bearing plate, motor output + motor)
+  const weldsJoint = (a: number, b: number) => {
+    const fa = rigid.find(a), fb = rigid.find(b);
+    if (fa === fb) return false;
+    return revolute.some((e) => {
+      if (e.weak) return false;
+      const fx = rigid.find(e.a), fy = rigid.find(e.b);
+      return fx !== fy && ((fa === fx && fb === fy) || (fa === fy && fb === fx));
+    });
+  };
+  const alone = (ni: number) => {
+    const r = rigid.find(ni);
+    for (let j = 0; j < N; j++) if (j !== ni && !hw[j] && rigid.find(j) === r) return false;
+    return true;
+  };
+  for (const { a, b, k } of deferred) {
+    // a motor bolted to nothing: the plate its shaft runs through is its mount (screws just not drawn)
+    if (k >= 0 && alone(motorAx[k].ni) && rigid.find(b) !== rigid.find(motorAx[k].out)) rigid.union(motorAx[k].ni, b, 'motor mount (assumed)');
+    else if (!weldsJoint(a, b)) rigid.union(a, b, 'contact (axle)');
   }
 
   // ---- 4. tolerance: parts that touch nothing ride along with what their box overlaps most (else the heaviest body)
@@ -449,7 +509,9 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   bfs();
   // loose bodies that hold a joint (an unbolted motor, a bearing block): weld them on and keep walking from them
   let welded = 0;
-  for (const e of edges) {
+  // a bearing (or pillow block) on its own is the fixed side of its joint: weld those first
+  const bearingOnly = (b: number) => bodies[b].parts.length > 0 && bodies[b].parts.every((p) => isBearing(p.part) || isHardware(p.part));
+  for (const e of [...edges].sort((x, y) => Number(bearingOnly(y.a)) - Number(bearingOnly(x.a)))) {
     if (seen.has(e.a) || !bodies[e.a].parts.length) continue;
     bodies[e.a].parent = chassis;
     seen.add(e.a);
@@ -627,7 +689,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   };
   // user overrides: a motor the user says is an intake / arm never drives wheels
   const overrideOf = (b: RigBody) => (b.drive ? opts.roles?.[actuators[b.drive.actuator].instanceId] : undefined);
-  const INTAKE_WHEEL = /gecko|compliant|intake|flex/i;
+  const INTAKE_WHEEL = /gecko|compliant|intake|flex|tubing/i;
   // bottom of the frame (everything that isn't a wheel): a drive wheel reaches below it, an intake wheel that is
   // merely flush with it is an intake
   let frameBottom = Infinity;
@@ -677,8 +739,9 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   // ---- 10. roles + labels
   const allDriven = (aid: number) => bodies.filter((b) => b.drive?.actuator === aid && b.axis && b.id !== chassis);
   const jammed: string[] = [];
+  const housingBody = new Map(actuatorNodes.map((ni, k) => [k, bodyOfNode(ni)]));
   for (const a of actuators) {
-    if (a.body !== null && (!bodies[a.body].axis || a.body === chassis)) {
+    if (a.body !== null && (!bodies[a.body].axis || a.body === chassis || housingBody.get(a.id) === a.body)) {
       // the output got joined to the motor's own mount (a part on the shaft touching the frame without a bearing)
       jammed.push(a.name.split('(')[0].trim());
       a.body = null;

@@ -1,5 +1,6 @@
 // Local exports: STEP (Onshape), STL, GLB, JSON manifest, BOM CSV.
 import { chainKind, isChainSku, resolveChains } from '../lib/chain';
+import { isGameElement } from '../lib/gameElements';
 import { Group, Matrix4, Mesh, Vector3 } from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import type { CatalogPart, PlacedInstance } from '../types/cad';
@@ -22,7 +23,7 @@ export function download(name: string, data: BlobPart, type = 'application/octet
 
 const ZUP = new Matrix4().makeRotationX(Math.PI / 2);
 // chains have no solid of their own (they are listed in the BOM)
-const visible = (insts: PlacedInstance[]) => insts.filter((i) => !i.hidden && !isChainSku(i.sku));
+const visible = (insts: PlacedInstance[]) => insts.filter((i) => !i.hidden && !isChainSku(i.sku) && !isGameElement(i.sku));
 
 export function buildStep(instances: PlacedInstance[], catalog: Record<string, CatalogPart>, name = 'Ignite3D Robot', fragments?: Record<string, StepFragment | undefined>) {
   return exportStep(visible(instances), catalog, {
@@ -136,7 +137,7 @@ export function bomRows(instances: PlacedInstance[], catalog: Record<string, Cat
   const counts = new Map<string, number>();
   const links = new Map<string, number>();
   for (const r of resolveChains(instances, catalog)) if (r.resolved) links.set(r.chain.sku, (links.get(r.chain.sku) ?? 0) + r.resolved.links);
-  for (const i of instances) if (!i.hidden && !isChainSku(i.sku)) counts.set(i.sku, (counts.get(i.sku) ?? 0) + 1);
+  for (const i of instances) if (!i.hidden && !isChainSku(i.sku) && !isGameElement(i.sku)) counts.set(i.sku, (counts.get(i.sku) ?? 0) + 1);
   // chain: whole packs for all the links used (each loop is cut from them)
   for (const [sku, n] of links) counts.set(sku, Math.ceil(n / chainKind(sku).perPack));
   const rows: BomRow[] = [];

@@ -18,14 +18,16 @@ export function encodeBuild(instances: PlacedInstance[]): string {
     (i.hidden ? 1 : 0) | (i.ghosted ? 2 : 0),
     i.groupId ? groups.indexOf(i.groupId) : -1,
   ]);
-  return compressToEncodedURIComponent(JSON.stringify({ v: 1, s: skus, r: rows }));
+  // group names ride along (older links have none)
+  const names = groups.map((g) => instances.find((i) => i.groupId === g)?.groupName ?? '');
+  return compressToEncodedURIComponent(JSON.stringify({ v: 1, s: skus, r: rows, ...(names.some(Boolean) ? { g: names } : {}) }));
 }
 
 export function decodeBuild(code: string): PlacedInstance[] | null {
   try {
     const json = decompressFromEncodedURIComponent(code);
     if (!json) return null;
-    const d = JSON.parse(json) as { v: number; s: string[]; r: number[][] };
+    const d = JSON.parse(json) as { v: number; s: string[]; r: number[][]; g?: string[] };
     if (d.v !== 1 || !Array.isArray(d.r)) return null;
     const gids = new Map<number, string>();
     return d.r.map((row, k) => {
@@ -39,6 +41,7 @@ export function decodeBuild(code: string): PlacedInstance[] | null {
         hidden: !!(flags & 1),
         ghosted: !!(flags & 2),
         groupId: g >= 0 ? gids.get(g) : undefined,
+        groupName: g >= 0 && d.g?.[g] ? d.g[g] : undefined,
       };
     });
   } catch {

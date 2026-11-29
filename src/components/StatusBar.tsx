@@ -32,6 +32,41 @@ export function StatusBar() {
         <kbd>Esc</kbd> exit
       </>
     );
+  else if (st.tool === 'tubing')
+    hint = (
+      <>
+        <b className="text-accent">Surgical tubing</b> — click a shaft where the roller should go; then pick tubes, size and length. <kbd>Esc</kbd> exit
+      </>
+    );
+  else if (st.tool === 'measure') {
+    const { a, b, active } = st.measure;
+    const d = a && b ? Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) : null;
+    hint = (
+      <>
+        <b className="text-accent">Measure</b> —{' '}
+        {d !== null ? (
+          <span data-testid="measure-readout">
+            <b className="num text-ink">{d.toFixed(1)} mm</b> <span className="num">({(d / 25.4).toFixed(2)}″)</span> · Δ{' '}
+            <span className="num">
+              {(b![0] - a![0]).toFixed(1)}, {(b![1] - a![1]).toFixed(1)}, {(b![2] - a![2]).toFixed(1)}
+            </span>{' '}
+            · {active ? <>moving point {active.toUpperCase()}: drag the arrows or <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> <kbd>PgUp</kbd>/<kbd>PgDn</kbd></> : 'click a point to move it · click elsewhere to start over'}
+          </span>
+        ) : a ? (
+          'click the second point'
+        ) : (
+          'click the first point (snaps to hole centres)'
+        )}{' '}
+        <kbd>Esc</kbd> exit
+      </>
+    );
+  } else if (st.tool === 'group')
+    hint = (
+      <>
+        <b className="text-accent">Group</b> — drag a box round parts (Shift adds), click to add / remove one, then <kbd>Ctrl+G</kbd> or <b>Group</b> on the right to name it. {st.selection.length ? `${st.selection.length} selected · ` : ''}
+        <kbd>Esc</kbd> exit
+      </>
+    );
   else if (st.tool === 'fasten')
     hint = (
       <>

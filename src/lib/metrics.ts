@@ -1,4 +1,5 @@
 import { chainKind, isChainSku, resolveChains } from './chain';
+import { isGameElement } from './gameElements';
 import { Box3, Vector3 } from 'three';
 import type { CatalogPart, PlacedInstance } from '../types/cad';
 import { instanceMatrix, v3 } from './snap';
@@ -21,7 +22,7 @@ export function instanceWorldBox(inst: PlacedInstance, part: CatalogPart) {
 export function robotBounds(instances: PlacedInstance[], catalog: Record<string, CatalogPart>) {
   const box = new Box3();
   for (const i of instances) {
-    if (i.hidden || !catalog[i.sku] || isChainSku(i.sku)) continue;
+    if (i.hidden || !catalog[i.sku] || isChainSku(i.sku) || isGameElement(i.sku)) continue;
     box.union(instanceWorldBox(i, catalog[i.sku]));
   }
   return box;
@@ -44,7 +45,7 @@ export function massProps(instances: PlacedInstance[], catalog: Record<string, C
   for (const i of instances) {
     if (i.hidden) continue;
     const p = catalog[i.sku];
-    if (!p) continue;
+    if (!p || isGameElement(i.sku)) continue;
     count++;
     if (isChainSku(i.sku)) {
       // a chain weighs / costs what its links do

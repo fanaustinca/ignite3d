@@ -1,7 +1,7 @@
 // Lazy asset pipeline: catalog.json once at boot, .glb meshes only when a part is used.
 // Order for meshes: memory -> IndexedDB (part-mesh-{sku}) -> jsDelivr CDN -> local ./parts/
 // -> procedural fallback (always available instantly, upgraded in place when a .glb arrives).
-import { Box3, BufferAttribute, BufferGeometry, Color, Material, Matrix4, Mesh, MeshStandardMaterial, Vector3 } from 'three';
+import { Box3, BufferAttribute, BufferGeometry, Color, Material, Matrix4, Mesh, MeshStandardMaterial, SphereGeometry, Vector3 } from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import type { CatalogPart, SnapPoint } from '../types/cad';
@@ -9,6 +9,7 @@ import { type AssetConfig, type RepoRef, DEFAULT_CAD_REPO, cdnBase, dracoBase, l
 import { cacheDel, cacheGet, cacheKeys, cacheSet } from './cache';
 import { triangulateRecipe } from '../geometry/recipe';
 import { chainKind, isChainSku, linkGeometry } from '../lib/chain';
+import { gameElement } from '../lib/gameElements';
 import { BUILTIN_CATALOG, BUILTIN_CATALOG_VERSION } from '../data/catalog';
 
 export type AssetSource = 'procedural' | 'cached' | 'remote' | 'local' | 'custom' | 'loading';
@@ -129,7 +130,14 @@ export function cadMaterial(color: string) {
 export function proceduralVisual(part: CatalogPart): PartVisual {
   const meshes: PartVisual['meshes'] = [];
   const bounds = new Box3();
-  if (isChainSku(part.sku)) {
+  const ge = gameElement(part.sku);
+  if (ge) {
+    // a foam ball: smooth shading (CAD parts are flat-shaded)
+    const g = new SphereGeometry(ge.d / 2, 48, 32);
+    g.computeBoundingBox();
+    bounds.copy(g.boundingBox!);
+    meshes.push({ geometry: g, material: new MeshStandardMaterial({ color: ge.color, roughness: 0.65, metalness: 0 }) });
+  } else if (isChainSku(part.sku)) {
     // library picture: a short straight run of links
     const g = linkGeometry();
     const n = 9;

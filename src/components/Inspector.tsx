@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Bolt, Copy, Eye, EyeOff, FlipHorizontal2, Ghost, Group, Trash2, Ungroup } from 'lucide-react';
+import { Bolt, Copy, Eye, EyeOff, FlipHorizontal2, Ghost, Group, Pencil, Trash2, Ungroup } from 'lucide-react';
 import { Euler, Quaternion, Vector3 } from 'three';
 import { useCadStore } from '../store/useCadStore';
 import { massProps, robotBounds, sizeCheck } from '../lib/metrics';
@@ -9,6 +9,8 @@ import type { Quat, SnapType, Vec3 } from '../types/cad';
 import { Btn, Section } from './ui';
 import { loadExample } from '../lib/loadExample';
 import { viewportBus } from '../viewport/Viewport';
+import { holderDims, tubeSizeLabel } from '../lib/tubing';
+import type { PlacedInstance } from '../types/cad';
 
 function NumField({ value, onCommit, suffix, testid }: { value: number; onCommit: (v: number) => void; suffix: string; testid?: string }) {
   const [txt, setTxt] = useState(value.toFixed(2));
@@ -34,6 +36,99 @@ function NumField({ value, onCommit, suffix, testid }: { value: number; onCommit
       />
       <span className="w-5 text-[10px] text-muted">{suffix}</span>
     </label>
+  );
+}
+
+/** Named groups (sub-assemblies): select, rename, hide, ungroup. */
+function GroupsPanel() {
+  const instances = useCadStore((s) => s.instances);
+  const selection = useCadStore((s) => s.selection);
+  const st = useCadStore.getState;
+  const [editing, setEditing] = useState<string | null>(null);
+  const [txt, setTxt] = useState('');
+  const groups = useMemo(() => {
+    const m = new Map<string, { id: string; name: string; parts: PlacedInstance[] }>();
+    for (const i of instances) {
+      if (!i.groupId) continue;
+      const g = m.get(i.groupId) ?? m.set(i.groupId, { id: i.groupId, name: i.groupName || 'Group', parts: [] }).get(i.groupId)!;
+      g.parts.push(i);
+    }
+    return [...m.values()];
+  }, [instances]);
+  if (!groups.length) return null;
+  const sel = new Set(selection);
+  const commit = (id: string) => {
+    st().renameGroup(id, txt);
+    setEditing(null);
+  };
+  return (
+    <Section title={`Groups (${groups.length})`}>
+      <ul className="space-y-0.5" data-testid="groups-list">
+        {groups.map((g) => {
+          const hidden = g.parts.every((p) => p.hidden);
+          const on = g.parts.every((p) => sel.has(p.instanceId));
+          return (
+            <li key={g.id} className={`group/row flex items-center gap-1 rounded-md px-1 py-0.5 ${on ? 'bg-accent-soft' : 'hover:bg-panel-2'}`}>
+              {editing === g.id ? (
+                <input
+                  autoFocus
+                  data-testid="group-rename"
+                  className="field min-w-0 flex-1 px-1.5 py-0.5 text-[12.5px]"
+                  value={txt}
+                  maxLength={40}
+                  onChange={(e) => setTxt(e.target.value)}
+                  onBlur={() => commit(g.id)}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === 'Enter') commit(g.id);
+                    if (e.key === 'Escape') setEditing(null);
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  data-testid="group-item"
+                  className={`min-w-0 flex-1 truncate text-left text-[12.5px] ${hidden ? 'text-muted line-through' : ''}`}
+                  title="Select the group"
+                  onClick={() => st().selectGroup(g.id)}
+                  onDoubleClick={() => (setEditing(g.id), setTxt(g.name))}
+                >
+                  {g.name} <span className="text-muted num">· {g.parts.length}</span>
+                </button>
+              )}
+              <button type="button" aria-label="Rename group" title="Rename" className="rounded p-0.5 text-muted opacity-0 hover:text-ink group-hover/row:opacity-100" onClick={() => (setEditing(g.id), setTxt(g.name))}>
+                <Pencil size={12} />
+              </button>
+              <button
+                type="button"
+                aria-label={hidden ? 'Show group' : 'Hide group'}
+                title={hidden ? 'Show' : 'Hide'}
+                className="rounded p-0.5 text-muted hover:text-ink"
+                onClick={() => {
+                  const ids = new Set(g.parts.map((p) => p.instanceId));
+                  useCadStore.setState((s) => ({ instances: s.instances.map((i) => (ids.has(i.instanceId) ? { ...i, hidden: !hidden } : i)), selection: s.selection.filter((x) => !ids.has(x)) }));
+                }}
+              >
+                {hidden ? <EyeOff size={13} /> : <Eye size={13} />}
+              </button>
+              <button
+                type="button"
+                aria-label="Ungroup"
+                title="Ungroup"
+                className="rounded p-0.5 text-muted hover:text-ink"
+                onClick={() => {
+                  st().selectGroup(g.id);
+                  st().ungroupSelected();
+                }}
+              >
+                <Ungroup size={13} />
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      <div className="mt-1.5 text-[10.5px] text-muted">Click to select · double-click to rename · Alt+click a part in the view to pick it alone</div>
+    </Section>
   );
 }
 
@@ -88,6 +183,9 @@ function RobotSummary() {
             <b className="text-ink">Export → STEP</b> and import it into Onshape.
           </li>
         </ol>
+        <div className="mt-2 text-[12px] text-muted">
+          Build in chunks: drag a box with <b className="text-ink">Group</b> (<kbd>Q</kbd>) or Shift-drag, then <kbd>Ctrl+G</kbd> to name it.
+        </div>
         {instances.length === 0 && (
           <Btn
             data-testid="load-example"
@@ -131,6 +229,7 @@ export function Inspector() {
     return (
       <aside data-testid="inspector" className="w-72 shrink-0 overflow-y-auto border-l border-line bg-panel">
         <RobotSummary />
+        <GroupsPanel />
       </aside>
     );
 
@@ -194,7 +293,17 @@ export function Inspector() {
               </div>
             </div>
             )}
-            {one.groupId && <div className="mt-2 text-[11.5px] text-muted">In a sub-assembly group (Ctrl+Shift+G to ungroup)</div>}
+            {part.tubing && (
+              <div className="mt-2 rounded-md bg-panel-2 p-2 text-[12px]" data-testid="tubing-info">
+                <div className="num font-medium">
+                  {part.tubing.count} × {part.tubing.length} mm of {tubeSizeLabel(part.tubing)} · {part.tubing.duro}A
+                </div>
+                <div className="text-muted num">
+                  ⌀{(2 * holderDims(part.tubing).tip).toFixed(0)} mm tip to tip · holder {holderDims(part.tubing).w} mm wide · <kbd>[</kbd> <kbd>]</kbd> slide on the shaft
+                </div>
+              </div>
+            )}
+            {one.groupId && <div className="mt-2 text-[11.5px] text-muted">In group “{one.groupName || 'Group'}” (Ctrl+Shift+G to ungroup)</div>}
           </div>
         ) : (
           <div className="text-[12.5px] text-muted">
@@ -243,7 +352,7 @@ export function Inspector() {
           <Btn onClick={() => st.mirrorSelected('x')}>
             <FlipHorizontal2 size={14} /> Mirror
           </Btn>
-          <Btn onClick={st.groupSelected} disabled={sel.length < 2}>
+          <Btn data-testid="group-selection" onClick={() => st.set({ modal: 'group' })} disabled={sel.length < 2}>
             <Group size={14} /> Group
           </Btn>
           <Btn onClick={st.ungroupSelected} disabled={!sel.some((i) => i.groupId)}>
@@ -260,6 +369,7 @@ export function Inspector() {
           <Eye size={14} /> Unhide all
         </Btn>
       </Section>
+      <GroupsPanel />
       {part && (
         <Section title="Snap points">
           <div className="flex flex-wrap gap-1.5">

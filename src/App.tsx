@@ -8,6 +8,7 @@ import { BomModal, ExportModal, HelpModal, SettingsModal, ShareModal } from './c
 import { UploadStudio } from './components/UploadStudio';
 import { CheckPanel } from './components/CheckPanel';
 import { CloudModal } from './components/CloudModal';
+import { GroupNameModal, TubingModal } from './components/ToolModals';
 import { startCloud, useCloudStore } from './services/cloud';
 import { initProjects, saveProjectBuild, useProjectStore } from './services/projects';
 import { ProjectsModal } from './components/ProjectsModal';
@@ -151,7 +152,7 @@ function useShortcuts() {
       const handled = () => e.preventDefault();
       if (mod && k === 'z' && !e.shiftKey) return handled(), undo();
       if ((mod && k === 'y') || (mod && k === 'z' && e.shiftKey)) return handled(), redo();
-      if (mod && k === 'g') return handled(), e.shiftKey ? st.ungroupSelected() : st.groupSelected();
+      if (mod && k === 'g') return handled(), e.shiftKey ? st.ungroupSelected() : st.selection.length >= 2 ? st.set({ modal: 'group' }) : st.groupSelected();
       if (mod && k === 'd') return handled(), st.duplicateSelected();
       if (mod && k === 'a') return handled(), st.selectAll();
       if (mod && k === 's') return handled(), download('ignite3d-build.json', JSON.stringify(toBuildFile(st.instances), null, 1), 'application/json');
@@ -159,9 +160,31 @@ function useShortcuts() {
       switch (e.key) {
         case 'Escape':
           if (st.placingSku) st.startPlacing(null);
-          else if (st.tool !== 'select') st.set({ tool: 'select', chainFirst: null });
+          else if (st.tool === 'measure' && st.measure.active) st.set({ measure: { ...st.measure, active: null } });
+          else if (st.tool !== 'select') st.set({ tool: 'select', chainFirst: null, tubingTarget: null, measure: { a: null, b: null, active: null } });
           else st.select([]);
           return;
+        case 'ArrowLeft':
+        case 'ArrowRight':
+        case 'ArrowUp':
+        case 'ArrowDown':
+        case 'PageUp':
+        case 'PageDown': {
+          // Measure tool: arrow keys move the picked point (X / Z), Page Up / Down move it up / down (Y)
+          const m = st.measure;
+          if (st.tool !== 'measure' || !m.active || !m[m.active]) return;
+          handled();
+          const step = (st.gridStep || 1) * (e.shiftKey ? 8 : 1);
+          const p = [...m[m.active]!] as [number, number, number];
+          if (e.key === 'ArrowLeft') p[0] -= step;
+          if (e.key === 'ArrowRight') p[0] += step;
+          if (e.key === 'ArrowUp') p[2] -= step;
+          if (e.key === 'ArrowDown') p[2] += step;
+          if (e.key === 'PageUp') p[1] += step;
+          if (e.key === 'PageDown') p[1] -= step;
+          st.set({ measure: { ...m, [m.active]: p } });
+          return;
+        }
         case 'Tab':
           if (st.placingSku) {
             handled();
@@ -209,6 +232,15 @@ function useShortcuts() {
           return;
         case 'n':
           st.set({ tool: st.tool === 'chain' ? 'select' : 'chain', chainFirst: null, placingSku: null });
+          return;
+        case 't':
+          st.set({ tool: st.tool === 'tubing' ? 'select' : 'tubing', tubingTarget: null, placingSku: null });
+          return;
+        case 'd':
+          st.set({ tool: st.tool === 'measure' ? 'select' : 'measure', measure: { a: null, b: null, active: null }, placingSku: null });
+          return;
+        case 'q':
+          st.set({ tool: st.tool === 'group' ? 'select' : 'group', placingSku: null });
           return;
         case 'j':
           st.fastenJoint();
@@ -318,6 +350,8 @@ export default function App() {
       {modal === 'bom' && <BomModal />}
       {modal === 'export' && <ExportModal />}
       {modal === 'settings' && <SettingsModal />}
+      {modal === 'tubing' && <TubingModal />}
+      {modal === 'group' && <GroupNameModal />}
       {modal === 'upload' && <UploadStudio />}
       {modal === 'test' && (
         <Suspense fallback={null}>

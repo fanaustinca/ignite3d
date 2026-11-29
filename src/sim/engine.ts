@@ -13,6 +13,7 @@ import { Box3, Matrix4, Quaternion, Vector3 } from 'three';
 import type { CatalogPart } from '../types/cad';
 import { instanceMatrix, q4, v3 } from '../lib/snap';
 import { isHardware, isMotor, type Rig, type RigBody } from '../lib/drive/rig';
+import { GAME_ELEMENTS } from '../lib/gameElements';
 
 type R = typeof RAPIER_NS;
 let rapierP: Promise<R> | null = null;
@@ -32,8 +33,8 @@ export const TILE = 24 * IN;
 export const FIELD_TILES = 4;
 export const HALF = (FIELD_TILES * TILE) / 2;
 export const ELEMENTS = {
-  pollen: { r: (2.8 * IN) / 2, m: 0.028, color: 0xf2cf1d },
-  nectar: { r: (3.6 * IN) / 2, m: 0.045, color: 0xd8262c },
+  pollen: { r: (GAME_ELEMENTS[0].d * MM) / 2, m: 0.028, color: 0xf2cf1d },
+  nectar: { r: (GAME_ELEMENTS[1].d * MM) / 2, m: 0.045, color: 0xd8262c },
 } as const;
 export type ElementKind = 'pollen' | 'nectarRed' | 'nectarBlue';
 
