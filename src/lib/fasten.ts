@@ -5,8 +5,9 @@ import type { Quat, Vec3 } from '../types/cad';
 import { NUT_HEIGHT, SCREW_LENGTHS } from '../data/catalog';
 import { distToLine, toQuat, toVec3, type WorldSnap } from './snap';
 
-const AXIS_TOL = 0.3; // mm off-axis allowed
-const FACE_TOL = 0.35; // mm gap allowed between stacked faces
+const AXIS_TOL = 0.5; // mm off-axis allowed
+// mm gap (or overlap) allowed between stacked faces: parts drawn touching but not exactly snapped still bolt together
+const FACE_TOL = 0.8; // (a bearing flange stands 1 mm proud: a part on it is not touching the plate)
 const FASTENABLE = new Set(['m4_hole', 'hub_pattern_16mm']);
 
 export interface StackLayer {
@@ -142,6 +143,8 @@ export function chooseScrew(grip: number, threadedEnd: boolean, tappedDepth: num
  * coaxial, touching hole layers in both directions. The head goes on the outermost
  * clearance face; the screw ends at a tapped layer or a locknut on the far face.
  */
+const tappedLayerStart = (layers: StackLayer[]) => layers.find((l) => l.tapped)?.start;
+
 export function planFasten(clicked: WorldSnap, all: WorldSnap[], opts: FastenOptions = {}, _depth = 0): FastenPlan | FastenFail {
   if (_depth > 3) return { ok: false, reason: 'Could not resolve the joint direction.' };
   if (!FASTENABLE.has(clicked.snap.type) || clicked.snap.male) return { ok: false, reason: 'Pick an M4 hole to fasten.' };
@@ -164,7 +167,12 @@ export function planFasten(clicked: WorldSnap, all: WorldSnap[], opts: FastenOpt
   if (clicked.snap.tapped) {
     // Screw comes from the side the clicked face looks at: find a clearance layer pressed against it.
     const facing = exits.filter((s) => s.instanceId !== clicked.instanceId && Math.abs(tOf(s)) < FACE_TOL && !s.snap.tapped);
-    if (!facing.length) return { ok: false, reason: 'That threaded hole has no part bolted over it yet.' };
+    if (!facing.length) {
+      const threadedToo = exits.find((s) => s.instanceId !== clicked.instanceId && Math.abs(tOf(s)) < FACE_TOL && s.snap.tapped);
+      if (threadedToo)
+        return { ok: false, reason: 'Both holes here are threaded (e.g. a standoff end on a tapped hub) — a screw can’t clamp two threaded parts. Put a part with a clearance hole between them, or join them with an M4 threaded rod (2808).' };
+      return { ok: false, reason: 'That threaded hole has no part bolted over it yet.' };
+    }
     // restart from the outer face of the clearance part covering it
     const f = facing[0];
     const outer = onAxis.find((s) => s.instanceId === f.instanceId && s.snap.holeId === f.snap.holeId && s !== f);
@@ -181,7 +189,7 @@ export function planFasten(clicked: WorldSnap, all: WorldSnap[], opts: FastenOpt
     // a threaded part is behind us: the head must go on the other side of the stack
     if (behind.snap.tapped) return planFasten(behind, all, opts, _depth + 1);
     used.add(behind.instanceId);
-    start -= behind.snap.depth ?? 0;
+    start = tOf(behind) - (behind.snap.depth ?? 0);
   }
 
   // 3) Walk forward from `start`.
@@ -192,20 +200,23 @@ export function planFasten(clicked: WorldSnap, all: WorldSnap[], opts: FastenOpt
   let tappedDepth = 0;
   let tappedLayer: { instanceId: string; start: number; depth: number } | null = null;
   for (let guard = 0; guard < 20; guard++) {
+    // faces flush with the stack first (clearance before threads at the same face), then ones a hair off
+    const gap = (s: WorldSnap) => Math.abs(tOf(s) - cur);
     const e = entries
-      .filter((s) => !seen.has(s.instanceId) && Math.abs(tOf(s) - cur) < FACE_TOL)
-      .sort((a, b) => Number(!!a.snap.tapped) - Number(!!b.snap.tapped))[0];
+      .filter((s) => !seen.has(s.instanceId) && gap(s) < FACE_TOL)
+      .sort((a, b) => Number(gap(a) > 0.35) - Number(gap(b) > 0.35) || Number(!!a.snap.tapped) - Number(!!b.snap.tapped) || gap(a) - gap(b))[0];
     if (!e) break;
     seen.add(e.instanceId);
     const depth = e.snap.depth ?? 0;
-    layers.push({ instanceId: e.instanceId, sku: e.sku, start: cur, depth, tapped: !!e.snap.tapped });
+    const at = layers.length ? tOf(e) : cur;
+    layers.push({ instanceId: e.instanceId, sku: e.sku, start: at, depth, tapped: !!e.snap.tapped });
     if (e.snap.tapped) {
       threadedEnd = true;
       tappedDepth = depth;
-      tappedLayer = { instanceId: e.instanceId, start: cur, depth };
+      tappedLayer = { instanceId: e.instanceId, start: at, depth };
       break;
     }
-    cur += depth;
+    cur = at + depth;
   }
   if (!layers.length) return { ok: false, reason: 'No hole layer found at that point.' };
   const clearance = layers.filter((l) => !l.tapped);
@@ -213,7 +224,9 @@ export function planFasten(clicked: WorldSnap, all: WorldSnap[], opts: FastenOpt
   const partsInJoint = new Set(layers.map((l) => l.instanceId));
   if (partsInJoint.size < 2) return { ok: false, reason: 'No aligned hole on another part — line two parts up first (Snap ON).' };
 
-  const grip = clearance.reduce((s, l) => s + l.depth, 0);
+  // clamped thickness, including any hair gap between parts drawn not quite flush
+  const lastClear = clearance[clearance.length - 1];
+  const grip = Math.max(clearance.reduce((s, l) => s + l.depth, 0), (tappedLayerStart(layers) ?? lastClear.start + lastClear.depth) - layers[0].start);
   let maxEngage = Infinity;
   if (tappedLayer) {
     const entryPt = origin.clone().add(dir.clone().multiplyScalar(tappedLayer.start));

@@ -4,9 +4,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import type { CatalogPart, PlacedInstance, SnapPoint } from '../../types/cad';
 import { BUILTIN_CATALOG, USING_REAL_CATALOG } from '../../data/catalog';
 import { buildExampleRobot } from '../example';
+import { planJointFasteners } from '../../store/useCadStore';
 import { buildRig as buildRig0, isHardware, type RigOptions } from './rig';
 import { Quaternion, Vector3 } from 'three';
-import { instanceMatrix, mateTransform, worldSnaps } from '../snap';
+import { anyPerp, instanceMatrix, mateTransform, worldSnaps } from '../snap';
 import { chainInstance, sprocketOf } from '../chain';
 import { spinAxisLocal, toothCentreLocal } from './partInfo';
 
@@ -921,11 +922,11 @@ describe.skipIf(!real)('Live Test hard stops + mechanism sync', () => {
 /** Example mecanum drivetrain with each wheel on its own shaft in a bearing, powered from a motor moved `motorDx` along
  * the rail through `wheelT` / `motorT` (sprockets, pulleys or spur gears in line on the outside of the rail). */
 const V = (a: number[]) => new Vector3(a[0], a[1], a[2]);
-function linkedMec(opts: { motorDx: number; sameHand?: boolean; wheelT?: string; motorT?: string; chain?: boolean }) {
+function linkedMec(opts: { motorDx: number; sameHand?: boolean; wheelT?: string; motorT?: string; chain?: boolean; hubShaft?: boolean }) {
   const WT = opts.wheelT ?? '3307-4008-0010', MT = opts.motorT ?? WT;
   let n = 0;
   const mk = (sku: string, t: { position: Vector3; quaternion: Quaternion }): PlacedInstance => ({ instanceId: `X${n++}-${sku}`, sku, position: t.position.toArray() as [number, number, number], quaternion: [t.quaternion.x, t.quaternion.y, t.quaternion.z, t.quaternion.w], hidden: false, ghosted: false });
-  const list = buildExampleRobot(cat).map((i) => (cat[i.sku].category === 'Wheels' ? { ...i, sku: opts.sameHand ? '3625-0202-0104' : Math.sign(i.position[0]) * Math.sign(i.position[2]) === -1 ? '3625-0202-0104' : '3625-0202-0104-R' } : i));
+  let list = buildExampleRobot(cat).map((i) => (cat[i.sku].category === 'Wheels' ? { ...i, sku: opts.sameHand ? '3625-0202-0104' : Math.sign(i.position[0]) * Math.sign(i.position[2]) === -1 ? '3625-0202-0104' : '3625-0202-0104-R' } : i));
   const motors = list.filter((i) => i.sku === '5203-2402-0019');
   const rails = list.filter((i) => i.sku === '1120-0013-0336' && Math.abs(i.position[2]) > 100);
   const out: PlacedInstance[] = [];
@@ -950,7 +951,30 @@ function linkedMec(opts: { motorDx: number; sameHand?: boolean; wheelT?: string;
     for (const i of moved) i.position = V(i.position).addScaledVector(d, shift).toArray() as [number, number, number];
     const shaftSku = Object.keys(cat).find((k) => /8mm REX Shaft/i.test(cat[k].name) && (cat[k].bounds?.[1][1] ?? 0) - (cat[k].bounds?.[0][1] ?? 0) > 90 && (cat[k].bounds?.[1][1] ?? 0) - (cat[k].bounds?.[0][1] ?? 0) < 130)!;
     const sb = cat[shaftSku].bounds!;
-    out.push(B, SP, mk(shaftSku, { position: bore.clone().addScaledVector(d, -6 - sb[0][1]), quaternion: new Quaternion().setFromUnitVectors(up, d) }));
+    if (opts.hubShaft) {
+      // goBILDA 2110 hub-shaft instead of hub + shaft: its flange (local y 16..20) sits on the sprocket, the wheel bolts
+      // to its face, its REX shaft runs back in through the sprocket and the bearing
+      list = list.filter((i) => i !== hub && !(moved.includes(i) && isHardware(cat[i.sku]))); // screwed again below
+      const wheel = moved.find((i) => cat[i.sku].category === 'Wheels')!;
+      list = list.filter((i) => i !== wheel);
+      const HSI = mk('2110-0608-0002', { position: spo.pos.clone().addScaledVector(d, -16), quaternion: new Quaternion().setFromUnitVectors(up, d) });
+      const face = worldSnaps(HSI, cat[HSI.sku]).filter((a) => !a.snap.male && a.normal.dot(d) > 0.99 && a.pos.clone().sub(spo.pos).dot(d) > 3);
+      let bw: PlacedInstance | null = null, bs = -1;
+      const centre = spo.pos.clone().addScaledVector(d, 4);
+      for (const g of cat[wheel.sku].snapPoints.filter((x) => x.type === 'bearing_14mm' && !x.male))
+        for (let k = 0; k < 24; k++) {
+          const c = mk(wheel.sku, mateTransform(g, { pos: centre, normal: d, up: anyPerp(d) }, (k * Math.PI) / 12));
+          const bb = cat[c.sku].bounds!;
+          const cc = V(bb[0]).add(V(bb[1])).multiplyScalar(0.5).applyMatrix4(instanceMatrix(c));
+          if (cc.clone().sub(centre).dot(d) < 2) continue; // outboard of the hub face
+          const ws = worldSnaps(c, cat[c.sku]);
+          const sc = face.filter((a) => ws.some((b) => b.pos.distanceTo(a.pos) < 0.3 && b.normal.dot(a.normal) < -0.99)).length;
+          if (sc > bs) [bs, bw] = [sc, c];
+        }
+      list.push(bw!);
+      const best = HSI;
+      out.push(B, SP, best!);
+    } else out.push(B, SP, mk(shaftSku, { position: bore.clone().addScaledVector(d, -6 - sb[0][1]), quaternion: new Quaternion().setFromUnitVectors(up, d) }));
     // motor moves inward along the rail; its screws move with it
     const dx = -Math.sign(x0) * opts.motorDx;
     const mscrews = list.filter((i) => isHardware(cat[i.sku]) && V(i.position).distanceTo(bore) < 30 && Math.abs(V(i.position).clone().sub(bore).dot(d)) < 12);
@@ -963,7 +987,8 @@ function linkedMec(opts: { motorDx: number; sameHand?: boolean; wheelT?: string;
     out.push(SP2);
     if (opts.chain !== false && /^33/.test(WT)) out.push(chainInstance(sprocketOf(SP, cat[SP.sku])!, sprocketOf(SP2, cat[SP2.sku])!, '3309-0108-0050', `chain-${n++}`));
   }
-  return [...list, ...out];
+  const all = [...list, ...out];
+  return opts.hubShaft ? [...all, ...planJointFasteners(all, cat, null, 4).added] : all;
 }
 
 
@@ -990,7 +1015,7 @@ describe.skipIf(!real)('Live Test mecanum through chain / belt / gears', () => {
       if (Math.abs(p.x - W.position[0]) < 70 && Math.abs(p.z) > 150 && Math.sign(p.z) === Math.sign(W.position[2])) i.position = p.add(new Vector3(0, 12, 0)).toArray() as [number, number, number];
     }
     const rig = buildRig(l, cat);
-    expect(rig.actuators.map((a) => a.role)).toEqual(['drive', 'drive', 'drive', 'drive']);
+    expect(rig.actuators.map((a) => a.role), rig.notes.join(' | ')).toEqual(['drive', 'drive', 'drive', 'drive']);
     expect(rig.notes.join(' ')).toMatch(/12 mm off level/);
   }, 90000);
 
@@ -1011,4 +1036,43 @@ describe.skipIf(!real)('Live Test mecanum through chain / belt / gears', () => {
     const forced = buildRig(hi, cat, { roles: { [odd.instanceId]: 'drive' } });
     expect(forced.drive.motors).toBe(4);
   }, 30000);
+});
+
+describe.skipIf(!real)('Live Test wheels on goBILDA hub-shafts', () => {
+  it('a mecanum wheel bolted to a 2110 hub-shaft turns with it — also drawn a hair off the flange, or with no screws drawn', () => {
+    const base = linkedMec({ motorDx: 24, wheelT: '2303-4008-0040', motorT: '2303-4008-0020', hubShaft: true });
+    const wheels = base.filter((i) => cat[i.sku].category === 'Wheels');
+    const axisOf = (w: PlacedInstance) => new Vector3(1, 0, 0).applyQuaternion(new Quaternion(...w.quaternion)).normalize();
+    const nearWheel = (i: PlacedInstance, w: PlacedInstance) => V(i.position).distanceTo(V(w.position)) < 40;
+    const variants: [string, (l: PlacedInstance[]) => PlacedInstance[]][] = [
+      ['snapped + screwed', (l) => l],
+      ['0.7 mm gap, screwed', (l) => l.map((i) => (wheels.some((w) => w.instanceId === i.instanceId) ? { ...i, position: V(i.position).addScaledVector(axisOf(i), Math.sign(i.position[2]) * 0.7).toArray() as [number, number, number] } : i))],
+      ['no screws', (l) => l.filter((i) => !(isHardware(cat[i.sku]) && wheels.some((w) => nearWheel(i, w))))],
+      ['1 mm into the flange, no screws', (l) => l.filter((i) => !(isHardware(cat[i.sku]) && wheels.some((w) => nearWheel(i, w)))).map((i) => (wheels.some((w) => w.instanceId === i.instanceId) ? { ...i, position: V(i.position).addScaledVector(axisOf(i), -Math.sign(i.position[2]) * 1).toArray() as [number, number, number] } : i))],
+    ];
+    for (const [name, f] of variants) {
+      const list = f(base.map((i) => ({ ...i })));
+      const rig = buildRig(list, cat);
+      const bodyOf = (id: string) => rig.bodies.find((b) => b.parts.some((p) => p.instanceId === id))!;
+      expect(rig.drive.motors, `${name}: ${rig.actuators.map((a) => a.role + ':' + a.label).join(', ')} | ${rig.notes.join(' | ')}`).toBe(4);
+      for (const w of wheels) {
+        const hs = list.filter((i) => i.sku === '2110-0608-0002').sort((a, b) => V(a.position).distanceTo(V(w.position)) - V(b.position).distanceTo(V(w.position)))[0];
+        expect(bodyOf(w.instanceId).id, name).toBe(bodyOf(hs.instanceId).id);
+      }
+      // every screw rides with a part it passes through: the wheel screws turn with the wheel, the motor screws stay on the frame
+      if (name !== 'no screws' && !name.startsWith('1 mm'))
+        for (const sc of list.filter((i) => /^2800-/.test(i.sku))) {
+          const b = bodyOf(sc.instanceId);
+          const o = V(sc.position), dd = new Vector3(0, -1, 0).applyQuaternion(new Quaternion(...sc.quaternion));
+          const through = (p: PlacedInstance) => worldSnaps(p, cat[p.sku]).some((w) => {
+            const r = w.pos.clone().sub(o), t = r.dot(dd);
+            return w.snap.type === 'm4_hole' && r.addScaledVector(dd, -t).length() < 0.6 && t > -0.5 && t < 7.5;
+          });
+          const onWheel = wheels.some((w) => through(list.find((x) => x.instanceId === w.instanceId)!));
+          if (onWheel) expect(b.drive, `${name}: screw ${sc.instanceId} on a wheel`).toBeTruthy();
+          // and no screw turns with a moving part it doesn't pass through
+          if (b.drive) expect(b.parts.some((p) => p.instanceId !== sc.instanceId && !isHardware(p.part) && through(list.find((x) => x.instanceId === p.instanceId)!)), `${name}: screw ${sc.instanceId} rides with ${b.label}`).toBe(true);
+        }
+    }
+  }, 90000);
 });

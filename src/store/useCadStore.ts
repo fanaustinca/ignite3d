@@ -607,7 +607,7 @@ export function planJointFasteners(instances: PlacedInstance[], catalog: Record<
   const allSnaps = pool.flatMap((i) => worldSnaps(i, catalog[i.sku]));
   const fastenable = (s: WorldSnap) => (s.snap.type === 'm4_hole' || s.snap.type === 'hub_pattern_16mm') && !s.snap.male;
   const hash = new Map<string, WorldSnap[]>();
-  const hk = (p: Vector3) => `${Math.round(p.x * 4)},${Math.round(p.y * 4)},${Math.round(p.z * 4)}`;
+  const hk = (p: Vector3) => `${Math.round(p.x)},${Math.round(p.y)},${Math.round(p.z)}`;
   for (const s of allSnaps) {
     if (!fastenable(s)) continue;
     const k = hk(s.pos);
@@ -623,7 +623,18 @@ export function planJointFasteners(instances: PlacedInstance[], catalog: Record<
   const seenAxes = new Set<string>();
   for (const s of allSnaps) {
     if (!fastenable(s) || !focusIds.has(s.instanceId)) continue;
-    const mates = (hash.get(hk(s.pos)) ?? []).filter((o) => o.instanceId !== s.instanceId && o.normal.dot(s.normal) < -0.999 && o.pos.distanceTo(s.pos) < 0.3);
+    // a hole face on another part looking back at this one: flush, or a hair off (drawn touching, not exactly snapped)
+    const mates: WorldSnap[] = [];
+    const [cx, cy, cz] = [Math.round(s.pos.x), Math.round(s.pos.y), Math.round(s.pos.z)];
+    for (let dx = -1; dx <= 1; dx++)
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dz = -1; dz <= 1; dz++)
+          for (const o of hash.get(`${cx + dx},${cy + dy},${cz + dz}`) ?? []) {
+            if (o.instanceId === s.instanceId || o.normal.dot(s.normal) > -0.999) continue;
+            const off = o.pos.clone().sub(s.pos);
+            const along = off.dot(s.normal);
+            if (Math.abs(along) < 0.8 && off.addScaledVector(s.normal, -along).length() < 0.5) mates.push(o);
+          }
     if (!mates.length) continue;
     const plan = planFasten(s, allSnaps, fopts);
     if (!plan.ok) continue;

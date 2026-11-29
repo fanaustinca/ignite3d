@@ -318,7 +318,12 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
         for (let dy = -1; dy <= 1; dy++)
           for (let dz = -1; dz <= 1; dz++)
             for (const t of grid.get(`${x + dx},${y + dy},${z + dz}`) ?? []) {
-              if (t.i <= i || t.s.pos.distanceTo(s.pos) > 0.6 || t.s.normal.dot(s.normal) > -0.98) continue;
+              if (t.i <= i || t.s.normal.dot(s.normal) > -0.98) continue;
+              {
+                // flush, or a hair apart / into each other (parts drawn touching but not exactly snapped)
+                const off = t.s.pos.clone().sub(s.pos), along = off.dot(s.normal);
+                if (Math.abs(along) > 0.8 || off.addScaledVector(s.normal, -along).length() > 0.6) continue;
+              }
               // shafts are handled by axis below: a shaft end flush with a plate (an E-clip shoulder on a channel face)
               // turns against it, it is never welded to it
               const shaftish = isShaft(n.rp.part) || isShaft(nodes[t.i].rp.part);
@@ -352,6 +357,54 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     }
   });
 
+  // ---- 1b. screws: a screw through holes in two parts bolts them together, even when the parts are drawn a hair off
+  // (touching but not exactly snapped). The screw itself rides with the part its head sits on.
+  const screwAxis = (n: Node) => {
+    const m = /^28(?:00|02|04|13|22)-\d{4}-(\d{4})$/.exec(n.rp.part.sku);
+    const b = n.rp.part.bounds;
+    const len = m ? Number(m[1]) : b ? b[1][1] - b[0][1] : 0;
+    return len > 0 ? { o: v3(n.rp.inst.position), d: new Vector3(0, -1, 0).applyQuaternion(n.q).normalize(), len } : null;
+  };
+  const screwOf: { i: number; o: Vector3; d: Vector3; len: number }[] = [];
+  nodes.forEach((n, i) => {
+    if (!isScrew(n.rp.part)) return;
+    const ax = screwAxis(n);
+    if (!ax) return;
+    screwOf.push({ i, ...ax });
+    const reach = n.box.clone().expandByScalar(1);
+    const through: { j: number; t: number }[] = [];
+    nodes.forEach((o, j) => {
+      if (hw[j] || !o.box.intersectsBox(reach)) return;
+      let t = Infinity;
+      for (const sn of o.snaps) {
+        if (!BOLT.has(sn.snap.type) || sn.snap.male || Math.abs(sn.normal.dot(ax.d)) < 0.995 || distToLine(sn.pos, ax.o, ax.d) > 0.6) continue;
+        const a = sn.pos.clone().sub(ax.o).dot(ax.d);
+        if (a > -0.8 && a < ax.len + 0.8) t = Math.min(t, a);
+      }
+      if (t < Infinity) through.push({ j, t });
+    });
+    through.sort((a, b) => a.t - b.t);
+    // a motor's mounting screws can pass right through a hub-mount gear on that motor's shaft: they hold the motor to
+    // its plate, not the gear (it turns with the shaft)
+    const motorK = motorAx.findIndex((ax) => through.some((x) => x.j === ax.ni));
+    if (motorK >= 0) for (let k = through.length - 1; k >= 0; k--) if (onAxis(through[k].j, motorAx[motorK])) through.splice(k, 1);
+    // a screw through a bearing is a pivot (shoulder bolt), not a weld
+    if (!through.length) return;
+    // a gear / wheel bolted flat on the plate its own axle runs through: that one is decided like a face contact
+    // (deferred, below) so screws lined up by chance never weld a turning part to its support
+    const axlePair = (a: number, b: number) => axleContact(a, b) || axleContact(b, a);
+    let skipped = false;
+    if (!through.some((x) => bearingLike(x.j)))
+      for (let a = 0; a < through.length; a++)
+        for (let b = a + 1; b < through.length; b++) {
+          if (axlePair(through[a].j, through[b].j)) skipped = true;
+          else rigid.union(through[a].j, through[b].j, 'screw');
+        }
+    // the screw rides with the part its head sits on (with the frame when that's a part that may turn past it)
+    const home = skipped ? (through.find((x) => !roundish(x.j)) ?? through[0]) : through[0];
+    rigid.union(i, home.j, 'screw head');
+  });
+
   // ---- 2. shafts: parts with a REX / D bore on a shaft are locked to it; bearings and plain 14 mm bores let it turn
   nodes.forEach((sh, si) => {
     if (!isShaft(sh.rp.part)) return;
@@ -371,6 +424,13 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       else if (spin) revolute.push({ a: oi, b: si, o: ax.o.clone(), d: ax.d.clone(), weak: !bearingLike(oi) });
     });
   });
+  /** part a touches the hub flange of hub-shaft h (the flange: the part's hub-pattern faces, ±16 mm round the axis) */
+  const flangeTouch = (a: number, h: number) => {
+    const hp = nodes[h].rp.part.snapPoints.filter((x) => x.type === 'hub_pattern_16mm').map((x) => x.position[1]);
+    const lo = Math.min(...hp) - 0.8, hi = Math.max(...hp) + 2.5;
+    const fb = new Box3(new Vector3(-16, lo, -16), new Vector3(16, hi, 16)).applyMatrix4(nodes[h].m);
+    return nodes[a].box.clone().expandByScalar(0.8).intersectsBox(fb);
+  };
   // a 14 mm-bore wheel / gear / sprocket on a shaft, up against a hub that is locked on that shaft: it is bolted to
   // the hub (hub-mount parts), screws drawn or not
   for (const e of revolute) {
@@ -379,6 +439,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     const eb = nodes[e.a].box.clone().expandByScalar(0.8);
     const hub = nodes.findIndex((o, j) => j !== e.a && j !== e.b && !hw[j] && rigid.find(j) === r && roundish(j) && /hub/i.test(o.rp.part.name) && o.box.intersectsBox(eb));
     if (hub >= 0) rigid.union(e.a, hub, 'hub-mount');
+    // a hub-shaft (goBILDA 2110: a shaft with its own hub flange): what sits against the flange is bolted to it
+    else if (/hub/i.test(nodes[e.b].rp.part.name) && nodes[e.b].rp.part.snapPoints.some((x) => x.type === 'hub_pattern_16mm') && flangeTouch(e.a, e.b)) rigid.union(e.a, e.b, 'hub-shaft mount');
   }
 
   // turrets: the ring and the pinion each turn on the base (vertical axes in the part frame)
@@ -531,8 +593,20 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     }
   });
   // hardware (screws / nuts) joins the body it passes through or sits on
+  const groupSize = new Map<number, number>();
+  for (let j = 0; j < total; j++) groupSize.set(rigid.find(j), (groupSize.get(rigid.find(j)) ?? 0) + 1);
   nodes.forEach((n, i) => {
     if (!hw[i]) return;
+    if ((groupSize.get(rigid.find(i)) ?? 1) > 1) return; // a screw already placed by the holes it passes through
+    // a nut on a screw's end: with that screw
+    if (isNut(n.rp.part)) {
+      const c = n.box.getCenter(new Vector3());
+      const sc = screwOf.find((x) => distToLine(c, x.o, x.d) < 1 && c.clone().sub(x.o).dot(x.d) > 0 && c.clone().sub(x.o).dot(x.d) < x.len + 4);
+      if (sc) {
+        rigid.union(i, sc.i, 'nut');
+        return;
+      }
+    }
     const eb = n.box.clone().expandByScalar(0.5);
     let best = -1, bv = 0;
     nodes.forEach((o, j) => {

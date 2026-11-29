@@ -11,6 +11,7 @@ import { bestAlignment, occupiedFaces } from './placement';
 import { buildExampleRobot } from './example';
 import { robotBounds, sizeCheck } from './metrics';
 import kits from '../data/kits.json';
+import { analyzeStructure } from './analysis/strength';
 
 const PARTS = 'public/parts';
 const real = USING_REAL_CATALOG && existsSync(`${PARTS}/1120-0005-0144.json`);
@@ -201,5 +202,45 @@ describe.skipIf(!real)('Smart Fasten: crossing holes (quad block corners)', () =
     const zFace = snaps.find((s) => s.normal.z > 0.99 && Math.abs(s.pos.z - 21.5) < 0.01 && s.pos.x > 0)!;
     const lim2 = engagementLimit(side.pos, dir, { instanceId: 'Q', depth: 8.5 }, [], [{ o: zFace.pos.clone().add(zFace.normal.clone().multiplyScalar(2.5)), d: zFace.normal.clone().negate(), len: 10 }]);
     expect(lim2.limit).toBeLessThan(4);
+  });
+});
+
+describe.skipIf(!real)('Smart Fasten: parts drawn touching but not exactly snapped', () => {
+  const C = inst('C', '1120-0013-0336');
+  const cs = worldSnaps(C, cat[C.sku]);
+  // an outward hole face on the channel's web, and a REX standoff stood on it by its threaded end
+  const hole = cs.filter((s) => s.snap.type === 'm4_hole' && !s.snap.male && s.normal.y > 0.99).sort((a, b) => b.pos.y - a.pos.y || a.pos.x - b.pos.x)[0];
+  const SO = '1516-4008-0480';
+  const end = cat[SO].snapPoints.filter((s) => s.type === 'm4_hole' && s.tapped).sort((a, b) => a.position[1] - b.position[1])[0];
+  const standoff = (gap: number, id = 'S') => {
+    const m = mateTransform(end, { pos: hole.pos.clone().addScaledVector(hole.normal, gap), normal: hole.normal, up: new Vector3(1, 0, 0) });
+    return inst(id, SO, m.position, m.quaternion);
+  };
+  it('a REX standoff on a U-channel hole gets a screw from inside the channel — flush, 0.7 mm off, or 0.5 mm into it', () => {
+    for (const gap of [0, 0.7, -0.5]) {
+      const list = [C, standoff(gap)];
+      const added = planJointFasteners(list, cat, null, 4).added.filter((i) => i.sku.startsWith('2800-'));
+      expect(added.length, `gap ${gap}`).toBe(1);
+      const issues = analyzeStructure([...list, ...planJointFasteners(list, cat, null, 4).added], cat).issues;
+      expect(issues.filter((i) => i.kind === 'screw' || /not attached|no screws|float/i.test(i.title)).map((i) => i.title), `gap ${gap}`).toEqual([]);
+      const plan = planFastenAt(list, cat, 'C', cs.find((s) => s.snap.holeId === hole.snap.holeId && s !== hole)!.snap.id);
+      expect(plan.ok, `gap ${gap}: ${'reason' in plan ? plan.reason : ''}`).toBe(true);
+      if (!plan.ok) continue;
+      expect(plan.threadedEnd).toBe(true);
+      expect(plan.nut).toBeUndefined();
+      expect(plan.grip).toBeGreaterThanOrEqual(2.4);
+      expect(plan.grip).toBeLessThan(3.5);
+    }
+  });
+  it('two threaded parts face to face: says why a screw can’t join them', () => {
+    const A = standoff(0, 'A');
+    // a second standoff end to end on the first one's top (threaded) end
+    const top = worldSnaps(A, cat[SO]).filter((s) => s.snap.type === 'm4_hole' && s.snap.tapped).sort((a, b) => b.pos.y - a.pos.y)[0];
+    const m = mateTransform(end, { pos: top.pos, normal: top.normal, up: new Vector3(1, 0, 0) });
+    const B = inst('B', SO, m.position, m.quaternion);
+    const bEnd = worldSnaps(B, cat[SO]).filter((s) => s.snap.type === 'm4_hole' && s.snap.tapped).sort((a, b) => a.pos.y - b.pos.y)[0];
+    const plan = planFastenAt([A, B], cat, 'B', bEnd.snap.id);
+    expect(plan.ok).toBe(false);
+    expect('reason' in plan && plan.reason).toMatch(/Both holes here are threaded/);
   });
 });

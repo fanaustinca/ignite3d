@@ -8,5 +8,6 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   build: { chunkSizeWarningLimit: 2500 },
-  test: { include: ['src/**/*.test.ts'] },
+  // Live Test sim tests build whole robots from the real catalogue: slow on CI runners
+  test: { include: ['src/**/*.test.ts'], testTimeout: 30000 },
 } as never);

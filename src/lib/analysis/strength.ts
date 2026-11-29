@@ -149,7 +149,10 @@ export function analyzeStructure(instances: PlacedInstance[], catalog: Record<st
           for (let dz = -1; dz <= 1; dz++)
             for (const t of grid.get(`${x + dx},${y + dy},${z + dz}`) ?? []) {
               if (t.instanceId <= s.instanceId) continue; // each pair once
-              if (t.pos.distanceTo(s.pos) > 0.5 || t.normal.dot(s.normal) > -0.985) continue;
+              if (t.normal.dot(s.normal) > -0.985) continue;
+              // flush, or a hair apart / into each other (drawn touching but not exactly snapped)
+              const off = t.pos.clone().sub(s.pos), along = off.dot(s.normal);
+              if (Math.abs(along) > 0.8 || off.addScaledVector(s.normal, -along).length() > 0.5) continue;
               const key = `${s.instanceId}|${t.instanceId}`;
               const l = contacts.get(key);
               if (l) l.push({ s, t });
