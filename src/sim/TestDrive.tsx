@@ -653,6 +653,7 @@ export default function TestDrive() {
                           onChange={(e) => setRole(a.instanceId, e.target.value === 'auto' ? null : (e.target.value as RoleOverride))}
                         >
                           <option value="auto">Auto ({a.role === 'spinner' ? 'intake' : a.role === 'idle' ? 'nothing' : a.role})</option>
+                          <option value="drive">Drive wheel</option>
                           <option value="spinner">Intake / spinner</option>
                           <option value="arm">Arm / pivot</option>
                         </select>

@@ -158,7 +158,7 @@ export interface Rig {
   detached: string[];
 }
 
-export type RoleOverride = 'spinner' | 'arm';
+export type RoleOverride = 'spinner' | 'arm' | 'drive';
 export interface RigOptions {
   /** Per motor / servo instance id: what the user says it is (beats the guess). */
   roles?: Record<string, RoleOverride>;
@@ -683,6 +683,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     couple({ body: bodyOfNode(t.pinion)!, d, r: 1 }, { body: bodyOfNode(t.ring)!, d, r: t.ratio }, -1 / t.ratio, 'gear');
   }
   let assumed = 0;
+  const loops: { i: number; j: number; dist: number }[] = [];
   for (let i = 0; i < teeth.length; i++)
     for (let j = i + 1; j < teeth.length; j++) {
       const A = teeth[i], B = teeth[j];
@@ -712,15 +713,24 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
         const oA = A.d.clone().multiplyScalar(Math.sign(-tA) || 1), oB = B.d.clone().multiplyScalar(Math.sign(-tB) || 1);
         couple({ body: A.body, d: oA, r: A.info.r }, { body: B.body, d: oB, r: B.info.r }, -(A.info.r / B.info.r), 'miter');
       } else if (kA === kB && (kA === 'sprocket' || kA === 'pulley') && parallel && Math.abs(axial) < 5 && Math.abs(A.info.pitch - B.info.pitch) < 0.01 && dist > A.info.r + B.info.r + 4 && dist < 900) {
-        // no chain drawn: assume one between the nearest coplanar pair (belts are never drawn)
+        // no chain drawn: one is assumed between coplanar pairs (belts are never drawn) — matched below
         if (kA === 'sprocket' && (chained.has(A.node) || chained.has(B.node))) continue;
-        const closer = teeth.some((C, ci) => ci !== i && ci !== j && C.body !== A.body && C.info.kind === kA && Math.abs(C.d.dot(A.d)) > 0.995 && Math.abs(C.c.clone().sub(A.c).dot(A.d)) < 5 && C.c.distanceTo(A.c) < dist - 1 && C.c.distanceTo(A.c) > A.info.r + C.info.r + 4);
-        if (closer) continue;
-        const before = couplings.length;
-        couple({ body: A.body, d: A.d, r: A.info.r }, { body: B.body, d: B.d, r: B.info.r }, (A.info.r / B.info.r) * same, kA === 'sprocket' ? 'chain' : 'belt');
-        if (kA === 'sprocket' && couplings.length > before) assumed++;
+        loops.push({ i, j, dist });
       }
     }
+  // each sprocket / pulley carries one assumed loop: pair the nearest first, and where a motor sits in a row of them
+  // (wheel · motor · motor · wheel along a rail) prefer motor -> unpowered over motor -> motor
+  const powered = new Set([...outOf.values()].map((ni) => bodyOfNode(ni)));
+  const oneSide = (l: { i: number; j: number }) => powered.has(teeth[l.i].body) !== powered.has(teeth[l.j].body);
+  const used = new Set<number>();
+  for (const l of loops.sort((x, y) => x.dist * (oneSide(x) ? 0.85 : 1) - y.dist * (oneSide(y) ? 0.85 : 1))) {
+    if (used.has(l.i) || used.has(l.j)) continue;
+    const A = teeth[l.i], B = teeth[l.j];
+    used.add(l.i).add(l.j);
+    const before = couplings.length;
+    couple({ body: A.body, d: A.d, r: A.info.r }, { body: B.body, d: B.d, r: B.info.r }, (A.info.r / B.info.r) * (Math.sign(A.d.dot(B.d)) || 1), A.info.kind === 'sprocket' ? 'chain' : 'belt');
+    if (A.info.kind === 'sprocket' && couplings.length > before) assumed++;
+  }
   if (assumed) notes.push(`Assumed ${assumed} chain${assumed > 1 ? 's' : ''} between sprockets in line — draw ${assumed > 1 ? 'them' : 'it'} with the Chain tool (N) to be sure.`);
   if (locked) notes.push(`${locked} gear / chain link${locked > 1 ? 's go' : ' goes'} to a part fixed on the frame, so ${locked > 1 ? 'those joints are' : 'that joint is'} held still.`);
 
@@ -779,11 +789,12 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   };
   let groundY = Infinity;
   for (const n of nodes) groundY = Math.min(groundY, bottomOf(n));
+  const driveFloor = new Set<string>(); // powered wheels that together carry the robot
   // the robot stands on its drive wheels: when something hangs lower in the CAD (an intake drawn dropped, a bumper
   // modelled a little low), wheels that a motor turns and that span a footprint are the floor, not that part
   {
     const SOFT = /gecko|compliant|intake|flex|tubing/i;
-    const dw: { y: number; c: Vector3 }[] = [];
+    const dw: { y: number; c: Vector3; id: string }[] = [];
     nodes.forEach((n, i) => {
       const wi = wheelInfo(n.rp.part);
       if (!wi || n.rp.part.tubing || SOFT.test(n.rp.part.name)) return;
@@ -792,11 +803,17 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       if (!b || !b.axis || !b.drive) return;
       const axle = new Vector3(1, 0, 0).applyQuaternion(n.q);
       if (Math.abs(axle.y) > 0.35) return;
-      dw.push({ y: bottomOf(n), c: new Vector3().applyMatrix4(n.m) });
+      dw.push({ y: bottomOf(n), c: new Vector3().applyMatrix4(n.m), id: n.rp.instanceId });
     });
     const wb = Math.min(...dw.map((w) => w.y));
-    const low = dw.filter((w) => w.y < wb + 6);
+    // (wheels drawn a little off level — a bent rail, a wheel nudged up — still all stand on the floor)
+    const low = dw.filter((w) => w.y < wb + 25);
     const span = (k: 'x' | 'z') => Math.max(...low.map((w) => w.c[k])) - Math.min(...low.map((w) => w.c[k]));
+    if (low.length >= 3 && span('x') > 80 && span('z') > 80) {
+      for (const w of low) driveFloor.add(w.id);
+      const off = Math.max(...low.map((w) => w.y)) - wb;
+      if (off > 6) notes.push(`The drive wheels are drawn up to ${Math.round(off)} mm off level — check they all sit at the same height.`);
+    }
     if (low.length >= 3 && span('x') > 80 && span('z') > 80 && groundY < wb - 1) {
       // (screw heads a hair under the tread don't count)
       let lowPart = Infinity;
@@ -830,7 +847,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       const centre = new Vector3().applyMatrix4(instanceMatrix(p.inst));
       const axle = new Vector3(1, 0, 0).applyQuaternion(q4(p.inst.quaternion)).normalize();
       const reach = p.part.tubing ? holderDims(p.part.tubing).r : wi.radius; // tubing folds; its holder is what rolls
-      if (Math.abs(axle.y) < 0.35 && centre.y - reach < groundY + 6 && (b.axis || b.id !== chassis) && !overrideOf(b) && (!INTAKE_WHEEL.test(p.part.name) || centre.y - reach < frameBottom - 1.5)) floorCandidates.push({ b, p });
+      if (Math.abs(axle.y) < 0.35 && (centre.y - reach < groundY + 6 || driveFloor.has(p.instanceId) || (overrideOf(b) === 'drive' && centre.y - reach < groundY + 60)) && (b.axis || b.id !== chassis) && (!overrideOf(b) || overrideOf(b) === 'drive') && (overrideOf(b) === 'drive' || !INTAKE_WHEEL.test(p.part.name) || centre.y - reach < frameBottom - 1.5)) floorCandidates.push({ b, p });
     }
   }
   // soft intake wheels on a single shaft near the floor are an intake that reaches the ground, not a drivetrain
@@ -881,7 +898,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       continue;
     }
     const o = opts.roles?.[a.instanceId];
-    if (o) a.role = o;
+    if (o && o !== 'drive') a.role = o;
     else if (driven.some((b) => b.wheels.length)) a.role = 'drive';
     else if (driven.some(turretRing)) a.role = 'arm';
     else if (a.kind === 'motor' && driven.every((b) => b.round)) a.role = 'spinner';

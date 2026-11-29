@@ -4,7 +4,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import type { CatalogPart, PlacedInstance, SnapPoint } from '../../types/cad';
 import { BUILTIN_CATALOG, USING_REAL_CATALOG } from '../../data/catalog';
 import { buildExampleRobot } from '../example';
-import { buildRig as buildRig0, type RigOptions } from './rig';
+import { buildRig as buildRig0, isHardware, type RigOptions } from './rig';
+import { Quaternion, Vector3 } from 'three';
+import { instanceMatrix, mateTransform, worldSnaps } from '../snap';
+import { chainInstance, sprocketOf } from '../chain';
+import { spinAxisLocal, toothCentreLocal } from './partInfo';
 
 // these tests build mechanisms in the air beside a drivetrain: keep them (Live Test itself leaves such parts out)
 const buildRig = (l: PlacedInstance[], c: Record<string, CatalogPart>, o: RigOptions = {}) => buildRig0(l, c, { keepDetached: true, ...o });
@@ -912,3 +916,99 @@ describe.skipIf(!real)('Live Test hard stops + mechanism sync', () => {
   });
 });
 
+
+// ---------------------------------------------------------------- drivetrains powered through chain / belt / gears
+/** Example mecanum drivetrain with each wheel on its own shaft in a bearing, powered from a motor moved `motorDx` along
+ * the rail through `wheelT` / `motorT` (sprockets, pulleys or spur gears in line on the outside of the rail). */
+const V = (a: number[]) => new Vector3(a[0], a[1], a[2]);
+function linkedMec(opts: { motorDx: number; sameHand?: boolean; wheelT?: string; motorT?: string; chain?: boolean }) {
+  const WT = opts.wheelT ?? '3307-4008-0010', MT = opts.motorT ?? WT;
+  let n = 0;
+  const mk = (sku: string, t: { position: Vector3; quaternion: Quaternion }): PlacedInstance => ({ instanceId: `X${n++}-${sku}`, sku, position: t.position.toArray() as [number, number, number], quaternion: [t.quaternion.x, t.quaternion.y, t.quaternion.z, t.quaternion.w], hidden: false, ghosted: false });
+  const list = buildExampleRobot(cat).map((i) => (cat[i.sku].category === 'Wheels' ? { ...i, sku: opts.sameHand ? '3625-0202-0104' : Math.sign(i.position[0]) * Math.sign(i.position[2]) === -1 ? '3625-0202-0104' : '3625-0202-0104-R' } : i));
+  const motors = list.filter((i) => i.sku === '5203-2402-0019');
+  const rails = list.filter((i) => i.sku === '1120-0013-0336' && Math.abs(i.position[2]) > 100);
+  const out: PlacedInstance[] = [];
+  for (const M of motors) {
+    const sh = worldSnaps(M, cat[M.sku]).find((s) => s.snap.male && s.snap.type === 'rex_8mm')!;
+    const d = sh.normal.clone();
+    const bore = sh.pos.clone();
+    const x0 = bore.x;
+    const R = rails.find((r) => Math.sign(r.position[2]) === Math.sign(bore.z))!;
+    const outerBore = worldSnaps(R, cat[R.sku]).filter((s) => s.snap.type === 'bearing_14mm' && s.normal.dot(d) > 0.99 && Math.abs(s.pos.x - x0) < 1 && Math.abs(s.pos.y - bore.y) < 1)[0];
+    const up = new Vector3(0, 1, 0);
+    const B = mk('1611-0514-4008', mateTransform(cat['1611-0514-4008'].snapPoints.find((s) => s.type === 'bearing_14mm' && !!s.male)!, { pos: outerBore.pos, normal: outerBore.normal, up }));
+    const b0 = worldSnaps(B, cat[B.sku]).filter((s) => s.snap.type === 'rex_8mm' && s.normal.dot(d) > 0.99).sort((a, b) => b.pos.dot(d) - a.pos.dot(d))[0];
+    const SP = mk(WT, mateTransform(cat[WT].snapPoints.find((s) => s.type === 'rex_8mm')!, { pos: b0.pos, normal: b0.normal, up }));
+    const spo = worldSnaps(SP, cat[SP.sku]).filter((s) => s.snap.type === 'rex_8mm' && s.normal.dot(d) > 0.99).sort((a, b) => b.pos.dot(d) - a.pos.dot(d))[0];
+    // move hub + wheel + their screws out so the hub sits on the sprocket
+    const near = (i: PlacedInstance) => { const p = V(i.position); return p.clone().sub(bore).cross(d).length() < 60 && p.clone().sub(bore).dot(d) > 4; };
+    const hub = list.find((i) => /^1309-/.test(i.sku) && near(i))!;
+    const hubIn = worldSnaps(hub, cat[hub.sku]).filter((s) => s.snap.type === 'rex_8mm').sort((a, b) => a.pos.dot(d) - b.pos.dot(d))[0];
+    const shift = spo.pos.clone().sub(hubIn.pos).dot(d);
+    const moved = list.filter((i) => near(i) && (i === hub || cat[i.sku].category === 'Wheels' || isHardware(cat[i.sku])) && V(i.position).clone().sub(bore).dot(d) > 5);
+    for (const i of moved) i.position = V(i.position).addScaledVector(d, shift).toArray() as [number, number, number];
+    const shaftSku = Object.keys(cat).find((k) => /8mm REX Shaft/i.test(cat[k].name) && (cat[k].bounds?.[1][1] ?? 0) - (cat[k].bounds?.[0][1] ?? 0) > 90 && (cat[k].bounds?.[1][1] ?? 0) - (cat[k].bounds?.[0][1] ?? 0) < 130)!;
+    const sb = cat[shaftSku].bounds!;
+    out.push(B, SP, mk(shaftSku, { position: bore.clone().addScaledVector(d, -6 - sb[0][1]), quaternion: new Quaternion().setFromUnitVectors(up, d) }));
+    // motor moves inward along the rail; its screws move with it
+    const dx = -Math.sign(x0) * opts.motorDx;
+    const mscrews = list.filter((i) => isHardware(cat[i.sku]) && V(i.position).distanceTo(bore) < 30 && Math.abs(V(i.position).clone().sub(bore).dot(d)) < 12);
+    for (const i of [M, ...mscrews]) i.position = V(i.position).add(new Vector3(dx, 0, 0)).toArray() as [number, number, number];
+    const mo = worldSnaps(M, cat[M.sku]).find((s) => s.snap.male && s.snap.type === 'rex_8mm')!;
+    const SP2 = mk(MT, mateTransform(cat[MT].snapPoints.find((s) => s.type === 'rex_8mm')!, { pos: mo.pos, normal: mo.normal, up }));
+    const tc = (i: PlacedInstance) => toothCentreLocal(cat[i.sku], spinAxisLocal(cat[i.sku])).applyMatrix4(instanceMatrix(i));
+    const off = tc(SP2).sub(tc(SP)).dot(d);
+    SP2.position = V(SP2.position).addScaledVector(d, -off).toArray() as [number, number, number];
+    out.push(SP2);
+    if (opts.chain !== false && /^33/.test(WT)) out.push(chainInstance(sprocketOf(SP, cat[SP.sku])!, sprocketOf(SP2, cat[SP2.sku])!, '3309-0108-0050', `chain-${n++}`));
+  }
+  return [...list, ...out];
+}
+
+
+describe.skipIf(!real)('Live Test mecanum through chain / belt / gears', () => {
+  it('motors moved along the rail (undrawn chains or belts in a row, gears) are 4 drive motors, even with a corner drawn off level', () => {
+    const cases: [string, Parameters<typeof linkedMec>[0]][] = [
+      ['chain, not drawn', { motorDx: 96, chain: false }],
+      ['chain, drawn', { motorDx: 96 }],
+      ['belt', { motorDx: 96, wheelT: '3417-4008-0024' }],
+      ['gears', { motorDx: 24, wheelT: '2303-4008-0040', motorT: '2303-4008-0020' }],
+      ['gears, all Left wheels', { motorDx: 24, wheelT: '2303-4008-0040', motorT: '2303-4008-0020', sameHand: true }],
+    ];
+    for (const [name, o] of cases) {
+      const rig = buildRig(linkedMec(o), cat);
+      expect(rig.drive.motors, `${name}: ${rig.actuators.map((a) => a.role).join(',')} | ${rig.notes.join(' | ')}`).toBe(4);
+      expect(rig.drive.kind).toBe('mecanum');
+      expect(new Set(rig.actuators.map((a) => a.label)).size).toBe(4);
+    }
+    // one corner (motor, gears, wheel) drawn 12 mm higher than the rest: still a drive wheel, with a note
+    const l = linkedMec({ motorDx: 24, wheelT: '2303-4008-0040', motorT: '2303-4008-0020' });
+    const W = l.find((i) => cat[i.sku].category === 'Wheels' && i.position[0] > 0 && i.position[2] > 0)!;
+    for (const i of l) {
+      const p = new Vector3(...i.position);
+      if (Math.abs(p.x - W.position[0]) < 70 && Math.abs(p.z) > 150 && Math.sign(p.z) === Math.sign(W.position[2])) i.position = p.add(new Vector3(0, 12, 0)).toArray() as [number, number, number];
+    }
+    const rig = buildRig(l, cat);
+    expect(rig.actuators.map((a) => a.role)).toEqual(['drive', 'drive', 'drive', 'drive']);
+    expect(rig.notes.join(' ')).toMatch(/12 mm off level/);
+  }, 90000);
+
+  it('a belt-driven mecanum drivetrain strafes; "Drive wheel" under Motor roles forces a wheel into the drivetrain', async () => {
+    const list = linkedMec({ motorDx: 96, wheelT: '3417-4008-0024' });
+    const s = await drive(list, { strafe: 1 });
+    expect(Math.abs(s.side)).toBeGreaterThan(0.3);
+    expect(Math.abs(s.along)).toBeLessThan(Math.abs(s.side) * 0.3);
+    // a wheel the auto-guess left off the floor (drawn 40 mm high) joins the drivetrain when the user says so
+    const W = list.find((i) => cat[i.sku].category === 'Wheels' && i.position[0] > 0 && i.position[2] > 0)!;
+    const hi = list.map((i) => {
+      const p = new Vector3(...i.position);
+      return Math.abs(p.x - W.position[0]) < 70 && Math.abs(p.z) > 150 && Math.sign(p.z) === Math.sign(W.position[2]) ? { ...i, position: p.add(new Vector3(0, 40, 0)).toArray() as [number, number, number] } : i;
+    });
+    const auto = buildRig(hi, cat);
+    const odd = auto.actuators.find((a) => a.role !== 'drive')!;
+    expect(odd).toBeTruthy();
+    const forced = buildRig(hi, cat, { roles: { [odd.instanceId]: 'drive' } });
+    expect(forced.drive.motors).toBe(4);
+  }, 30000);
+});
