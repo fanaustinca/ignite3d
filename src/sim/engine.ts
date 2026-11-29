@@ -12,7 +12,8 @@ import type RAPIER_NS from '@dimforge/rapier3d-compat';
 import { Box3, Matrix4, Quaternion, Vector3 } from 'three';
 import type { CatalogPart } from '../types/cad';
 import { instanceMatrix, q4, v3 } from '../lib/snap';
-import { isHardware, isMotor, type Rig, type RigBody } from '../lib/drive/rig';
+import { isHardware, isMotor, wheelInfo, type Rig, type RigBody } from '../lib/drive/rig';
+import { toothInfo } from '../lib/drive/partInfo';
 import { GAME_ELEMENTS } from '../lib/gameElements';
 import { holderDims, type TubingSpec } from '../lib/tubing';
 
@@ -67,6 +68,8 @@ interface SimRoller {
   R: number;
   w: number;
   squish: number;
+  /** Friction coefficient on game elements. */
+  grip: number;
 }
 interface StopShape {
   shape: RAPIER_NS.Shape;
@@ -164,7 +167,11 @@ export class Sim {
   /** Hard stops: hull shapes of arm parts (by moving body) and of everything they could hit. */
   private armShapes = new Map<number, StopShape[]>();
   private obstacles: StopShape[] = [];
-  private restOverlap = new Set<string>();
+  /** Arm shape × obstacle pairs that already overlap at rest, with how deep (m): they may not get deeper. */
+  private restOverlap = new Map<string, number>();
+  private meshed = new Set<string>();
+  /** Actuators that turn a turret's turntable. */
+  private turretAct = new Set<number>();
   stopped: Record<number, boolean> = {};
   /** free pivots: mass points (owner body, rest-frame CAD m, kg) of everything that swings with each */
   private swingMass = new Map<number, { owner: number; p: Vector3; m: number }[]>();
@@ -268,12 +275,13 @@ export class Sim {
             R.ColliderDesc.cylinder((roller.width / 2) * MM, core * MM)
               .setTranslation(roller.centre.x * MM, roller.centre.y * MM, roller.centre.z * MM)
               .setRotation({ x: q.x, y: q.y, z: q.z, w: q.w })
-              .setFriction(1.1)
+              .setFriction(roller.grip)
+              .setFrictionCombineRule(R.CoefficientCombineRule.Max)
               .setDensity(0)
               .setCollisionGroups(grp(ROBOT, ELEM)),
             target,
           );
-          this.rollers.push({ body: owner, c: roller.centre.clone().multiplyScalar(MM), a: roller.axle.clone(), R: roller.radius * MM, w: roller.width * MM, squish: roller.squish * MM });
+          this.rollers.push({ body: owner, c: roller.centre.clone().multiplyScalar(MM), a: roller.axle.clone(), R: roller.radius * MM, w: roller.width * MM, squish: roller.squish * MM, grip: roller.grip });
           continue;
         }
         // game elements touch the real shape (a stopper, a U-channel, a funnel): triangle mesh; the floor only
@@ -290,7 +298,10 @@ export class Sim {
         }
         const st = stopShape(R, p.part, p.inst, meshOf, owner);
         if (st) {
-          if (owner !== chassis.id) {
+          // a round part (gear, wheel, turntable) turning on its own axis never runs into anything new
+          const pc = partBox(p.part, p.inst).getCenter(new Vector3());
+          const roundOnAxis = owner === b.id && !!b.axis && !!b.pivot && (!!p.part.splitOf || !!toothInfo(p.part) || !!wheelInfo(p.part)) && pc.clone().sub(b.pivot).cross(b.axis).length() < 3;
+          if (owner !== chassis.id && !roundOnAxis) {
             (this.armShapes.get(owner) ?? this.armShapes.set(owner, []).get(owner)!).push(st.shrunk);
             (this.floorPts.get(owner) ?? this.floorPts.set(owner, []).get(owner)!).push(...st.shrunk.pts);
           }
@@ -343,6 +354,12 @@ export class Sim {
       for (const [o, pts] of this.floorPts)
         if (o !== id && !this.moving.get(id)!.passive && this.rig.bodies[id].drive && this.rig.actuators[this.rig.bodies[id].drive!.actuator].role === 'arm' && this.chainOf(o).has(id) && this.rig.bodies[o].round)
           this.floorPts.get(id)?.push(...pts);
+    for (const b of rig.bodies) if (b.drive && b.parts.some((p) => p.part.splitOf?.piece === 'ring')) this.turretAct.add(b.drive.actuator);
+    // gears / sprockets in mesh overlap by design: those bodies never stop each other
+    for (const c of rig.couplings) {
+      const a = ownerOf(rig.bodies[c.a]), b = ownerOf(rig.bodies[c.b]);
+      this.meshed.add(`${a}:${b}`).add(`${b}:${a}`);
+    }
     this.computeLimits();
     this.computeInSigns();
     this.frontYaw = this.autoFront();
@@ -382,11 +399,12 @@ export class Sim {
         return radial > 0.022 || s.box.getSize(new Vector3()).length() > 0.09;
       });
       this.armShapes.set(id, keep);
-      // what already overlaps at rest is part of the build (a joint, a part that sits in another): ignore it
+      // what already overlaps at rest is part of the build (a joint, a part that sits in another, an intake drawn
+      // resting on its stopper, a stopper inside a channel's hull): it may slide along / move out, never sink deeper
       for (const [k, a] of keep.entries())
         for (const [j, o] of this.obstacles.entries()) {
-          if (o.owner === id || (o.owner !== this.chassisId && this.related(id, o.owner))) continue;
-          if (a.box.intersectsBox(o.box) && intersects(a, IDENT, o, IDENT)) this.restOverlap.add(`${id}:${k}:${j}`);
+          if (o.owner === id || this.meshed.has(`${id}:${o.owner}`) || (o.owner !== this.chassisId && this.related(id, o.owner))) continue;
+          if (a.box.intersectsBox(o.box) && intersects(a, IDENT, o, IDENT)) this.restOverlap.set(`${id}:${k}:${j}`, depth(a, IDENT, o, IDENT));
         }
     }
   }
@@ -423,11 +441,12 @@ export class Sim {
     for (const [k, a] of shapes.entries()) {
       const ab = a.box.clone().applyMatrix4(M);
       for (const [j, o] of this.obstacles.entries()) {
-        if (o.owner === id || this.restOverlap.has(`${id}:${k}:${j}`)) continue;
+        if (o.owner === id || this.meshed.has(`${id}:${o.owner}`)) continue;
         if (o.owner !== this.chassisId && this.related(id, o.owner)) continue;
         const P = poseOf(o.owner);
         if (!ab.intersectsBox(o.box.clone().applyMatrix4(P))) continue;
-        if (intersects(a, M, o, P)) return true;
+        const rest = this.restOverlap.get(`${id}:${k}:${j}`);
+        if (rest === undefined ? intersects(a, M, o, P) : depth(a, M, o, P) > rest + 0.0008) return true;
       }
     }
     return false;
@@ -443,11 +462,32 @@ export class Sim {
     for (const p of pts) pen = Math.max(pen, -(e[1] * p.x + e[5] * p.y + e[9] * p.z + e[13]));
     return pen;
   }
+  /** How far (m) a free pivot's rollers / parts would sink into a game element lying on the floor (it can't give way). */
+  private ballPen(id: number, angle: number) {
+    const pts = this.floorPts.get(id);
+    if (!pts?.length || !this.elements.length) return 0;
+    const balls = this.elements.filter((e) => e.body.translation().y < e.r * 1.2).map((e) => ({ c: e.body.translation(), r: e.r }));
+    if (!balls.length) return 0;
+    const W = this.chassisMatrix().multiply(this.relPose(id, angle));
+    const q = new Vector3();
+    let pen = 0;
+    for (const p of pts) {
+      q.copy(p).applyMatrix4(W);
+      for (const b of balls) {
+        const d = Math.hypot(q.x - b.c.x, q.y - b.c.y, q.z - b.c.z);
+        if (d < b.r) pen = Math.max(pen, b.r - d);
+      }
+    }
+    return pen;
+  }
   /** Moving `id` to `angle` runs it into the frame / a stopper / the floor. */
   private wouldHit(id: number, angle: number, cur: number) {
     if (this.armShapes.has(id) && this.blockedAt(id, angle) && !this.blockedAt(id, cur)) return true;
     const p1 = this.floorPen(id, angle);
-    return p1 > 0.0015 && p1 > this.floorPen(id, cur) + 1e-5;
+    if (p1 > 0.0015 && p1 > this.floorPen(id, cur) + 1e-5) return true;
+    if (!this.moving.get(id)?.passive) return false;
+    const b1 = this.ballPen(id, angle);
+    return b1 > 0.004 && b1 > this.ballPen(id, cur) + 1e-5;
   }
   /** Free pivots above body `id` (nearest first), for reaction torques. */
   private passiveAbove(id: number) {
@@ -481,6 +521,33 @@ export class Sim {
       I += q.m * r.lengthSq();
     }
     return { tau, I };
+  }
+
+  /** Contact impulses of game elements on mechanism colliders, handed to the free pivots they hang from. */
+  private elementPush() {
+    let any = false;
+    for (const m of this.moving.values()) if (m.passive) any = true;
+    if (!any) return;
+    const byRb = new Map<number, number>();
+    for (const [id, m] of this.moving) if (m.rb && this.passiveAbove(id).length) byRb.set(m.rb.handle, id);
+    if (!byRb.size) return;
+    for (const e of this.elements) {
+      const col = e.body.collider(0);
+      if (!col) continue;
+      this.world.contactPairsWith(col, (other) => {
+        const id = other.parent() ? byRb.get(other.parent()!.handle) : undefined;
+        if (id === undefined) return;
+        this.world.contactPair(col, other, (man, flipped) => {
+          let imp = 0;
+          for (let i = 0; i < man.numContacts(); i++) imp += man.contactImpulse(i);
+          if (!(imp > 0) || !man.numSolverContacts()) return;
+          const nn = man.normal();
+          const J = new Vector3(nn.x, nn.y, nn.z).multiplyScalar(flipped ? -imp : imp); // ball -> robot
+          const p = man.solverContactPoint(0);
+          this.pushPivots(id, new Vector3(p.x, p.y, p.z), J);
+        });
+      });
+    }
   }
 
   // ------------------------------------------------------------------ surgical tubing
@@ -888,6 +955,19 @@ export class Sim {
     for (const id of this.order) {
       const m = this.moving.get(id)!;
       if (!m.passive) continue;
+      // drawn sunk into the floor (the robot now stands on its wheels): lift it out first
+      // a ball rolled in under it: the intake rides up over it (balls give ~4 mm before they push)
+      const fp = this.floorPen(id, m.angle);
+      const ball = fp > 0.0015 ? 0 : this.ballPen(id, m.angle);
+      const pen = fp > 0.0015 ? fp : ball > 0.006 ? ball : 0;
+      if (pen > 0) {
+        const penAt = (a: number) => (fp > 0.0015 ? this.floorPen(id, a) : this.ballPen(id, a));
+        const dir = penAt(m.angle + 0.01) < pen ? 1 : -1;
+        m.angle += dir * 0.015;
+        m.omega = 0;
+        m.speed = 0;
+        continue;
+      }
       const { tau, I } = this.swingTorque(m);
       m.omega += (tau / I) * dt + (this.extImpulse.get(id) ?? 0) / I;
       m.omega *= Math.exp(-3 * dt); // bearing friction + air
@@ -911,6 +991,8 @@ export class Sim {
     this.syncWorld();
     // 5. tubing bends round what it meets (60 Hz is plenty)
     if (this.tubes.length) this.bendTubes(dt);
+    // 6. game elements push back on free pivots (a floating intake rides up over a ball)
+    this.elementPush();
 
     // safety net: anything that escapes the field comes back
     for (const e of this.elements) {
@@ -1037,7 +1119,7 @@ export class Sim {
         const relT = ve.clone().add(new Vector3(avE.x, avE.y, avE.z).cross(n.clone().multiplyScalar(-e.r))).sub(vs); // ball surface vs roller surface
         relT.addScaledVector(n, -relT.dot(n));
         const want = relT.multiplyScalar(-e.m * 0.25); // ~ effective mass of a rolling ball at its rim
-        const lim = 1.3 * Math.max(Fn, e.m * G) * dt;
+        const lim = r.grip * Math.max(Fn, e.m * G) * dt; // silicone / soft rubber on foam: μ ≈ 1.5–2.2
         if (want.length() > lim) want.setLength(lim);
         // squish pushes on the centre; grip acts on the ball's surface, so the ball rolls (it doesn't skid on the tiles)
         e.body.applyImpulse({ x: Jn.x, y: Jn.y, z: Jn.z }, true);
@@ -1065,7 +1147,9 @@ export class Sim {
       }
       const d = m.rig.drive!;
       const a = this.rig.actuators[d.actuator];
-      if (a.role === 'arm') angles[a.id] = ((m.angle / (d.ratio || 1)) * 180) / Math.PI;
+      // a turret shows where its turntable points; other arms the angle at the motor / servo
+      const table = m.rig.parts.some((p) => p.part.splitOf?.piece === 'ring');
+      if (a.role === 'arm' && (table || !this.turretAct.has(a.id))) angles[a.id] = ((table ? m.angle : m.angle / (d.ratio || 1)) * 180) / Math.PI;
     }
     return { speed: Math.hypot(lv.x, lv.z), heading: (Math.atan2(f.x, f.z) * 180) / Math.PI, motors: this.motorPower, angles, pivots, tipped: up.y < 0.5, stopped: { ...this.stopped } };
   }
@@ -1187,6 +1271,17 @@ function stopShape(R: R, part: CatalogPart, inst: { position: [number, number, n
 }
 
 const _p = new Vector3(), _q = new Quaternion(), _s = new Vector3(), _p2 = new Vector3(), _q2 = new Quaternion();
+/** How deep (m) two stop shapes overlap (0 = apart). */
+function depth(a: StopShape, A: Matrix4, b: StopShape, B: Matrix4) {
+  A.decompose(_p, _q, _s);
+  B.decompose(_p2, _q2, _s);
+  try {
+    const c = a.shape.contactShape({ x: _p.x, y: _p.y, z: _p.z }, { x: _q.x, y: _q.y, z: _q.z, w: _q.w }, b.shape, { x: _p2.x, y: _p2.y, z: _p2.z }, { x: _q2.x, y: _q2.y, z: _q2.z, w: _q2.w }, 0);
+    return c ? Math.max(0, -c.distance) : 0;
+  } catch {
+    return 0;
+  }
+}
 function intersects(a: StopShape, A: Matrix4, b: StopShape, B: Matrix4) {
   A.decompose(_p, _q, _s);
   B.decompose(_p2, _q2, _s);

@@ -75,6 +75,19 @@ describe.skipIf(!real)('Live Test rig + physics', () => {
     expect(Math.abs(tGood.yawDeg)).toBeGreaterThan(40);
     expect(Math.abs(tBad.yawDeg)).toBeLessThan(Math.abs(tGood.yawDeg) / 2); // a rectangular frame keeps a little turning authority
   });
+
+  it('mecanum drivetrain with an intake drawn dropped below the wheels: still 4 drive motors (not spinners), and it strafes', async () => {
+    const mec = mecanumRobot((x, z) => Math.sign(x) * Math.sign(z) === -1);
+    const intake = (await swingingIntake([0, 4, 300])).slice(buildExampleRobot(cat).length);
+    const list = [...mec, ...intake];
+    const rig = buildRig(list, cat);
+    expect(rig.drive.kind, rig.notes.join(' | ')).toBe('mecanum');
+    expect(rig.actuators.filter((a) => a.role === 'drive').length).toBe(4);
+    expect(rig.actuators.filter((a) => a.role === 'spinner').map((a) => a.label)).toEqual(['Intake']);
+    expect(rig.notes.some((n) => /below the drive wheels/.test(n))).toBe(true);
+    const s = await drive(list, { strafe: 1 });
+    expect(Math.abs(s.side)).toBeGreaterThan(0.3);
+  });
 });
 
 describe.skipIf(!real)('Live Test notes', () => {
@@ -403,6 +416,59 @@ describe.skipIf(!real)('Live Test StarterBot-style intake', () => {
   });
 });
 
+describe.skipIf(!real)('Live Test grip', () => {
+  it('soft intake treads are very grippy; Vector intake wheels grip like a solid tread (their rollers do not free-roll)', async () => {
+    const { wheelInfo } = await import('./rig');
+    const w = (sku: string) => wheelInfo(cat[sku])!;
+    expect(w('3629-0001-0048').mecanum).toBe(0);
+    expect(w('3629-0100-0048').mecanum).toBe(0);
+    expect(w('3629-0001-0048').grip).toBeGreaterThanOrEqual(1.8);
+    expect(w('3632-4008-0048').grip).toBeGreaterThan(w('3613-4008-0048').grip - 0.01); // 15A >= 30A
+    expect(w('3618-4008-0016').grip).toBeGreaterThanOrEqual(1.8);
+    expect(w('3625-0202-0104').mecanum).not.toBe(0); // drive mecanum keeps its free rollers
+    expect(w('3625-0202-0104').grip).toBeLessThan(w('3613-4008-0048').grip);
+  });
+});
+
+describe.skipIf(!real)('Live Test turret', () => {
+  it('gear-driven turret: a motor on the pinion turns the turntable, and what is bolted on top turns with it', async () => {
+    const { Quaternion, Vector3 } = await import('three');
+    const { mateTransform, worldSnaps } = await import('../snap');
+    const robot = buildExampleRobot(cat);
+    const T: PlacedInstance = { instanceId: 'TURRET', sku: '3208-0004-0001', position: [96, 130, 0], quaternion: [0, 0, 0, 1], hidden: false, ghosted: false };
+    const mk = (id: string, sku: string, t: { position: InstanceType<typeof Vector3>; quaternion: InstanceType<typeof Quaternion> }): PlacedInstance => ({ instanceId: id, sku, position: t.position.toArray() as [number, number, number], quaternion: [t.quaternion.x, t.quaternion.y, t.quaternion.z, t.quaternion.w], hidden: false, ghosted: false });
+    // motor under the base (on a 6 mm spacer), its shaft up into the pinion
+    const ms = cat['5203-2402-0019'].snapPoints.find((s) => s.male && s.type === 'rex_8mm')!;
+    const M = mk('TMOTOR', '5203-2402-0019', mateTransform(ms, { pos: new Vector3(96, 114, 0), normal: new Vector3(0, -1, 0), up: new Vector3(1, 0, 0) }));
+    // a channel bolted onto a hole of the turntable's top face
+    const { splitTurret } = await import('./turret');
+    const ringPart = splitTurret(cat[T.sku]).find((x) => x.piece === 'ring')!.part;
+    const top = worldSnaps(T, ringPart).find((s) => s.snap.type === 'm4_hole' && s.normal.y > 0.99 && s.pos.y > 139)!;
+    expect(top, 'a hole on the turntable top').toBeTruthy();
+    const ch = cat['1120-0005-0144'];
+    const cs = ch.snapPoints.find((s) => s.type === 'm4_hole' && s.normal[1] < -0.99)!;
+    const C = mk('TOPCHANNEL', ch.sku, mateTransform(cs, { pos: top.pos, normal: top.normal, up: new Vector3(1, 0, 0) }));
+    const list = [...robot, T, M, C];
+    const rig = buildRig0(list, cat);
+    const bodyOf = (id: string) => rig.bodies.find((b) => b.parts.some((p) => p.instanceId === id))!;
+    const motor = rig.actuators.find((a) => a.instanceId === 'TMOTOR')!;
+    expect(motor.label, rig.notes.join(' | ')).toBe('Turret');
+    expect(motor.role).toBe('arm');
+    const ring = bodyOf('TURRET#ring');
+    expect(bodyOf('TOPCHANNEL').id, 'the channel rides on the turntable').toBe(ring.id);
+    expect(bodyOf('TURRET#base').id).not.toBe(ring.id);
+    expect(Math.abs(ring.drive!.ratio)).toBeCloseTo(1 / 2.75, 3);
+    expect(Math.abs(ring.axis!.y)).toBeGreaterThan(0.99);
+    expect(rig.actuators.filter((a) => a.role === 'drive').length).toBe(4);
+    const R = await loadRapier();
+    const sim = new Sim(R, rig, cat, () => null);
+    for (let i = 0; i < 60; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: { [motor.id]: 1 } }, 1 / 120);
+    const a = sim.moving.get(ring.id)!.angle;
+    expect(Math.abs(a), 'the turntable turned').toBeGreaterThan(0.5);
+    sim.dispose();
+  });
+});
+
 describe.skipIf(!real)('Live Test free pivots + bending tubing', () => {
   const settle = async (list: PlacedInstance[], sec = 2, act: (rig: ReturnType<typeof buildRig>) => Record<number, number> = () => ({})) => {
     const rig = buildRig(list, cat);
@@ -448,6 +514,57 @@ describe.skipIf(!real)('Live Test free pivots + bending tubing', () => {
     expect(Math.abs(m.angle)).toBeGreaterThan(0.01); // it did drop onto it
     expect(Math.abs(m.omega)).toBeLessThan(0.05); // at rest
     withStop.sim.dispose();
+  });
+
+  it('an intake drawn resting on a stopper on the robot (touching / slightly into it) stays on it', async () => {
+    // intake frame 48 mm above the drivetrain, a REX standoff stopper standing on the left top channel under its free
+    // end (off the hole grid, so it isn't taken as bolted to the frame)
+    const stopSku = '1516-4008-0480';
+    const h = 48;
+    for (const sink of [0, 1.5]) {
+      const base = await swingingIntake([0, 120 + h + 24 - sink, 0]);
+      const stop: PlacedInstance = { instanceId: 'STOP', sku: stopSku, position: [-124.5, 144, 3.5], quaternion: [0, 0, 0, 1], hidden: false, ghosted: false };
+      const r = await settle([...base, stop]);
+      const bodyOf = (id: string) => r.rig.bodies.find((x) => x.parts.some((p) => p.instanceId === id))!;
+      expect(bodyOf('STOP').id, 'the stopper stays on the robot').not.toBe(bodyOf('FRAME').id);
+      const m = r.sim.moving.get(bodyOf('FRAME').id)!;
+      expect(m.passive, `sink ${sink}`).toBe(true);
+      expect(Math.abs(m.angle), `sink ${sink} mm: stays on the stopper`).toBeLessThan(0.03);
+      r.sim.dispose();
+    }
+    // and without the stopper it does fall (the test is real)
+    const r = await settle(await swingingIntake([0, 120 + h + 24, 0]));
+    const fb = r.rig.bodies.find((x) => x.parts.some((p) => p.instanceId === 'FRAME'))!;
+    expect(Math.abs(r.sim.moving.get(fb.id)!.angle)).toBeGreaterThan(0.1);
+    r.sim.dispose();
+  });
+
+  it('a ball under a free-pivoting intake lifts it (the joint floats up and down over game elements)', async () => {
+    const { Box3, Vector3 } = await import('three');
+    const { instanceMatrix, v3 } = await import('../snap');
+    // intake resting on a stopper, its wheel a little lower than the top of a ball
+    const base = await swingingIntake([0, 95, 460]);
+    const F = base.find((i) => i.instanceId === 'FRAME')!;
+    const fbox = new Box3(v3(cat[F.sku].bounds![0]), v3(cat[F.sku].bounds![1])).applyMatrix4(instanceMatrix(F));
+    const stopSku = '1602-0032-0004';
+    const c = fbox.getCenter(new Vector3());
+    const stop: PlacedInstance = { instanceId: 'STOP', sku: stopSku, position: [c.x, fbox.min.y - 10 - cat[stopSku].bounds![1][1], c.z], quaternion: [0, 0, 0, 1], hidden: false, ghosted: false };
+    const { sim, rig } = await settle([...base, stop]);
+    const fb = rig.bodies.find((b) => b.parts.some((p) => p.instanceId === 'FRAME'))!;
+    const m = sim.moving.get(fb.id)!;
+    const a0 = m.angle;
+    expect(Math.abs(a0)).toBeGreaterThan(0.01); // it dropped onto the stopper
+    const r0 = sim.rollers[0];
+    const rc = r0.c.clone().applyMatrix4(sim.moving.get(r0.body)!.world);
+    expect(rc.y - r0.R).toBeLessThan(0.07); // wheel bottom below the top of a 71 mm ball
+    sim.addElement('pollen', new Vector3(rc.x, 0.0356, rc.z));
+    let lift = 0;
+    for (let i = 0; i < 90; i++) {
+      sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+      lift = Math.max(lift, -(m.angle - a0) * Math.sign(a0));
+    }
+    expect(lift, 'the intake rode up over the ball').toBeGreaterThan(0.02);
+    sim.dispose();
   });
 
   it('a free pivot stops on the floor instead of passing through it', async () => {

@@ -135,6 +135,9 @@ export interface CatalogPart {
   sourceUrl?: string;
   /** Surgical tubing roller made with the Tubing tool (the SKU encodes the same settings). */
   tubing?: { count: number; id: number; od: number; duro: number; length: number };
+  /** Live Test only: one moving piece of a multi-piece catalogue part (the goBILDA gear-driven turret's base, ring and
+   * pinion are one STEP): drawn from that part's mesh, keeping the triangles of this piece. */
+  splitOf?: { sku: string; piece: string };
 }
 
 export interface PlacedInstance {

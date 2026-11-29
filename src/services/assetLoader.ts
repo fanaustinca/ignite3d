@@ -11,6 +11,7 @@ import { triangulateRecipe } from '../geometry/recipe';
 import { chainKind, isChainSku, linkGeometry } from '../lib/chain';
 import { gameElement } from '../lib/gameElements';
 import { BUILTIN_CATALOG, BUILTIN_CATALOG_VERSION } from '../data/catalog';
+import { pieceFilter, splitGeometry } from '../lib/drive/turret';
 
 export type AssetSource = 'procedural' | 'cached' | 'remote' | 'local' | 'custom' | 'loading';
 
@@ -205,6 +206,20 @@ function loader(cfg: AssetConfig) {
   return gltfLoader;
 }
 
+/** Soft intake wheels (intake roller wheels, Vector intake mecanum, gecko / compliant) are black rubber / silicone:
+ * goBILDA's STEP colours some of their treads light grey. */
+const SOFT_WHEEL = /intake|gecko|compliant|flex/i;
+let rubber: MeshStandardMaterial | null = null;
+export function rubberize(part: CatalogPart, v: PartVisual): PartVisual {
+  if (part.category !== 'Wheels' || !SOFT_WHEEL.test(part.name)) return v;
+  rubber ??= new MeshStandardMaterial({ color: new Color(0.06, 0.06, 0.065), metalness: 0, roughness: 0.9 });
+  for (const m of v.meshes) {
+    const c = (m.material as MeshStandardMaterial).color;
+    if (c && c.r + c.g + c.b > 0.9) m.material = rubber;
+  }
+  return v;
+}
+
 /** Parse a .glb buffer into baked (world-transformed) geometries in millimetres. */
 export async function parseGlb(buf: ArrayBuffer, cfg: AssetConfig, scale = 1): Promise<PartVisual> {
   const gltf = await loader(cfg).parseAsync(buf, '');
@@ -288,7 +303,7 @@ export function fetchGlbVisual(part: CatalogPart, cfg: AssetConfig, repo: RepoRe
     const cached = await cacheGet<ArrayBuffer>(key);
     if (cached) {
       try {
-        const v = await parseGlb(cached, cfg, part.glbScale ?? 1);
+        const v = rubberize(part, await parseGlb(cached, cfg, part.glbScale ?? 1));
         v.source = part.isCustom ? 'custom' : 'cached';
         memory.set(sku, v);
         return v;
@@ -314,7 +329,7 @@ export function fetchGlbVisual(part: CatalogPart, cfg: AssetConfig, repo: RepoRe
           continue;
         }
         const buf = await res.arrayBuffer();
-        const v = await parseGlb(buf, cfg, part.glbScale ?? 1);
+        const v = rubberize(part, await parseGlb(buf, cfg, part.glbScale ?? 1));
         v.source = src;
         await cacheSet(key, buf);
         memory.set(sku, v);
@@ -454,4 +469,22 @@ export function fetchPartSnaps(part: CatalogPart, cfg: AssetConfig): Promise<Sna
   })().finally(() => snapInflight.delete(sku));
   snapInflight.set(sku, p);
   return p;
+}
+
+/** Visual of a Live Test rig part: a piece of a split part (turret ring / pinion / base) keeps its share of the mesh. */
+const pieceCache = new Map<string, { from: PartVisual; v: PartVisual }>();
+export function rigVisual(part: CatalogPart): PartVisual {
+  if (!part.splitOf) return peekVisual(part.sku) ?? visualFor(part);
+  const orig = BUILTIN_CATALOG.find((p) => p.sku === part.splitOf!.sku) ?? { ...part, sku: part.splitOf.sku, splitOf: undefined };
+  const from = peekVisual(orig.sku) ?? visualFor(orig);
+  const key = `${part.sku}`;
+  const hit = pieceCache.get(key);
+  if (hit && hit.from === from) return hit.v;
+  const keep = pieceFilter(orig, part.splitOf.piece);
+  const meshes = from.meshes.map((m) => ({ geometry: splitGeometry(m.geometry, keep), material: m.material })).filter((m) => m.geometry.attributes.position.count > 0);
+  const bounds = new Box3();
+  for (const m of meshes) bounds.union(m.geometry.boundingBox!);
+  const v: PartVisual = { meshes, source: from.source, bounds };
+  pieceCache.set(key, { from, v });
+  return v;
 }

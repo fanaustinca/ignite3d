@@ -2,7 +2,7 @@
 import { create } from 'zustand';
 import type { CatalogPart, PlacedInstance } from '../types/cad';
 import { useCadStore } from '../store/useCadStore';
-import { fetchGlbVisual, peekVisual, visualFor, visualTriangles, type PartVisual } from './assetLoader';
+import { fetchGlbVisual, peekVisual, rigVisual, visualTriangles, type PartVisual } from './assetLoader';
 import { ensureAllSnaps } from './visuals';
 import { findCollisions, type Collision } from '../lib/analysis/collide';
 import { analyzeStructure, type StrengthReport } from '../lib/analysis/strength';
@@ -66,7 +66,7 @@ export const useCheckStore = create<CheckState>()((set) => ({
 const tris = new WeakMap<PartVisual, Float32Array>();
 /** Best mesh available right now: the real goBILDA mesh when loaded, else the procedural model. */
 export function meshOf(part: CatalogPart) {
-  const v = peekVisual(part.sku) ?? visualFor(part);
+  const v = rigVisual(part);
   let t = tris.get(v);
   if (!t) {
     t = visualTriangles(v);

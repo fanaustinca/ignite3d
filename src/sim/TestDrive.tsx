@@ -32,7 +32,7 @@ import { Gamepad2, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCadStore } from '../store/useCadStore';
 import { gameElement } from '../lib/gameElements';
 import { ensureMeshes, meshOf } from '../services/robotCheck';
-import { peekVisual, visualFor } from '../services/assetLoader';
+import { rigVisual } from '../services/assetLoader';
 import { instanceMatrix } from '../lib/snap';
 import { buildRig, isHardware, type Actuator, type Rig, type RoleOverride } from '../lib/drive/rig';
 import { chainKind, chainLinkMatrices, linkGeometry } from '../lib/chain';
@@ -190,7 +190,7 @@ export default function TestDrive() {
           const g = new Group();
           g.matrixAutoUpdate = false;
           for (const p of b.parts) {
-            const v = peekVisual(p.sku) ?? visualFor(p.part);
+            const v = rigVisual(p.part);
             const m = instanceMatrix(p.inst);
             for (const { geometry, material } of v.meshes) {
               // surgical tubing: only the holder here; the tubes are drawn bent (below)

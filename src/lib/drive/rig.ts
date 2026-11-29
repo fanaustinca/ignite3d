@@ -15,6 +15,7 @@ import { plausibleMesh, spinAxisLocal, spinCentreLocal, toothCentreLocal, toothI
 import { isChainSku, resolveChains, type ResolvedChain } from '../chain';
 import { isGameElement } from '../gameElements';
 import { holderDims } from '../tubing';
+import { isTurret, splitTurret, turretGeom } from './turret';
 
 // ------------------------------------------------------------------ part classes
 const pre = (sku: string, l: string[]) => l.some((p) => sku.startsWith(p));
@@ -50,6 +51,9 @@ export interface WheelInfo {
   omni: boolean;
   /** Squish (mm) of the tread: gecko / soft intake wheels give a lot. */
   squish: number;
+  /** Friction coefficient of the tread on a game element: soft silicone / rubber (gecko, intake rollers, Vector
+   * intake wheels, surgical tubing) is very grippy. */
+  grip: number;
 }
 export function wheelInfo(p: CatalogPart): WheelInfo | null {
   if (p.category !== 'Wheels' && !/wheel|roller/i.test(p.name)) return null;
@@ -58,14 +62,15 @@ export function wheelInfo(p: CatalogPart): WheelInfo | null {
   const width = b[1][0] - b[0][0];
   const n = p.name;
   const mec = /mecanum/i.test(n);
-  // drive mecanum: Left/Right by the FTC convention (Left = front-left & back-right); Vector intake wheels name the
-  // slant the other way round (their STEPs measure Right-Slant = +1)
-  const hand: 0 | 1 | -1 = !mec ? 0 : /Right-Slant/i.test(n) ? 1 : /Left-Slant/i.test(n) ? -1 : /\bRight\b/i.test(n) ? -1 : 1;
+  // drive mecanum: Left/Right by the FTC convention (Left = front-left & back-right).
+  // Vector intake wheels: their little rollers are soft and barely turn — they grip like a solid tread
+  const hand: 0 | 1 | -1 = !mec || /intake/i.test(n) ? 0 : /\bRight\b/i.test(n) ? -1 : 1;
   const duro = Number(/(\d+)A Durometer/i.exec(n)?.[1]) || (/gecko|compliant|intake/i.test(n) ? 30 : 70);
   const softness = duro <= 20 ? 0.22 : duro <= 35 ? 0.16 : duro <= 50 ? 0.08 : 0.03;
+  const grip = duro <= 20 ? 2.2 : duro <= 35 ? 1.9 : duro <= 50 ? 1.5 : 1.0;
   // surgical tubing: the flaps fold right back, only the printed holder is hard
-  if (p.tubing) return { radius, width, mecanum: 0, omni: false, squish: Math.min(40, holderDims(p.tubing).out * (duro <= 40 ? 1 : 0.8)) };
-  return { radius, width, mecanum: hand, omni: /omni/i.test(n), squish: Math.min(8, radius * softness) };
+  if (p.tubing) return { radius, width, mecanum: 0, omni: false, squish: Math.min(40, holderDims(p.tubing).out * (duro <= 40 ? 1 : 0.8)), grip: p.tubing.duro >= 45 ? 1.7 : 2.0 };
+  return { radius, width, mecanum: hand, omni: /omni/i.test(n), squish: Math.min(8, radius * softness), grip };
 }
 
 // ------------------------------------------------------------------ rig types
@@ -113,6 +118,7 @@ export interface RigRoller {
   radius: number;
   width: number;
   squish: number;
+  grip: number;
 }
 export interface Actuator {
   id: number;
@@ -202,8 +208,11 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     const part = catalog[inst.sku];
     if (!part) continue;
     const m = instanceMatrix(inst);
-    const b = part.bounds ? new Box3(v3(part.bounds[0]), v3(part.bounds[1])) : new Box3().setFromCenterAndSize(new Vector3(), v3(part.dimensions ?? [10, 10, 10]));
-    nodes.push({ rp: { instanceId: inst.instanceId, sku: inst.sku, part, inst }, snaps: worldSnaps(inst, part), box: b.applyMatrix4(m), m, q: q4(inst.quaternion) });
+    const pieces = isTurret(part) ? splitTurret(part) : [{ piece: '', part }];
+    for (const { piece, part: pp } of pieces) {
+      const b = pp.bounds ? new Box3(v3(pp.bounds[0]), v3(pp.bounds[1])) : new Box3().setFromCenterAndSize(new Vector3(), v3(pp.dimensions ?? [10, 10, 10]));
+      nodes.push({ rp: { instanceId: piece ? `${inst.instanceId}#${piece}` : inst.instanceId, sku: pp.sku, part: pp, inst }, snaps: worldSnaps(inst, pp), box: b.applyMatrix4(m), m, q: q4(inst.quaternion) });
+    }
   }
   const chainLinks = resolveChains(instances, catalog).flatMap(({ resolved }) => (resolved ? [[resolved.a.inst.instanceId, resolved.b.inst.instanceId] as [string, string]] : []));
   const detached = opts.keepDetached ? [] : dropDetached(nodes, notes, chainLinks);
@@ -372,6 +381,20 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     if (hub >= 0) rigid.union(e.a, hub, 'hub-mount');
   }
 
+  // turrets: the ring and the pinion each turn on the base (vertical axes in the part frame)
+  const turrets: { base: number; ring: number; pinion: number; ratio: number }[] = [];
+  nodes.forEach((n, i) => {
+    if (n.rp.part.splitOf?.piece !== 'base') return;
+    const id = n.rp.inst.instanceId;
+    const ring = nodes.findIndex((o) => o.rp.instanceId === `${id}#ring`), pinion = nodes.findIndex((o) => o.rp.instanceId === `${id}#pinion`);
+    if (ring < 0 || pinion < 0) return;
+    const g = turretGeom(catalog[n.rp.inst.sku]);
+    const d = new Vector3(0, 1, 0).applyQuaternion(n.q).normalize();
+    revolute.push({ a: ring, b: i, o: g.ring.clone().applyMatrix4(n.m), d: d.clone() });
+    revolute.push({ a: pinion, b: i, o: g.pinion.clone().applyMatrix4(n.m), d: d.clone() });
+    turrets.push({ base: i, ring, pinion, ratio: g.ratio });
+  });
+
   // ---- 3. motor outputs: bores on the output axis within the shaft's reach
   for (const ni of actuatorNodes) {
     const n = nodes[ni];
@@ -442,6 +465,12 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     return !revolute.some((e) => e.a === i || e.b === i);
   };
   let carried = 0;
+  const groupMass = (j: number) => {
+    const r = rigid.find(j);
+    let m = 0;
+    for (let k = 0; k < N; k++) if (rigid.find(k) === r) m += nodes[k].rp.part.massGrams;
+    return m;
+  };
   nodes.forEach((n, i) => {
     if (hw[i] || !isolated(i)) return;
     // round parts (wheels, gears, sprockets) belong to whatever sits on their axis: a hub, a shaft, a motor output
@@ -478,16 +507,24 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
         return;
       }
     }
-    let best = -1, bv = 0;
     const eb = n.box.clone().expandByScalar(1);
+    const cands: { j: number; v: number }[] = [];
     nodes.forEach((o, j) => {
       if (j === i || hw[j] || !eb.intersectsBox(o.box)) return;
       const ov = eb.clone().intersect(o.box).getSize(new Vector3());
       // a loose part (a stopper, a guide) belongs to the frame near it, not to a roller or shaft spinning past it
       const spinning = roundish(j) || isShaft(o.rp.part) || isMotor(o.rp.part);
-      const v = (ov.x + 0.1) * (ov.y + 0.1) * (ov.z + 0.1) * (spinning ? 0.02 : 1);
-      if (v > bv) (bv = v), (best = j);
+      cands.push({ j, v: (ov.x + 0.1) * (ov.y + 0.1) * (ov.z + 0.1) * (spinning ? 0.02 : 1) });
     });
+    // touching several assemblies (a stopper on the robot that an intake rests on): it belongs to the heaviest one,
+    // the robot, never to the intake swinging onto it
+    const vmax = Math.max(0, ...cands.map((c) => c.v));
+    let best = cands.length === 1 ? cands[0].j : -1, bm = -1;
+    if (cands.length > 1) for (const c of cands) {
+      if (c.v < vmax * 0.15) continue;
+      const m = groupMass(c.j);
+      if (m > bm) (bm = m), (best = c.j);
+    }
     if (best >= 0) {
       rigid.union(i, best, 'carried');
       carried++;
@@ -551,7 +588,17 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   let welded = 0;
   // a bearing (or pillow block) on its own is the fixed side of its joint: weld those first
   const bearingOnly = (b: number) => bodies[b].parts.length > 0 && bodies[b].parts.every((p) => isBearing(p.part) || isHardware(p.part));
-  for (const e of [...edges].sort((x, y) => Number(bearingOnly(y.a)) - Number(bearingOnly(x.a)))) {
+  // (a turret's base is the fixed side of its turntable / pinion joints)
+  const fixedFirst = (b: number) => Number(bearingOnly(b)) + Number(bodies[b].parts.some((p) => p.part.splitOf?.piece === 'base'));
+  for (const e of [...edges].sort((x, y) => fixedFirst(y.a) + fixedFirst(y.b) - fixedFirst(x.a) - fixedFirst(x.b))) {
+    if (!seen.has(e.a) && seen.has(e.b) === false && fixedFirst(e.b) > fixedFirst(e.a) && bodies[e.b].parts.length) {
+      bodies[e.b].parent = chassis;
+      seen.add(e.b);
+      welded++;
+      queue.push(e.b);
+      bfs();
+      continue;
+    }
     if (seen.has(e.a) || !bodies[e.a].parts.length) continue;
     bodies[e.a].parent = chassis;
     seen.add(e.a);
@@ -564,6 +611,13 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     if (seen.has(b.id) || !b.parts.length) continue;
     b.parent = chassis;
     welded++;
+  }
+  // a motor's housing never hangs off its own output (a motor held only by its shaft): it sits on what holds that
+  for (const [ni, out] of outOf) {
+    const hb = bodyOfNode(ni)!, ob = bodyOfNode(out)!;
+    if (hb === ob || bodies[hb].parent !== ob) continue;
+    bodies[hb].parent = bodies[ob].parent ?? chassis;
+    bodies[hb].axis = bodies[hb].pivot = undefined;
   }
   // body ids that are welded (no axis) are treated as part of their parent when simulating
 
@@ -623,6 +677,11 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   }
   if (dangling) notes.push(`${dangling} chain${dangling > 1 ? 's have' : ' has'} lost a sprocket (moved or deleted) — shown red in the CAD; draw it again with the Chain tool.`);
 
+  // turret: pinion -> ring gear (external mesh: they turn opposite ways)
+  for (const t of turrets) {
+    const d = new Vector3(0, 1, 0).applyQuaternion(nodes[t.base].q).normalize();
+    couple({ body: bodyOfNode(t.pinion)!, d, r: 1 }, { body: bodyOfNode(t.ring)!, d, r: t.ratio }, -1 / t.ratio, 'gear');
+  }
   let assumed = 0;
   for (let i = 0; i < teeth.length; i++)
     for (let j = i + 1; j < teeth.length; j++) {
@@ -720,6 +779,32 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   };
   let groundY = Infinity;
   for (const n of nodes) groundY = Math.min(groundY, bottomOf(n));
+  // the robot stands on its drive wheels: when something hangs lower in the CAD (an intake drawn dropped, a bumper
+  // modelled a little low), wheels that a motor turns and that span a footprint are the floor, not that part
+  {
+    const SOFT = /gecko|compliant|intake|flex|tubing/i;
+    const dw: { y: number; c: Vector3 }[] = [];
+    nodes.forEach((n, i) => {
+      const wi = wheelInfo(n.rp.part);
+      if (!wi || n.rp.part.tubing || SOFT.test(n.rp.part.name)) return;
+      const bi = bodyOfNode(i);
+      const b = bi === undefined ? undefined : bodies[bi];
+      if (!b || !b.axis || !b.drive) return;
+      const axle = new Vector3(1, 0, 0).applyQuaternion(n.q);
+      if (Math.abs(axle.y) > 0.35) return;
+      dw.push({ y: bottomOf(n), c: new Vector3().applyMatrix4(n.m) });
+    });
+    const wb = Math.min(...dw.map((w) => w.y));
+    const low = dw.filter((w) => w.y < wb + 6);
+    const span = (k: 'x' | 'z') => Math.max(...low.map((w) => w.c[k])) - Math.min(...low.map((w) => w.c[k]));
+    if (low.length >= 3 && span('x') > 80 && span('z') > 80 && groundY < wb - 1) {
+      // (screw heads a hair under the tread don't count)
+      let lowPart = Infinity;
+      for (const n of nodes) if (!isHardware(n.rp.part) && !wheelInfo(n.rp.part)) lowPart = Math.min(lowPart, n.box.min.y);
+      if (lowPart < wb - 5) notes.push(`Some parts reach ${Math.round(wb - lowPart)} mm below the drive wheels in the CAD — the robot is set on its wheels.`);
+      groundY = wb;
+    }
+  }
   // a body "spins" (intake roller, transfer, flywheel) when everything on it is centred on its axis; an arm has parts
   // sticking out to one side
   const ROUND = /wheel|roller|gear|sprocket|pulley|hub|shaft|spacer|collar|bearing|coupler|clamp|spline|axle/i;
@@ -774,7 +859,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
         }
         b.wheels.push(w);
       } else if (b.axis) {
-        b.rollers.push({ instanceId: p.instanceId, centre, axle, radius: wi.radius, width: wi.width, squish: wi.squish });
+        b.rollers.push({ instanceId: p.instanceId, centre, axle, radius: wi.radius, width: wi.width, squish: wi.squish, grip: wi.grip });
       }
     }
   }
@@ -782,6 +867,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   // ---- 10. roles + labels
   const allDriven = (aid: number) => bodies.filter((b) => b.drive?.actuator === aid && b.axis && b.id !== chassis);
   const jammed: string[] = [];
+  const turretRing = (b: RigBody) => b.parts.some((p) => p.part.splitOf?.piece === 'ring');
   const housingBody = new Map(actuatorNodes.map((ni, k) => [k, bodyOfNode(ni)]));
   for (const a of actuators) {
     if (a.body !== null && (!bodies[a.body].axis || a.body === chassis || housingBody.get(a.id) === a.body)) {
@@ -797,6 +883,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     const o = opts.roles?.[a.instanceId];
     if (o) a.role = o;
     else if (driven.some((b) => b.wheels.length)) a.role = 'drive';
+    else if (driven.some(turretRing)) a.role = 'arm';
     else if (a.kind === 'motor' && driven.every((b) => b.round)) a.role = 'spinner';
     else a.role = 'arm';
   }
@@ -805,7 +892,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   const robotBox = new Box3();
   for (const n of nodes) robotBox.union(n.box);
   const centre = robotBox.getCenter(new Vector3());
-  let nSpin = 0, nArm = 0, nIdle = 0;
+  let nSpin = 0, nArm = 0, nIdle = 0, nTurret = 0;
   for (const a of actuators) {
     const short = a.kind === 'servo' ? 'Servo' : 'Motor';
     if (a.role === 'drive') {
@@ -822,7 +909,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       if (k === 0) a.label = 'Intake';
       else if (k > 0) a.label = rollerSpinners.length > 2 ? `Transfer ${k}` : 'Transfer';
       else a.label = `Spinner ${++nSpin}`;
-    } else if (a.role === 'arm') a.label = `${a.kind === 'servo' ? 'Servo' : 'Arm'} ${++nArm}`;
+    } else if (a.role === 'arm' && allDriven(a.id).some(turretRing)) a.label = ++nTurret > 1 ? `Turret ${nTurret}` : 'Turret';
+    else if (a.role === 'arm') a.label = `${a.kind === 'servo' ? 'Servo' : 'Arm'} ${++nArm}`;
     else a.label = `${short} ${++nIdle} (nothing attached)`;
   }
   for (const b of bodies) {
@@ -868,7 +956,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     }
     if (m < 25) continue;
     c.multiplyScalar(1 / m);
-    if (distToLine(c, b.pivot, b.axis) < 12) continue;
+    if (distToLine(c, b.pivot, b.axis) < 5) continue;
     b.passive = true;
     b.label = 'Free pivot';
     passive++;
