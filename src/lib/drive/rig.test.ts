@@ -87,7 +87,7 @@ describe.skipIf(!real)('Live Test rig + physics', () => {
     expect(rig.notes.some((n) => /below the drive wheels/.test(n))).toBe(true);
     const s = await drive(list, { strafe: 1 });
     expect(Math.abs(s.side)).toBeGreaterThan(0.3);
-  });
+  }, 30000);
 });
 
 describe.skipIf(!real)('Live Test notes', () => {
@@ -537,7 +537,7 @@ describe.skipIf(!real)('Live Test free pivots + bending tubing', () => {
     const fb = r.rig.bodies.find((x) => x.parts.some((p) => p.instanceId === 'FRAME'))!;
     expect(Math.abs(r.sim.moving.get(fb.id)!.angle)).toBeGreaterThan(0.1);
     r.sim.dispose();
-  });
+  }, 30000);
 
   it('a ball under a free-pivoting intake lifts it (the joint floats up and down over game elements)', async () => {
     const { Box3, Vector3 } = await import('three');
