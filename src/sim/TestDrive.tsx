@@ -85,6 +85,14 @@ export default function TestDrive() {
   const lastMag = useRef<Record<number, number>>({}); // slider speed a key toggles back on to
   const [frontYaw, setFrontYaw] = useState(0);
   const [pad, setPad] = useState(false);
+  // sim speed (1, ½, ¼) and pause: watch tubing / an intake in slow motion
+  const [rate, setRate] = useState(1);
+  const [paused, setPaused] = useState(false);
+  const rateRef = useRef(1);
+  const pausedRef = useRef(false);
+  const stepOnce = useRef(0);
+  rateRef.current = rate;
+  pausedRef.current = paused;
   const togglesRef = useRef(toggles);
   togglesRef.current = toggles;
   const followRef = useRef(follow);
@@ -233,7 +241,7 @@ export default function TestDrive() {
         };
 
         // surgical tubing: each piece is a chain of short cylinders following its bend
-        const SEG = 6;
+        const SEG = 12;
         const tubeMesh = sim.tubes.length ? new InstancedMesh(new CylinderGeometry(1, 1, 1, 10, 1), new MeshStandardMaterial({ roughness: 0.5, metalness: 0 }), sim.tubes.length * SEG) : null;
         if (tubeMesh) {
           tubeMesh.frustumCulled = false;
@@ -331,6 +339,8 @@ export default function TestDrive() {
             if (k === pair[1]) setToggles((s) => ({ ...s, [a.id]: (s[a.id] ?? 0) < 0 ? 0 : -mag }));
           });
           if (k === 'backspace') sim.resetRobot();
+          if (k === 'p') setPaused((v) => !v);
+          if (k === '.' && pausedRef.current) stepOnce.current += 4; // one frame at 30 fps
           if (['w', 'a', 's', 'd', 'q', 'e', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
         };
         const onUp = (e: KeyboardEvent) => keys.delete(e.key.toLowerCase());
@@ -389,7 +399,11 @@ export default function TestDrive() {
         const tick = () => {
           raf = requestAnimationFrame(tick);
           const now = performance.now();
-          acc += Math.min(0.1, (now - last) / 1000);
+          if (!pausedRef.current) acc += Math.min(0.1, (now - last) / 1000) * rateRef.current;
+          else if (stepOnce.current > 0) {
+            acc += stepOnce.current / 120;
+            stepOnce.current = 0;
+          }
           last = now;
           const cmd = read();
           let steps = 0;
@@ -486,6 +500,10 @@ export default function TestDrive() {
         {status.phase === 'ready' && tele && (
           <div className="pointer-events-none absolute bottom-3 left-3 rounded-md bg-black/55 px-3 py-2 font-mono text-[12px] leading-5 num" data-testid="sim-tele">
             <div>{(tele.speed / 0.0254 / 12).toFixed(1)} ft/s · heading {tele.heading.toFixed(0)}°</div>
+            <div data-testid="sim-held">
+              Holding {tele.held.pollen} POLLEN · {tele.held.nectar} NECTAR
+            </div>
+            {(paused || rate !== 1) && <div className="text-sky-300">{paused ? 'Paused — P resumes, . steps' : `Slow motion ${rate === 0.5 ? '½' : '¼'}×`}</div>}
             {tele.tipped && <div className="text-red-300">Tipped over — press Backspace to reset</div>}
           </div>
         )}
@@ -526,7 +544,7 @@ export default function TestDrive() {
                     <Kbd>D</Kbd> strafe{canStrafe ? '' : ' (this drivetrain can’t)'}
                   </li>
                   <li>
-                    <Kbd>Shift</Kbd> slow · <Kbd>⌫</Kbd> reset robot
+                    <Kbd>Shift</Kbd> slow · <Kbd>⌫</Kbd> reset robot · <Kbd>P</Kbd> pause
                   </li>
                 </ul>
               ) : (
@@ -541,6 +559,12 @@ export default function TestDrive() {
                 </Btn>
                 <Btn onClick={() => simRef.current?.resetRobot()}>
                   <RotateCcw size={13} /> Reset
+                </Btn>
+                <Btn data-testid="sim-rate" active={rate !== 1} onClick={() => setRate((r) => (r === 1 ? 0.5 : r === 0.5 ? 0.25 : 1))} title="Slow motion: watch tubing and intakes up close">
+                  Speed {rate === 1 ? '1' : rate === 0.5 ? '½' : '¼'}×
+                </Btn>
+                <Btn data-testid="sim-pause" active={paused} onClick={() => setPaused((v) => !v)} title="Pause (P); while paused, . steps one frame">
+                  {paused ? 'Resume' : 'Pause'}
                 </Btn>
               </div>
               {tele && rig.drive.motors > 0 && (

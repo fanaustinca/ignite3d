@@ -619,6 +619,26 @@ describe.skipIf(!real)('Live Test free pivots + bending tubing', () => {
     expect(maxBend).toBeGreaterThan(0.3);
     expect(low, 'bent tubes stay out of the floor').toBeGreaterThan(-0.006);
     expect(Math.abs(sim.chassis.translation().y - y0)).toBeLessThan(0.01); // nothing blew up
+    // the shape: a cantilever bends most at its root and is nearly straight at the tip (not a perfect arc)
+    const t0 = sim.tubes[0];
+    const turn = (pts: InstanceType<typeof Vector3>[], i: number) => pts[i + 1].clone().sub(pts[i]).angleTo(pts[i + 2].clone().sub(pts[i + 1]));
+    const sh = sim.tubePoints(t0, 1.2, 12, undefined, 1);
+    expect(turn(sh, 0), 'root bends more than the tip').toBeGreaterThan(turn(sh, 9) * 4);
+    expect(sh[12].clone().sub(sh[0]).length(), 'its length stays the same').toBeCloseTo(t0.L * 0.79, 1);
+    const pushed = sim.tubePoints(t0, 1.0, 12, undefined, 0.5); // pushed halfway along: straight past the push point
+    expect(turn(pushed, 7)).toBeLessThan(1e-3);
+    expect(turn(pushed, 8)).toBeLessThan(1e-3);
+    // let go in the air, a tube flicks back past straight and wobbles out (stopped motor: no spin)
+    const up = sim.tubes.reduce((b, t) => (sim.tubePoints(t, 0).at(-1)!.y > sim.tubePoints(b, 0).at(-1)!.y ? t : b));
+    up.phi = 0.8;
+    up.vel = 0;
+    let lowPhi = 0;
+    for (let i = 0; i < 120; i++) {
+      sim.step({ fwd: 0, strafe: 0, turn: 0, act: { [motor.id]: 0 } }, 1 / 120);
+      lowPhi = Math.min(lowPhi, up.phi);
+    }
+    expect(lowPhi, 'it overshoots straight').toBeLessThan(-0.05);
+    expect(Math.abs(up.phi), 'and settles').toBeLessThan(0.03);
     sim.dispose();
   });
 });
@@ -880,11 +900,13 @@ describe.skipIf(!real)('Live Test hard stops + mechanism sync', () => {
       const sim = new Sim(R, rig, cat, meshFromBounds);
       let max = 0;
       // turn both ways; find how far it gets
-      for (const dir of [1, -1]) {
-        sim.resetRobot();
-        for (let i = 0; i < 120; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: { [a.id]: 0.4 * dir } }, 1 / 120);
-        max = Math.max(max, Math.abs(sim.telemetry().angles[a.id]));
-      }
+      // turn both ways, slowly and at full speed (≈ 20 mm of travel per step at the beam's tip); find how far it gets
+      for (const power of [0.4, 1])
+        for (const dir of [1, -1]) {
+          sim.resetRobot();
+          for (let i = 0; i < 120; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: { [a.id]: power * dir } }, 1 / 120);
+          max = Math.max(max, Math.abs(sim.telemetry().angles[a.id]));
+        }
       const t = sim.telemetry();
       sim.dispose();
       return { max, t };
@@ -1111,3 +1133,50 @@ describe.skipIf(!real)('Live Test wheels that touch a powered hub', () => {
   });
 });
 
+
+describe.skipIf(!real)('Live Test: no flinging', () => {
+  it('balls stuck inside the robot come out gently, and never shove the robot around', async () => {
+    const R = await loadRapier();
+    const rig = buildRig(buildExampleRobot(cat), cat);
+    const sim = new Sim(R, rig, cat, () => null);
+    for (let i = 0; i < 30; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    const p0 = sim.chassis.translation();
+    const start = new Vector3(p0.x, p0.y, p0.z);
+    const c = sim.com.clone().applyMatrix4(sim.chassisMatrix());
+    // six balls dropped right into the frame (overlapping it deeply), and one wedged under a wheel
+    for (let k = 0; k < 6; k++) sim.addElement(k % 2 ? 'nectarRed' : 'pollen', c.clone().add(new Vector3((k - 2.5) * 0.03, 0, 0)));
+    let fastest = 0, spin = 0;
+    for (let i = 0; i < 240; i++) {
+      sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+      for (const e of sim.elements) {
+        const v = e.body.linvel();
+        fastest = Math.max(fastest, Math.hypot(v.x, v.y, v.z));
+      }
+      const w = sim.chassis.angvel();
+      spin = Math.max(spin, Math.hypot(w.x, w.y, w.z));
+    }
+    const p1 = sim.chassis.translation();
+    expect(fastest, 'balls are not shot out').toBeLessThan(3);
+    expect(new Vector3(p1.x, p1.y, p1.z).distanceTo(start), 'the robot is not pushed').toBeLessThan(0.02);
+    expect(spin, 'or spun').toBeLessThan(0.5);
+    sim.dispose();
+  });
+
+  it('a ball rolling across the tiles slows down and stops (rolling resistance)', async () => {
+    const R = await loadRapier();
+    const sim = new Sim(R, buildRig(buildExampleRobot(cat), cat), cat, () => null);
+    const e = sim.addElement('pollen', new Vector3(-0.8, 0.04, -0.8));
+    for (let i = 0; i < 30; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    e.body.setLinvel({ x: 1.2, y: 0, z: 0 }, true);
+    e.body.setAngvel({ x: 0, y: 0, z: -1.2 / e.r }, true);
+    const x0 = e.body.translation().x;
+    for (let i = 0; i < 6 * 120; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    const v = e.body.linvel();
+    expect(Math.hypot(v.x, v.z), 'it stopped').toBeLessThan(0.02);
+    const went = e.body.translation().x - x0;
+    // v² / 2a with a ≈ 0.6 m/s² (and a little sliding at the start): about a metre, not across the whole field
+    expect(went).toBeGreaterThan(0.6);
+    expect(went).toBeLessThan(1.6);
+    sim.dispose();
+  });
+});

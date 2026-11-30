@@ -92,9 +92,16 @@ export interface SimTube {
   axle: Vector3;
   L: number; // free length (m)
   rad: number; // outer radius (m)
-  /** current bend (rad over its length) and which way (+1 / −1 about the axle) */
+  /** tip angle (rad; negative = flicked past straight) and which way it bends (+1 / −1 about the axle) */
   phi: number;
   side: number;
+  /** how fast the tip angle is changing (rad/s): latex flicks back past straight and settles */
+  vel: number;
+  /** where along it (fraction of L) the bend ends: it's pushed at that point and straight beyond it */
+  c: number;
+  /** first natural frequency, still (rad/s), and damping ratio */
+  w0: number;
+  zeta: number;
   /** tip force per radian of bend when still (N/rad) and the tube's mass per length (kg/m) */
   k: number;
   lam: number;
@@ -130,6 +137,8 @@ export interface Telemetry {
   /** deg, per free pivot (rig body id) */
   pivots: Record<number, number>;
   tipped: boolean;
+  /** game elements inside the robot */
+  held: { pollen: number; nectar: number };
   /** actuators held at a hard stop this step */
   stopped: Record<number, boolean>;
 }
@@ -182,6 +191,14 @@ export class Sim {
   private prevV = new Vector3();
   private accel = new Vector3();
   tubes: SimTube[] = [];
+  /** the robot's bounding box (chassis frame, m): game elements inside it count as held */
+  robotBox = new Box3();
+  /** how many times a fling / launch was calmed (for tests + the stats readout) */
+  flings = 0;
+  private elPrevV = new Map<number, number>();
+  private elEma = new Map<number, Vector3>();
+  /** per moving body: farthest point of its parts from the pivot (m) */
+  private armReach = new Map<number, number>();
   private elementOf = new Map<number, SimElement>();
 
   constructor(R: R, rig: Rig, _catalog: Record<string, CatalogPart>, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
@@ -189,6 +206,9 @@ export class Sim {
     this.rig = rig;
     this.world = new R.World({ x: 0, y: -G, z: 0 });
     this.world.timestep = 1 / 120;
+    // more solver passes + CCD substeps: a ball wedged between an intake and the frame settles instead of popping out
+    this.world.integrationParameters.numSolverIterations = 8;
+    this.world.integrationParameters.maxCcdSubsteps = 4;
     this.buildField();
     const chassis = rig.bodies.find((b) => b.label === 'Chassis')!;
     this.chassisId = chassis.id;
@@ -206,10 +226,12 @@ export class Sim {
     for (const b of rig.bodies) for (const p of b.parts) if (!isHardware(p.part)) box.union(partBox(p.part, p.inst));
     const centre = box.getCenter(new Vector3());
     this.reach = (Math.hypot(box.max.x - box.min.x, box.max.z - box.min.z) / 2) * MM;
+    this.robotBox = box.clone().applyMatrix4(new Matrix4().makeScale(MM, MM, MM));
     this.spawn = { p: new Vector3(-centre.x * MM, -rig.groundY * MM + 0.002, -centre.z * MM), q: new Quaternion() };
 
     this.chassis = this.world.createRigidBody(
-      R.RigidBodyDesc.dynamic().setTranslation(this.spawn.p.x, this.spawn.p.y, this.spawn.p.z).setCcdEnabled(true).setLinearDamping(0.05).setAngularDamping(0.4),
+      // soft CCD only: hard CCD stops the chassis dead at a 25 g ball's time of impact (it ignores dominance)
+      R.RigidBodyDesc.dynamic().setTranslation(this.spawn.p.x, this.spawn.p.y, this.spawn.p.z).setSoftCcdPrediction(0.03).setLinearDamping(0.05).setAngularDamping(0.4),
     );
 
     // mass properties of the whole robot on the chassis (mechanisms are kinematic, their mass still counts)
@@ -237,7 +259,7 @@ export class Sim {
       const parentOwner = b.parent === null ? chassis.id : ownerOf(rig.bodies[b.parent]);
       if (parentOwner !== chassis.id) visit(parentOwner);
       const hasDriveWheels = b.wheels.length > 0;
-      const rb = hasDriveWheels ? null : this.world.createRigidBody(R.RigidBodyDesc.kinematicPositionBased().setTranslation(this.spawn.p.x, this.spawn.p.y, this.spawn.p.z));
+      const rb = hasDriveWheels ? null : this.world.createRigidBody(R.RigidBodyDesc.kinematicPositionBased().setTranslation(this.spawn.p.x, this.spawn.p.y, this.spawn.p.z).setSoftCcdPrediction(0.03));
       this.moving.set(id, { rig: b, passive: !b.drive && !!b.passive, omega: 0, rb, angle: 0, speed: 0, axis: b.axis!.clone().normalize(), pivot: b.pivot!.clone().multiplyScalar(MM), world: new Matrix4() });
       this.order.push(id);
     };
@@ -288,25 +310,48 @@ export class Sim {
         // needs the convex hull (and only the chassis can touch the floor)
         const tm = trimeshDesc(R, p.part, p.inst, meshOf);
         const hull = hullDesc(R, p.part, p.inst, meshOf);
+        // a round part (gear, wheel, hub, shaft) turning on its own axis
+        const pcen = partBox(p.part, p.inst).getCenter(new Vector3());
+        const roundOnAxis = owner === b.id && !!b.axis && !!b.pivot && (!!p.part.splitOf || !!toothInfo(p.part) || !!wheelInfo(p.part) || /hub|shaft|spacer|collar/i.test(p.part.name)) && pcen.clone().sub(b.pivot).cross(b.axis).length() < 3;
+        // bare metal spinning on its axis slips on a foam ball (soft rollers grip through their own model): with
+        // full friction a 1000 rpm hub or sprocket kicks balls across the field
+        const fr = roundOnAxis && owner !== chassis.id ? 0.15 : 0.6;
         if (tm) {
-          tm.setFriction(0.6).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, ELEM));
+          tm.setFriction(fr).setFrictionCombineRule(R.CoefficientCombineRule.Min).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, ELEM));
           this.world.createCollider(tm, target);
-          if (owner === chassis.id && hull) this.world.createCollider(hull.setFriction(0.6).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, GROUND)), target);
+          if (owner === chassis.id && hull) this.world.createCollider(hull.setFriction(0.6).setRestitution(0.05).setRestitutionCombineRule(R.CoefficientCombineRule.Min).setDensity(0).setCollisionGroups(grp(ROBOT, GROUND)), target);
         } else if (hull) {
-          hull.setFriction(0.6).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, owner === chassis.id ? GROUND | ELEM : ELEM));
+          hull.setFriction(0.6).setRestitution(0.05).setRestitutionCombineRule(R.CoefficientCombineRule.Min).setDensity(0).setCollisionGroups(grp(ROBOT, owner === chassis.id ? GROUND | ELEM : ELEM));
           this.world.createCollider(hull, target);
         }
         const st = stopShape(R, p.part, p.inst, meshOf, owner);
         if (st) {
           // a round part (gear, wheel, turntable) turning on its own axis never runs into anything new
-          const pc = partBox(p.part, p.inst).getCenter(new Vector3());
-          const roundOnAxis = owner === b.id && !!b.axis && !!b.pivot && (!!p.part.splitOf || !!toothInfo(p.part) || !!wheelInfo(p.part)) && pc.clone().sub(b.pivot).cross(b.axis).length() < 3;
-          if (owner !== chassis.id && !roundOnAxis) {
+          const stopRound = owner === b.id && !!b.axis && !!b.pivot && (!!p.part.splitOf || !!toothInfo(p.part) || !!wheelInfo(p.part)) && pcen.clone().sub(b.pivot).cross(b.axis).length() < 3;
+          if (owner !== chassis.id && !stopRound) {
             (this.armShapes.get(owner) ?? this.armShapes.set(owner, []).get(owner)!).push(st.shrunk);
             (this.floorPts.get(owner) ?? this.floorPts.set(owner, []).get(owner)!).push(...st.shrunk.pts);
           }
           this.obstacles.push(st.full);
         }
+      }
+    }
+
+    // how far each moving body's parts reach from its pivot (for the swept stop check + ball speed limits)
+    for (const b of rig.bodies) {
+      const id = ownerOf(b);
+      const m = this.moving.get(id);
+      if (!m) continue;
+      for (const p of b.parts) {
+        if (isHardware(p.part)) continue;
+        const bx = partBox(p.part, p.inst);
+        for (const x of [bx.min.x, bx.max.x])
+          for (const y of [bx.min.y, bx.max.y])
+            for (const z of [bx.min.z, bx.max.z]) {
+              const d = new Vector3(x, y, z).multiplyScalar(MM).sub(m.pivot);
+              const r = d.addScaledVector(m.axis, -d.dot(m.axis)).length();
+              if (r > (this.armReach.get(id) ?? 0)) this.armReach.set(id, r);
+            }
       }
     }
 
@@ -480,8 +525,23 @@ export class Sim {
     }
     return pen;
   }
-  /** Moving `id` to `angle` runs it into the frame / a stopper / the floor. */
-  private wouldHit(id: number, angle: number, cur: number) {
+  /**
+   * How far toward `angle` body `id` can turn this step before it meets something. A fast arm / swinging intake is
+   * checked in short hops (≤ 5 mm of travel at its tip), so it can't jump through a thin plate or a stopper.
+   */
+  private sweep(id: number, angle: number, cur: number) {
+    const reach = this.armReach.get(id) ?? 0.15;
+    const n = Math.max(1, Math.min(10, Math.ceil((Math.abs(angle - cur) * reach) / 0.005)));
+    let prev = cur;
+    for (let i = 1; i <= n; i++) {
+      const a = cur + ((angle - cur) * i) / n;
+      if (this.hitOnce(id, a, prev)) return prev;
+      prev = a;
+    }
+    return angle;
+  }
+  /** Moving `id` to `angle` (from `cur`, a short hop) runs it into the frame / a stopper / the floor. */
+  private hitOnce(id: number, angle: number, cur: number) {
     if (this.armShapes.has(id) && this.blockedAt(id, angle) && !this.blockedAt(id, cur)) return true;
     const p1 = this.floorPen(id, angle);
     if (p1 > 0.0015 && p1 > this.floorPen(id, cur) + 1e-5) return true;
@@ -573,6 +633,11 @@ export class Sim {
         rad: (t.od / 2) * MM,
         phi: 0,
         side: 1,
+        vel: 0,
+        c: 1,
+        // clamped–free beam: ω₁ = 1.875² √(EI / (λ L⁴)); silicone rings a little longer than latex
+        w0: 1.875 ** 2 * Math.sqrt((E * Iarea) / (lam * L ** 4)),
+        zeta: t.duro >= 45 ? 0.1 : 0.16,
         k: (E * Iarea) / (L * L),
         lam,
         silicone: t.duro >= 45,
@@ -588,35 +653,48 @@ export class Sim {
     const b = axle.clone().cross(dir).multiplyScalar(t.side).normalize();
     return { base, dir, axle, b, M };
   }
-  /** Points along a tube bent by `phi` (constant curvature), world. */
-  tubePoints(t: SimTube, phi = t.phi, n = 6, cm?: Matrix4) {
+  /**
+   * Points along a tube, world. A tube held at its root and pushed at a fraction `c` of its length bends like a
+   * cantilever with a point load: most of the bend is at the root, it eases off toward the push point, and the
+   * rest is straight (θ(s) = φ(2u − u²), u = s / cL). Nothing like a perfect arc.
+   */
+  tubePoints(t: SimTube, phi = t.phi, n = 8, cm?: Matrix4, c = t.c) {
     const { base, dir, b } = this.tubeFrame(t, cm);
-    const out: Vector3[] = [];
-    for (let i = 0; i <= n; i++) {
-      const sLen = (t.L * i) / n;
-      if (Math.abs(phi) < 1e-4) out.push(base.clone().addScaledVector(dir, sLen));
-      else {
-        const kap = phi / t.L;
-        out.push(base.clone().addScaledVector(dir, Math.sin(kap * sLen) / kap).addScaledVector(b, (1 - Math.cos(kap * sLen)) / kap));
+    const out: Vector3[] = [base.clone()];
+    const cl = Math.max(0.05, Math.min(1, c)) * t.L;
+    const theta = (sLen: number) => (sLen >= cl ? phi : phi * ((2 * sLen) / cl - (sLen * sLen) / (cl * cl)));
+    const SUB = 3;
+    const h = t.L / (n * SUB);
+    let x = 0, y = 0;
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < SUB; j++) {
+        const th = theta((i * SUB + j + 0.5) * h); // midpoint rule
+        x += Math.cos(th) * h;
+        y += Math.sin(th) * h;
       }
+      out.push(base.clone().addScaledVector(dir, x).addScaledVector(b, y));
     }
     return out;
   }
-  /** Bend each tube just enough to clear what it touches; it pushes back on that with its stiffness. */
+  /**
+   * Each tube bends just enough to clear what it touches and pushes back on that with its stiffness. Let go, it
+   * springs back like a real cantilever (its own natural frequency, stiffened by spinning) and wobbles out.
+   */
   private bendTubes(dt: number) {
     if (!this.tubes.length) return;
     const R = this.R;
     const groups = grp(ELEM, GROUND | ROBOT | ELEM);
     const cm = this.chassisMatrix();
-    const hitAt = (t: SimTube, phi: number, rb: RAPIER_NS.RigidBody | undefined) => {
-      const pts = this.tubePoints(t, phi, 4, cm);
-      for (let i = 0; i < 4; i++) {
+    const N = 6;
+    const hitAt = (t: SimTube, phi: number, rb: RAPIER_NS.RigidBody | undefined, c = t.c) => {
+      const pts = this.tubePoints(t, phi, N, cm, c);
+      for (let i = 0; i < N; i++) {
         const d = pts[i + 1].clone().sub(pts[i]);
         const len = d.length();
         if (len < 1e-6) continue;
         d.multiplyScalar(1 / len);
-        const h = this.world.castRay(new R.Ray(pts[i], d), len + (i === 3 ? t.rad : 0), true, undefined, groups, undefined, rb);
-        if (h) return h;
+        const h = this.world.castRay(new R.Ray(pts[i], d), len + (i === N - 1 ? t.rad : 0), true, undefined, groups, undefined, rb);
+        if (h) return { h, P: pts[i].clone().addScaledVector(d, h.timeOfImpact), s: (t.L * i) / N + h.timeOfImpact };
       }
       return null;
     };
@@ -626,45 +704,66 @@ export class Sim {
       const rb = (t.owner === this.chassisId ? this.chassis : this.moving.get(t.owner)?.rb) ?? undefined;
       const spin = mv && !mv.passive ? mv.speed : 0;
       // spinning: the tube trails (bends against the spin); still: it keeps the side it last bent to
-      if (Math.abs(spin) > 2 && mv) {
+      if (Math.abs(spin) > 2 && mv && Math.abs(t.phi) < 0.05) {
         const { dir, axle } = this.tubeFrame(t, cm);
         const J = mv.axis.clone().transformDirection(mv.world);
         const trail = J.cross(dir).multiplyScalar(-Math.sign(spin));
         t.side = Math.sign(axle.clone().cross(dir).dot(trail)) || 1;
       }
-      let need = 0;
-      let hit = hitAt(t, 0, rb);
-      if (hit) {
-        let lo = 0, hi = MAX;
-        if (t.phi > 0.05 && !hitAt(t, t.phi, rb)) hi = t.phi;
-        else lo = t.phi;
-        if (lo > 0 && hitAt(t, MAX, rb)) need = MAX;
-        else {
-          for (let it = 0; it < 5; it++) {
-            const mid = (lo + hi) / 2;
-            if (hitAt(t, mid, rb)) lo = mid;
-            else hi = mid;
+      // where the straight tube first meets something: it's pushed there, so it bends up to that point only
+      const first = hitAt(t, 0, rb, 1);
+      if (first) {
+        const cNew = Math.max(0.45, Math.min(1, (first.s + t.rad * 2) / t.L));
+        t.c = Math.abs(t.phi) > 0.05 ? t.c + (cNew - t.c) * Math.min(1, 20 * dt) : cNew; // slides, no popping
+      } else t.c += (1 - t.c) * Math.min(1, 6 * dt); // free: the whole length takes part again
+      // free motion: a damped spring back to straight, stiffened by spin (centrifugal tension)
+      const wn = Math.min(1.5 / dt, Math.sqrt(t.w0 * t.w0 + 1.2 * spin * spin) / t.c);
+      t.vel -= (wn * wn * t.phi + 2 * t.zeta * wn * t.vel) * dt;
+      let next = Math.max(-MAX, Math.min(MAX, t.phi + t.vel * dt));
+      let hit: ReturnType<typeof hitAt> = null;
+      if (hitAt(t, next, rb)) {
+        // it can't be inside anything: the nearest bend that clears it (bending further back first, the way the
+        // obstacle pushes a trailing tube); it rests against what it touches
+        const bisect = (inside: number, clear: number) => {
+          for (let it = 0; it < 6; it++) {
+            const mid = (inside + clear) / 2;
+            if (hitAt(t, mid, rb)) inside = mid;
+            else clear = mid;
           }
-          need = hi;
+          return { inside, clear };
+        };
+        let found: { inside: number; clear: number } | null = null;
+        for (const dirn of [1, -1]) {
+          let prev = next;
+          for (let p = next + dirn * 0.3; Math.abs(p) <= MAX + 1e-9; p += dirn * 0.3) {
+            if (!hitAt(t, p, rb)) {
+              found = bisect(prev, p);
+              break;
+            }
+            prev = p;
+          }
+          if (found) break;
         }
-        hit = hitAt(t, Math.max(0, need - 0.08), rb) ?? hit;
+        if (found) {
+          hit = hitAt(t, found.inside, rb);
+          next = found.clear;
+        } else next = t.phi;
+        t.vel = 0;
       }
-      // latex snaps back fast but not instantly (unless springing back would curl it into something)
-      let next = need >= t.phi ? need : Math.max(need, t.phi - 30 * dt);
-      if (next > need + 1e-3 && hitAt(t, next, rb)) next = need;
       t.phi = next;
-      if (!hit || t.phi < 0.02) continue;
-      // push back: bending stiffness + the stiffening from spinning (centrifugal tension)
-      const pts = this.tubePoints(t, t.phi, 4, cm);
-      const tip = pts[4];
+      if (!hit || Math.abs(t.phi) < 0.02) continue;
+      // push back at the contact: a cantilever loaded at cL needs F = 2EIφ / (cL)²
       const { b, base } = this.tubeFrame(t, cm);
-      const rMid = mv ? base.clone().add(tip).multiplyScalar(0.5).sub(mv.pivot.clone().applyMatrix4(mv.world)).length() : 0;
-      const F = (t.k + t.lam * t.L * spin * spin * rMid) * Math.min(t.phi, 1.6);
-      const J = b.clone().multiplyScalar(-F * dt); // what the tube does to the obstacle
-      const el = this.elementOf.get(hit.collider.handle);
-      if (el) el.body.applyImpulseAtPoint({ x: J.x, y: J.y, z: J.z }, { x: tip.x, y: tip.y, z: tip.z }, true);
+      const P = hit.P;
+      const bend = Math.abs(t.phi);
+      const rMid = mv ? base.clone().add(P).multiplyScalar(0.5).sub(mv.pivot.clone().applyMatrix4(mv.world)).length() : 0;
+      const cc = Math.max(0.5, t.c);
+      const F = ((2 * t.k) / (cc * cc)) * Math.min(bend, 1.2) + t.lam * t.L * spin * spin * rMid * Math.min(bend, 1.6);
+      const J = b.clone().multiplyScalar(-F * dt * Math.sign(t.phi)); // what the tube does to the obstacle
+      const el = this.elementOf.get(hit.h.collider.handle);
+      if (el) el.body.applyImpulseAtPoint({ x: J.x, y: J.y, z: J.z }, { x: P.x, y: P.y, z: P.z }, true);
       // the obstacle pushes the tube (and whatever free pivot carries it) the other way
-      if (hit.collider.parent() !== rb) this.pushPivots(t.body, tip, J.clone().negate());
+      if (hit.h.collider.parent() !== rb) this.pushPivots(t.body, P, J.clone().negate());
     }
   }
 
@@ -747,7 +846,11 @@ export class Sim {
       }
     }
     p = p!;
-    const body = this.world.createRigidBody(this.R.RigidBodyDesc.dynamic().setTranslation(p.x, p.y, p.z).setCcdEnabled(true).setLinearDamping(0.05).setAngularDamping(0.35));
+    // soft CCD: a fast arm / roller sweeping into a ball still meets it (no tunnelling through thin plates);
+    // dominance −1: a 25–45 g ball can never shove the robot (a wedged ball used to fling the chassis)
+    const body = this.world.createRigidBody(
+      this.R.RigidBodyDesc.dynamic().setTranslation(p.x, p.y, p.z).setCcdEnabled(true).setSoftCcdPrediction(0.03).setDominanceGroup(-1).setLinearDamping(0.05).setAngularDamping(0.35),
+    );
     // squishy foam balls: the collider is a little smaller than the ball you see
     const col = this.world.createCollider(
       this.R.ColliderDesc.ball(spec.r * 0.95).setMass(spec.m).setFriction(0.8).setRestitution(0.35).setCollisionGroups(grp(ELEM, GROUND | ROBOT | ELEM)),
@@ -779,7 +882,11 @@ export class Sim {
       m.angle = 0;
       m.omega = 0;
     }
-    for (const t of this.tubes) t.phi = 0;
+    for (const t of this.tubes) {
+      t.phi = 0;
+      t.vel = 0;
+      t.c = 1;
+    }
     this.updateKinematics(0);
     this.syncWorld();
   }
@@ -946,8 +1053,15 @@ export class Sim {
       if (a.role !== 'arm') continue;
       const bodies = [...this.moving.values()].filter((m) => m.rig.drive?.actuator === a.id && m.speed !== 0);
       if (!bodies.length) continue;
-      if (bodies.some((m) => this.wouldHit(m.rig.id, m.angle + m.speed * dt, m.angle))) {
-        for (const m of bodies) m.speed = 0;
+      // the arm moves up to where it meets the stop (not a whole step short of it)
+      let f = 1;
+      for (const m of bodies) {
+        const to = m.angle + m.speed * dt;
+        const got = this.sweep(m.rig.id, to, m.angle);
+        if (got !== to) f = Math.min(f, (got - m.angle) / (to - m.angle));
+      }
+      if (f < 1) {
+        for (const m of bodies) m.speed *= Math.max(0, f);
         this.stopped[a.id] = true;
       }
     }
@@ -972,8 +1086,17 @@ export class Sim {
       m.omega += (tau / I) * dt + (this.extImpulse.get(id) ?? 0) / I;
       m.omega *= Math.exp(-3 * dt); // bearing friction + air
       m.omega = Math.max(-25, Math.min(25, m.omega));
-      if (Math.abs(m.omega) > 1e-6 && this.wouldHit(id, m.angle + m.omega * dt, m.angle)) m.omega = 0;
       m.speed = m.omega;
+      if (Math.abs(m.omega) > 1e-6) {
+        const to = m.angle + m.omega * dt;
+        const got = this.sweep(id, to, m.angle);
+        if (got !== to) {
+          // lands on its stopper / the floor: it comes to rest there (a little bounce, not a dead stop mid-air)
+          m.speed = (got - m.angle) / dt;
+          m.omega = -m.omega * 0.15;
+          if (Math.abs(m.omega) < 0.3) m.omega = 0;
+        }
+      }
     }
     this.extImpulse.clear();
 
@@ -986,8 +1109,11 @@ export class Sim {
     // 4. mechanisms + physics: kinematic targets use where the chassis will be after this step (else the
     // mechanisms trail the chassis by a step and visibly slide back and forth as it speeds up / slows down)
     this.updateKinematics(dt, this.predictedChassis(dt));
+    const lvPre = this.chassis.linvel(), avPre = this.chassis.angvel();
     this.world.step();
     this.t += dt;
+    this.calmChassis(lvPre, avPre);
+    this.calmElements(dt);
     this.syncWorld();
     // 5. tubing bends round what it meets (60 Hz is plenty)
     if (this.tubes.length) this.bendTubes(dt);
@@ -1004,6 +1130,85 @@ export class Sim {
     }
     const cp = this.chassis.translation();
     if (cp.y < -1 || Math.abs(cp.x) > HALF + 1 || Math.abs(cp.z) > HALF + 1) this.resetRobot();
+  }
+
+  /**
+   * No sudden flings: a contact can stop or slow the robot (a wall), but no motor or bump gains it more than ~3 g of
+   * speed or ~180 rad/s² of spin in one step. Anything beyond that is the solver pushing out a deep overlap.
+   */
+  private calmChassis(lv0: { x: number; y: number; z: number }, av0: { x: number; y: number; z: number }) {
+    const MAX_DV = 0.25, MAX_DW = 1.5;
+    const lv = this.chassis.linvel(), av = this.chassis.angvel();
+    const s0 = Math.hypot(lv0.x, lv0.y, lv0.z), s1 = Math.hypot(lv.x, lv.y, lv.z);
+    if (s1 > s0 + MAX_DV) {
+      const k = (s0 + MAX_DV) / s1;
+      this.chassis.setLinvel({ x: lv.x * k, y: lv.y * k, z: lv.z * k }, true);
+      this.flings++;
+    }
+    const w0 = Math.hypot(av0.x, av0.y, av0.z), w1 = Math.hypot(av.x, av.y, av.z);
+    if (w1 > w0 + MAX_DW) {
+      const k = (w0 + MAX_DW) / w1;
+      this.chassis.setAngvel({ x: av.x * k, y: av.y * k, z: av.z * k }, true);
+      this.flings++;
+    }
+  }
+  /** Fastest surface the robot can hit a ball with right now (m/s): rollers, tubing, arm tips, the chassis. */
+  private surfaceSpeed() {
+    const lv = this.chassis.linvel(), av = this.chassis.angvel();
+    let v = Math.hypot(lv.x, lv.y, lv.z) + Math.hypot(av.x, av.y, av.z) * this.reach;
+    let fast = 0;
+    for (const r of this.rollers) fast = Math.max(fast, Math.abs(this.moving.get(r.body)?.speed ?? 0) * r.R);
+    for (const t of this.tubes) {
+      const m = this.moving.get(t.body) ?? this.moving.get(t.owner);
+      if (!m) continue;
+      const d = t.base.clone().sub(m.pivot);
+      fast = Math.max(fast, Math.abs(m.speed) * (d.addScaledVector(m.axis, -d.dot(m.axis)).length() + t.L));
+    }
+    for (const m of this.moving.values()) {
+      const r = this.armReach.get(m.rig.id) ?? 0;
+      fast = Math.max(fast, Math.abs(m.speed) * r);
+    }
+    v += fast;
+    return v;
+  }
+  /**
+   * Game elements: foam balls roll to a stop on the tiles (rolling resistance), and can't leave a contact faster than
+   * whatever hit them (no balls shot across the field by an overlap the solver pushed apart).
+   */
+  private calmElements(dt: number) {
+    if (!this.elements.length) return;
+    const cap = 1.1 * this.surfaceSpeed() + 1.5; // m/s: a ball can be flicked a bit faster than the surface, not wildly so
+    const ROLL = 0.6; // m/s²: Crr ≈ 0.06, foam on EVA foam tiles
+    for (const e of this.elements) {
+      const lv = e.body.linvel(), av = e.body.angvel();
+      const prev = this.elPrevV.get(e.id) ?? 0;
+      // a ball caught in a gap (a spinning intake against the frame) gets kicked a new way every step: its average
+      // velocity stays small while its speed is high. Real foam just squishes there, so it calms down
+      const ema = this.elEma.get(e.id) ?? this.elEma.set(e.id, new Vector3()).get(e.id)!;
+      ema.multiplyScalar(0.75).add(new Vector3(lv.x, lv.y, lv.z).multiplyScalar(0.25));
+      let s = Math.hypot(lv.x, lv.y, lv.z);
+      let limit = Math.min(cap, prev + 1.5); // one step adds at most ~180 m/s² (a real hit is spread over a few ms)
+      if (s > 1.5 && s > 2.5 * ema.length() + 0.3) limit = Math.min(limit, Math.max(1, 1.5 * ema.length()));
+      const kc = s > limit ? limit / s : 1; // speed cap (all directions)
+      if (kc < 1) this.flings++;
+      const p = e.body.translation();
+      let kh = kc, kw = 1, wy = 1;
+      if (p.y < e.r * 1.05) {
+        // on the floor: rolling resistance slows the roll; a ball spinning on the spot stops quickly
+        const h = Math.hypot(lv.x, lv.z) * kc;
+        const kr = h > 1e-4 ? Math.max(0, 1 - (ROLL * dt) / h) : 0;
+        kh *= kr;
+        kw = kr;
+        wy = Math.exp(-6 * dt);
+      }
+      const wcap = (limit / e.r) * 1.2;
+      const w = Math.hypot(av.x, av.y, av.z) * kw;
+      if (w > wcap) kw *= wcap / w;
+      if (kh !== 1 || kc !== 1) e.body.setLinvel({ x: lv.x * kh, y: lv.y * kc, z: lv.z * kh }, true);
+      if (kw !== 1 || wy !== 1) e.body.setAngvel({ x: av.x * kw, y: av.y * kw * wy, z: av.z * kw }, true);
+      s = Math.min(s, limit);
+      this.elPrevV.set(e.id, s);
+    }
   }
 
   private traction(power: Record<number, number>, dt: number) {
@@ -1131,6 +1336,20 @@ export class Sim {
     }
   }
 
+  /** Game elements inside the robot's outline right now (held / being transferred), by kind. */
+  held() {
+    const inv = this.chassisMatrix().invert();
+    const out = { pollen: 0, nectar: 0 };
+    const q = new Vector3();
+    for (const e of this.elements) {
+      const p = e.body.translation();
+      q.set(p.x, p.y, p.z).applyMatrix4(inv);
+      // its centre inside the outline, and off the floor (a ball the robot drives over isn't held)
+      if (this.robotBox.containsPoint(q) && p.y > e.r * 1.25) out[e.kind === 'pollen' ? 'pollen' : 'nectar']++;
+    }
+    return out;
+  }
+
   telemetry(): Telemetry {
     const lv = this.chassis.linvel();
     const r = this.chassis.rotation();
@@ -1151,7 +1370,7 @@ export class Sim {
       const table = m.rig.parts.some((p) => p.part.splitOf?.piece === 'ring');
       if (a.role === 'arm' && (table || !this.turretAct.has(a.id))) angles[a.id] = ((table ? m.angle : m.angle / (d.ratio || 1)) * 180) / Math.PI;
     }
-    return { speed: Math.hypot(lv.x, lv.z), heading: (Math.atan2(f.x, f.z) * 180) / Math.PI, motors: this.motorPower, angles, pivots, tipped: up.y < 0.5, stopped: { ...this.stopped } };
+    return { speed: Math.hypot(lv.x, lv.z), heading: (Math.atan2(f.x, f.z) * 180) / Math.PI, motors: this.motorPower, angles, pivots, tipped: up.y < 0.5, held: this.held(), stopped: { ...this.stopped } };
   }
 
   dispose() {
@@ -1219,10 +1438,22 @@ function trimeshDesc(R: R, part: CatalogPart, inst: { position: [number, number,
     verts[i * 3 + 1] = v.y;
     verts[i * 3 + 2] = v.z;
   }
+  // outward winding (signed volume > 0) so the mesh's pseudo-normals point out: a ball that slips into a part
+  // gets pushed back out the side it came in, and rolling over a flat face made of many triangles doesn't bump
+  let vol = 0;
+  for (let i = 0; i + 8 < verts.length; i += 9) {
+    const [ax, ay, az, bx, by, bz, cx, cy, cz] = verts.subarray(i, i + 9);
+    vol += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+  }
+  const flip = vol < 0; // verts are already in world space, so a mirrored instance is accounted for
   const idx = new Uint32Array(nv);
-  for (let i = 0; i < nv; i++) idx[i] = i;
+  for (let i = 0; i < nv; i += 3) {
+    idx[i] = i;
+    idx[i + 1] = flip ? i + 2 : i + 1;
+    idx[i + 2] = flip ? i + 1 : i + 2;
+  }
   try {
-    return R.ColliderDesc.trimesh(verts, idx);
+    return R.ColliderDesc.trimesh(verts, idx, R.TriMeshFlags.FIX_INTERNAL_EDGES | R.TriMeshFlags.DELETE_BAD_TOPOLOGY_TRIANGLES) ?? R.ColliderDesc.trimesh(verts, idx);
   } catch {
     return null;
   }
