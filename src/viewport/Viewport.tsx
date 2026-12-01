@@ -218,7 +218,9 @@ function ChainLayer() {
   const instances = useCadStore((s) => s.instances);
   const catalog = useCadStore((s) => s.catalog);
   const selection = useCadStore((s) => s.selection);
-  const chains = useMemo(() => (instances.some((i) => isChainSku(i.sku)) ? resolveChains(instances, catalog) : []), [instances, catalog]);
+  // (re-resolved when real meshes arrive: the chain runs on each sprocket's teeth, found from its mesh)
+  const visualVersion = useCadStore((s) => s.visualVersion);
+  const chains = useMemo(() => (instances.some((i) => isChainSku(i.sku)) ? resolveChains(instances, catalog) : []), [instances, catalog, visualVersion]);
   const sel = new Set(selection);
   return (
     <>

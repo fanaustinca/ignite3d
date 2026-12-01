@@ -6,6 +6,8 @@ import { fetchGlbVisual, peekVisual, rigVisual, visualTriangles, type PartVisual
 import { ensureAllSnaps } from './visuals';
 import { findCollisions, type Collision } from '../lib/analysis/collide';
 import { analyzeStructure, type StrengthReport } from '../lib/analysis/strength';
+import { setToothPlaneSource, toothPlaneFromMesh } from '../lib/chain';
+import { spinCentreLocal } from '../lib/drive/partInfo';
 
 export interface CheckState {
   open: boolean;
@@ -65,6 +67,13 @@ export const useCheckStore = create<CheckState>()((set) => ({
 
 const tris = new WeakMap<PartVisual, Float32Array>();
 /** Best mesh available right now: the real goBILDA mesh when loaded, else the procedural model. */
+// chains run on the sprocket's teeth, found from its mesh (real meshes only: the procedural stand-in is symmetric)
+setToothPlaneSource((part, axis) => {
+  const v = peekVisual(part.sku);
+  if (!v || v.source === 'procedural') return null;
+  return toothPlaneFromMesh(meshOf(part).triangles, axis, spinCentreLocal(part, axis));
+});
+
 export function meshOf(part: CatalogPart) {
   const v = rigVisual(part);
   let t = tris.get(v);

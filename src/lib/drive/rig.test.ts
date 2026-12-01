@@ -1180,3 +1180,50 @@ describe.skipIf(!real)('Live Test: no flinging', () => {
     sim.dispose();
   });
 });
+
+describe.skipIf(!real)('Live Test servos', () => {
+  // a goBILDA Compact ServoBlock (hub-shaft) holding a 2000 Series Dual Mode servo, a 72 mm gecko wheel on its hub
+  const servoBlock = (): PlacedInstance[] => {
+    const I = (instanceId: string, sku: string, position: number[], q: number[]): PlacedInstance => ({ instanceId, sku, position: position as [number, number, number], quaternion: q as [number, number, number, number], hidden: false, ghosted: false });
+    return [
+      I('BLOCK', '3217-0001-2501', [0, 0, 0], [0, 0, 0, 1]),
+      I('SERVO', '2000-0025-0003', [0, 14, -12], [0, -0.7071068, 0, 0.7071068]),
+      I('WHEEL', '3613-0014-0072', [0, 35, -12], [-0.5, -0.5, 0.5, 0.5]),
+    ];
+  };
+  it('a ServoBlock is the servo’s mount, not its output: the wheel on the hub spins, the block stays put', () => {
+    const rig = buildRig(servoBlock(), cat);
+    const s = rig.actuators.find((a) => a.instanceId === 'SERVO')!;
+    const bodyOf = (id: string) => rig.bodies.find((b) => b.parts.some((p) => p.instanceId === id))!;
+    expect(bodyOf('BLOCK').id, 'block rides with the servo housing').toBe(bodyOf('SERVO').id);
+    expect(bodyOf('WHEEL').id).not.toBe(bodyOf('BLOCK').id);
+    expect(bodyOf('WHEEL').drive?.actuator).toBe(s.id);
+    // a Dual Mode servo turning a roller: continuous rotation by default
+    expect(s.continuous).toBe(true);
+    expect(s.role).toBe('spinner');
+    expect(s.label).toMatch(/Servo roller/);
+  });
+  it('a servo set to Position turns to the angle you dial, at its own speed; set to CR it spins', async () => {
+    const list = servoBlock();
+    const pos = buildRig(list, cat, { servoModes: { SERVO: 'position' } });
+    const s = pos.actuators.find((a) => a.instanceId === 'SERVO')!;
+    expect(s.continuous).toBe(false);
+    expect(s.role).toBe('arm');
+    expect(s.rangeDeg).toBe(300);
+    const R = await loadRapier();
+    const sim = new Sim(R, pos, cat, () => null);
+    const at = () => sim.telemetry().angles[s.id];
+    for (let i = 0; i < 12; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {}, target: { [s.id]: 90 } }, 1 / 120);
+    const early = Math.abs(at());
+    expect(early, 'still on its way (600°/s)').toBeLessThan(80);
+    for (let i = 0; i < 120; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {}, target: { [s.id]: 90 } }, 1 / 120);
+    expect(Math.abs(at())).toBeCloseTo(90, 0);
+    // past its range it stops at the end (±150°)
+    for (let i = 0; i < 240; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {}, target: { [s.id]: 400 } }, 1 / 120);
+    expect(Math.abs(at())).toBeCloseTo(150, 0);
+    sim.dispose();
+    const cr = buildRig(list, cat, { servoModes: { SERVO: 'cr' } }).actuators.find((a) => a.instanceId === 'SERVO')!;
+    expect(cr.continuous).toBe(true);
+    expect(cr.role).toBe('spinner');
+  });
+});

@@ -29,7 +29,10 @@ const NOT_A_BEARING = /bearing supported|mount for/i;
 export const isBearing = (p: CatalogPart) => /^16\d\d-/.test(p.sku) || (/bearing|pillow/i.test(p.name) && !NOT_A_BEARING.test(p.name));
 export const isMotor = (p: CatalogPart) => p.category === 'Motors & Servos' && /motor/i.test(p.name) && !/mount|bracket|horn|arm|clamp|cable|encoder only/i.test(p.name);
 export const isServo = (p: CatalogPart) => p.category === 'Motors & Servos' && /servo\b/i.test(p.name) && !/plate|frame|bracket|arm|hub|shaft|horn|spline|block|mount|extension|cable|programmer|tester/i.test(p.name);
-const isSpline = (p: CatalogPart) => /spline/i.test(p.name);
+/** goBILDA ServoBlocks hold the servo (and carry its output on bearings): part of the frame, not the output */
+export const isServoBlock = (p: CatalogPart) => /servo\s*block/i.test(p.name);
+// "…For Standard Size H25T Spline Servo" names the servo a block / plate fits, not a spline part
+const isSpline = (p: CatalogPart) => /spline/i.test(p.name) && !isServoBlock(p) && !/for .*spline servo/i.test(p.name);
 const isSlide = (p: CatalogPart) => /viper|linear slide|slide kit|slide rail|drawer slide/i.test(p.name);
 
 /** Free speed (RPM at 12 V) and stall torque (N·m) of a goBILDA-style planetary motor, from its name. */
@@ -135,6 +138,8 @@ export interface Actuator {
   stallNm: number;
   rangeDeg?: number;
   degPerS?: number;
+  /** servo set to (or guessed as) continuous rotation: turns at a set speed, no end stops */
+  continuous?: boolean;
 }
 export interface Coupling {
   a: number;
@@ -161,7 +166,11 @@ export interface Rig {
 }
 
 export type RoleOverride = 'spinner' | 'arm' | 'drive';
+/** A servo runs as continuous rotation (speed / direction) or as a normal position servo (an angle). */
+export type ServoMode = 'cr' | 'position';
 export interface RigOptions {
+  /** Per servo instance id: continuous rotation or position (beats the guess from its name). */
+  servoModes?: Record<string, ServoMode>;
   /** Per motor / servo instance id: what the user says it is (beats the guess). */
   roles?: Record<string, RoleOverride>;
   /** Keep assemblies that don't touch the robot (tests build mechanisms in the air next to a drivetrain). */
@@ -489,15 +498,38 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       // servo: the spline part (horn / hub / spline shaft) touching it marks the output axis
       const near = n.box.clone().expandByScalar(3);
       const sp = nodes.findIndex((o, oi) => oi !== ni && isSpline(o.rp.part) && o.box.intersectsBox(near));
-      if (sp < 0) continue;
-      const o = nodes[sp];
-      const axL = spinAxisLocal(o.rp.part);
-      const d = axL.clone().applyQuaternion(o.q).normalize();
-      const c = spinCentreLocal(o.rp.part, axL).applyMatrix4(o.m);
-      // point the axis away from the servo body
-      if (n.box.getCenter(new Vector3()).sub(c).dot(d) > 0) d.negate();
-      rigid.union(out, sp);
-      revolute.push({ a: ni, b: out, o: c, d });
+      if (sp >= 0) {
+        const o = nodes[sp];
+        const axL = spinAxisLocal(o.rp.part);
+        const d = axL.clone().applyQuaternion(o.q).normalize();
+        const c = spinCentreLocal(o.rp.part, axL).applyMatrix4(o.m);
+        // point the axis away from the servo body
+        if (n.box.getCenter(new Vector3()).sub(c).dot(d) > 0) d.negate();
+        rigid.union(out, sp, 'servo-out');
+        revolute.push({ a: ni, b: out, o: c, d });
+        continue;
+      }
+      // no separate spline part: the servo's own spline (local origin, +Y). A ServoBlock round the servo is its mount
+      // (bolted to the frame); what sits on the spline axis just past the servo (the block's hub-shaft, a wheel or hub
+      // on it) is the output
+      const c = new Vector3().applyMatrix4(n.m);
+      const d = new Vector3(0, 1, 0).applyQuaternion(n.q).normalize();
+      nodes.forEach((o, oi) => {
+        if (oi !== ni && !hw[oi] && isServoBlock(o.rp.part) && o.box.intersectsBox(near)) rigid.union(ni, oi, 'servo block');
+      });
+      let any = false;
+      nodes.forEach((o, oi) => {
+        if (oi === ni || hw[oi] || isServoBlock(o.rp.part) || isServo(o.rp.part) || isMotor(o.rp.part) || bearingLike(oi)) return;
+        if (o.box.distanceToPoint(c) > 60) return;
+        const on = o.snaps.some((t) => t.snap.type !== 'm4_hole' && !t.snap.male && Math.abs(t.normal.dot(d)) > 0.995 && distToLine(t.pos, c, d) < 1 && (() => {
+          const a = t.pos.clone().sub(c).dot(d);
+          return a > -1 && a < 45;
+        })());
+        if (!on) return;
+        rigid.union(out, oi, 'servo-out');
+        any = true;
+      });
+      if (any) revolute.push({ a: ni, b: out, o: c, d });
     }
   }
 
@@ -666,13 +698,33 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   bfs();
   // loose bodies that hold a joint (an unbolted motor, a bearing block): weld them on and keep walking from them
   let welded = 0;
+  // ...to whatever placed body they touch most (a servo assembly against a swinging intake frame rides on that frame),
+  // else the chassis
+  const nodesOfBody = new Map<number, number[]>();
+  for (let i = 0; i < N; i++) {
+    if (hw[i]) continue;
+    const b = bodyOfNode(i);
+    if (b !== undefined) (nodesOfBody.get(b) ?? nodesOfBody.set(b, []).get(b)!).push(i);
+  }
+  const holderOf = (b: number) => {
+    const mine = (nodesOfBody.get(b) ?? []).map((i) => nodes[i].box.clone().expandByScalar(0.8));
+    let best = chassis, most = 0;
+    for (const [o, list] of nodesOfBody) {
+      if (o === b || !seen.has(o)) continue;
+      let n = 0;
+      for (const i of list) for (const bx of mine) if (bx.intersectsBox(nodes[i].box)) n++;
+      // the chassis wins ties: only a clearly better contact moves it onto a mechanism
+      if (n > most || (n === most && o === chassis)) (best = o), (most = n);
+    }
+    return best;
+  };
   // a bearing (or pillow block) on its own is the fixed side of its joint: weld those first
   const bearingOnly = (b: number) => bodies[b].parts.length > 0 && bodies[b].parts.every((p) => isBearing(p.part) || isHardware(p.part));
   // (a turret's base is the fixed side of its turntable / pinion joints)
   const fixedFirst = (b: number) => Number(bearingOnly(b)) + Number(bodies[b].parts.some((p) => p.part.splitOf?.piece === 'base'));
   for (const e of [...edges].sort((x, y) => fixedFirst(y.a) + fixedFirst(y.b) - fixedFirst(x.a) - fixedFirst(x.b))) {
     if (!seen.has(e.a) && seen.has(e.b) === false && fixedFirst(e.b) > fixedFirst(e.a) && bodies[e.b].parts.length) {
-      bodies[e.b].parent = chassis;
+      bodies[e.b].parent = holderOf(e.b);
       seen.add(e.b);
       welded++;
       queue.push(e.b);
@@ -680,7 +732,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       continue;
     }
     if (seen.has(e.a) || !bodies[e.a].parts.length) continue;
-    bodies[e.a].parent = chassis;
+    bodies[e.a].parent = holderOf(e.a);
     seen.add(e.a);
     welded++;
     queue.push(e.a);
@@ -689,7 +741,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   // bodies not reachable through joints: weld to the chassis
   for (const b of bodies) {
     if (seen.has(b.id) || !b.parts.length) continue;
-    b.parent = chassis;
+    b.parent = holderOf(b.id);
     welded++;
   }
   // a motor's housing never hangs off its own output (a motor held only by its shaft): it sits on what holds that
@@ -1019,11 +1071,18 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       continue;
     }
     const o = opts.roles?.[a.instanceId];
+    const round = driven.every((b) => b.round);
+    if (a.kind === 'servo') {
+      // continuous rotation: set by the user, or guessed (a goBILDA 2000 Series "Dual Mode" / CR servo turning only
+      // rollers); a normal servo turns to an angle within its range
+      const mode = opts.servoModes?.[a.instanceId];
+      a.continuous = mode ? mode === 'cr' : /continuous|\bCR\b/i.test(a.name) || (/dual mode/i.test(a.name) && driven.some((b) => b.rollers.length) && round);
+      if (a.continuous) a.rangeDeg = undefined;
+    }
     if (o && o !== 'drive') a.role = o;
     else if (driven.some((b) => b.wheels.length)) a.role = 'drive';
     else if (driven.some(turretRing)) a.role = 'arm';
-    // a continuous-rotation servo (goBILDA 2000 Series "Dual Mode", CR servos) turning only rollers spins them too
-    else if ((a.kind === 'motor' || (driven.some((b) => b.rollers.length) && /dual mode|continuous|\bCR\b/i.test(a.name))) && driven.every((b) => b.round)) a.role = 'spinner';
+    else if ((a.kind === 'motor' || a.continuous) && round) a.role = 'spinner';
     else a.role = 'arm';
   }
   const motors = actuators.filter((a) => a.role === 'drive');
@@ -1031,7 +1090,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   const robotBox = new Box3();
   for (const n of nodes) robotBox.union(n.box);
   const centre = robotBox.getCenter(new Vector3());
-  let nSpin = 0, nArm = 0, nIdle = 0, nTurret = 0;
+  let nSpin = 0, nArm = 0, nIdle = 0, nTurret = 0, nServo = 0;
   for (const a of actuators) {
     const short = a.kind === 'servo' ? 'Servo' : 'Motor';
     if (a.role === 'drive') {
@@ -1043,9 +1102,11 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     } else if (a.role === 'spinner') {
       // the lowest set of rollers picks up from the floor (intake); rollers higher up move elements on (transfer)
       const lowest = (id: number) => Math.min(...allDriven(id).flatMap((b) => b.rollers.map((r) => r.centre.y)));
-      const rollerSpinners = actuators.filter((x) => x.role === 'spinner' && allDriven(x.id).some((b) => b.rollers.length)).sort((x, y) => lowest(x.id) - lowest(y.id));
+      // motors name the intake / transfers; a CR servo spinning a roller is its own control
+      const rollerSpinners = actuators.filter((x) => x.role === 'spinner' && x.kind === 'motor' && allDriven(x.id).some((b) => b.rollers.length)).sort((x, y) => lowest(x.id) - lowest(y.id));
       const k = rollerSpinners.indexOf(a);
-      if (k === 0) a.label = 'Intake';
+      if (a.kind === 'servo') a.label = `Servo roller ${++nServo}`;
+      else if (k === 0) a.label = 'Intake';
       else if (k > 0) a.label = rollerSpinners.length > 2 ? `Transfer ${k}` : 'Transfer';
       else a.label = `Spinner ${++nSpin}`;
     } else if (a.role === 'arm' && allDriven(a.id).some(turretRing)) a.label = ++nTurret > 1 ? `Turret ${nTurret}` : 'Turret';

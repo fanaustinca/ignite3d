@@ -13,7 +13,8 @@ import { Box3, Matrix4, Quaternion, Vector3 } from 'three';
 import type { CatalogPart } from '../types/cad';
 import { instanceMatrix, q4, v3 } from '../lib/snap';
 import { isHardware, isMotor, wheelInfo, type Rig, type RigBody } from '../lib/drive/rig';
-import { toothInfo } from '../lib/drive/partInfo';
+import { spinAxisLocal, spinCentreLocal, toothInfo } from '../lib/drive/partInfo';
+import { solidBoxes } from './solid';
 import { GAME_ELEMENTS } from '../lib/gameElements';
 import { holderDims, type TubingSpec } from '../lib/tubing';
 
@@ -127,6 +128,8 @@ export interface Commands {
   turn: number;
   /** Per actuator: motor power [-1, 1] (spinners, arms) or servo velocity [-1, 1]. */
   act: Record<number, number>;
+  /** Per position servo: the angle to turn to (deg at the spline, 0 = as built). Overrides `act` for it. */
+  target?: Record<number, number>;
 }
 
 export interface Telemetry {
@@ -200,6 +203,10 @@ export class Sim {
   /** per moving body: farthest point of its parts from the pivot (m) */
   private armReach = new Map<number, number>();
   private elementOf = new Map<number, SimElement>();
+  private floorBallsAt = -1;
+  private floorBalls: { c: { x: number; y: number; z: number }; r: number }[] = [];
+  private ptsSphere = new Map<number, { c: Vector3; r: number }>();
+  private robotHandles: Set<number> | null = null;
 
   constructor(R: R, rig: Rig, _catalog: Record<string, CatalogPart>, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
     this.R = R;
@@ -308,7 +315,6 @@ export class Sim {
         }
         // game elements touch the real shape (a stopper, a U-channel, a funnel): triangle mesh; the floor only
         // needs the convex hull (and only the chassis can touch the floor)
-        const tm = trimeshDesc(R, p.part, p.inst, meshOf);
         const hull = hullDesc(R, p.part, p.inst, meshOf);
         // a round part (gear, wheel, hub, shaft) turning on its own axis
         const pcen = partBox(p.part, p.inst).getCenter(new Vector3());
@@ -316,13 +322,17 @@ export class Sim {
         // bare metal spinning on its axis slips on a foam ball (soft rollers grip through their own model): with
         // full friction a 1000 rpm hub or sprocket kicks balls across the field
         const fr = roundOnAxis && owner !== chassis.id ? 0.15 : 0.6;
-        if (tm) {
-          tm.setFriction(fr).setFrictionCombineRule(R.CoefficientCombineRule.Min).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, ELEM));
-          this.world.createCollider(tm, target);
-          if (owner === chassis.id && hull) this.world.createCollider(hull.setFriction(0.6).setRestitution(0.05).setRestitutionCombineRule(R.CoefficientCombineRule.Min).setDensity(0).setCollisionGroups(grp(ROBOT, GROUND)), target);
-        } else if (hull) {
-          hull.setFriction(0.6).setRestitution(0.05).setRestitutionCombineRule(R.CoefficientCombineRule.Min).setDensity(0).setCollisionGroups(grp(ROBOT, owner === chassis.id ? GROUND | ELEM : ELEM));
-          this.world.createCollider(hull, target);
+        // game elements meet solid shapes: a smooth cylinder for a round part spinning on its axis (no corners to
+        // kick balls), else the part's mesh as a few solid boxes (no hollow shell to sink into, far cheaper than
+        // triangles). The floor only needs the chassis' convex hulls.
+        const elemCols = roundOnAxis && owner !== chassis.id ? roundCollider(R, p.part, p.inst) : boxColliders(R, p.part, p.inst, meshOf);
+        for (const d of elemCols ?? (hull ? [hull] : [])) {
+          d.setFriction(fr).setFrictionCombineRule(R.CoefficientCombineRule.Min).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, ELEM));
+          this.world.createCollider(d, target);
+        }
+        if (owner === chassis.id) {
+          const g = hullDesc(R, p.part, p.inst, meshOf);
+          if (g) this.world.createCollider(g.setFriction(0.6).setRestitution(0.05).setRestitutionCombineRule(R.CoefficientCombineRule.Min).setDensity(0).setCollisionGroups(grp(ROBOT, GROUND)), target);
         }
         const st = stopShape(R, p.part, p.inst, meshOf, owner);
         if (st) {
@@ -511,9 +521,22 @@ export class Sim {
   private ballPen(id: number, angle: number) {
     const pts = this.floorPts.get(id);
     if (!pts?.length || !this.elements.length) return 0;
-    const balls = this.elements.filter((e) => e.body.translation().y < e.r * 1.2).map((e) => ({ c: e.body.translation(), r: e.r }));
-    if (!balls.length) return 0;
+    // balls on the floor (once per step), and only those within reach of this body's points
+    if (this.floorBallsAt !== this.t) {
+      this.floorBallsAt = this.t;
+      this.floorBalls = this.elements.filter((e) => e.body.translation().y < e.r * 1.2).map((e) => ({ c: e.body.translation(), r: e.r }));
+    }
+    if (!this.floorBalls.length) return 0;
+    let sph = this.ptsSphere.get(id);
+    if (!sph) {
+      const c = pts.reduce((a, p) => a.add(p), new Vector3()).multiplyScalar(1 / pts.length);
+      sph = { c, r: Math.max(...pts.map((p) => p.distanceTo(c))) };
+      this.ptsSphere.set(id, sph);
+    }
     const W = this.chassisMatrix().multiply(this.relPose(id, angle));
+    const sc = sph.c.clone().applyMatrix4(W);
+    const balls = this.floorBalls.filter((b) => Math.hypot(b.c.x - sc.x, b.c.y - sc.y, b.c.z - sc.z) < sph!.r + b.r);
+    if (!balls.length) return 0;
     const q = new Vector3();
     let pen = 0;
     for (const p of pts) {
@@ -601,6 +624,8 @@ export class Sim {
           let imp = 0;
           for (let i = 0; i < man.numContacts(); i++) imp += man.contactImpulse(i);
           if (!(imp > 0) || !man.numSolverContacts()) return;
+          // a 25–45 g ball can hand over about its own momentum, not the impulse the solver used to un-squeeze it
+          imp = Math.min(imp, e.m * 3);
           const nn = man.normal();
           const J = new Vector3(nn.x, nn.y, nn.z).multiplyScalar(flipped ? -imp : imp); // ball -> robot
           const p = man.solverContactPoint(0);
@@ -685,7 +710,7 @@ export class Sim {
     const R = this.R;
     const groups = grp(ELEM, GROUND | ROBOT | ELEM);
     const cm = this.chassisMatrix();
-    const N = 6;
+    const N = 4;
     const hitAt = (t: SimTube, phi: number, rb: RAPIER_NS.RigidBody | undefined, c = t.c) => {
       const pts = this.tubePoints(t, phi, N, cm, c);
       for (let i = 0; i < N; i++) {
@@ -772,6 +797,22 @@ export class Sim {
    * (on the floor), so look at the roller surface on that side and make it move toward the robot's centre.
    */
   private computeInSigns() {
+    // the flow: elements come in at the lowest rollers (the intake) and move on from there. Every roller pulls them the
+    // same way — away from the intake's side of the robot — so a transfer sitting near the robot's centre still
+    // carries on what the intake started (judging it by the centre alone could turn it against the intake)
+    const actOf = (r: SimRoller) => this.rig.bodies[r.body].drive?.actuator;
+    const spinRollers = this.rollers.filter((r) => {
+      const id = actOf(r);
+      return id !== undefined && this.rig.actuators[id].role === 'spinner';
+    });
+    let flowOut: Vector3 | null = null;
+    if (spinRollers.length) {
+      const low = spinRollers.reduce((a, b) => (b.c.y < a.c.y ? b : a));
+      const intake = spinRollers.filter((r) => actOf(r) === actOf(low));
+      const c = intake.reduce((s, r) => s.add(r.c), new Vector3()).multiplyScalar(1 / intake.length);
+      const o = c.sub(this.com).setY(0);
+      if (o.length() > 0.03) flowOut = o.normalize();
+    }
     for (const a of this.rig.actuators) {
       if (a.role !== 'spinner') continue;
       let score = 0;
@@ -779,7 +820,7 @@ export class Sim {
         const m = this.moving.get(r.body);
         if (!m || this.rig.bodies[r.body].drive?.actuator !== a.id) continue;
         const ratio = this.rig.bodies[r.body].drive!.ratio;
-        const o = r.c.clone().sub(this.com).setY(0);
+        const o = flowOut ? flowOut.clone() : r.c.clone().sub(this.com).setY(0);
         if (o.lengthSq() < 1e-8) continue;
         o.normalize();
         const ax = m.axis.clone(); // joint axis (≈ roller axle) at rest
@@ -1039,7 +1080,14 @@ export class Sim {
       const d = m.rig.drive!;
       const a = this.rig.actuators[d.actuator];
       let w = (power[a.id] ?? 0) * a.freeRadS * d.ratio;
-      if (a.kind === 'servo' && a.rangeDeg) {
+      const tgt = cmd.target?.[a.id];
+      if (a.kind === 'servo' && !a.continuous && tgt !== undefined && dt > 0) {
+        // position servo: turn toward the set angle at the servo's speed (and stop on it)
+        const lim = a.rangeDeg ? ((a.rangeDeg / 2) * Math.PI) / 180 : Infinity;
+        const want = Math.max(-lim, Math.min(lim, (tgt * Math.PI) / 180));
+        const err = want - m.angle / (d.ratio || 1);
+        w = Math.max(-a.freeRadS, Math.min(a.freeRadS, err / dt)) * d.ratio;
+      } else if (a.kind === 'servo' && a.rangeDeg) {
         // servo: position limits (±range/2 at the spline)
         const lim = ((a.rangeDeg / 2) * Math.PI) / 180;
         const at = m.angle / (d.ratio || 1);
@@ -1077,13 +1125,17 @@ export class Sim {
       if (pen > 0) {
         const penAt = (a: number) => (fp > 0.0015 ? this.floorPen(id, a) : this.ballPen(id, a));
         const dir = penAt(m.angle + 0.01) < pen ? 1 : -1;
-        m.angle += dir * 0.015;
+        const to = m.angle + dir * 0.015;
+        // riding up over a ball (or out of the floor) still can't swing it through its stoppers / the frame
+        if (!(this.armShapes.has(id) && this.blockedAt(id, to) && !this.blockedAt(id, m.angle))) m.angle = to;
         m.omega = 0;
         m.speed = 0;
         continue;
       }
       const { tau, I } = this.swingTorque(m);
-      m.omega += (tau / I) * dt + (this.extImpulse.get(id) ?? 0) / I;
+      // what pushes on it (balls, rollers, tubing) changes its swing gradually: no sudden flicks
+      const kick = Math.max(-2, Math.min(2, (this.extImpulse.get(id) ?? 0) / I));
+      m.omega += (tau / I) * dt + kick;
       m.omega *= Math.exp(-3 * dt); // bearing friction + air
       m.omega = Math.max(-25, Math.min(25, m.omega));
       m.speed = m.omega;
@@ -1113,9 +1165,11 @@ export class Sim {
     this.world.step();
     this.t += dt;
     this.calmChassis(lvPre, avPre);
+    this.pinch();
     this.calmElements(dt);
     this.syncWorld();
     // 5. tubing bends round what it meets (60 Hz is plenty)
+    // tubing bends round what it meets (every step: a spinning tube moves too far in two)
     if (this.tubes.length) this.bendTubes(dt);
     // 6. game elements push back on free pivots (a floating intake rides up over a ball)
     this.elementPush();
@@ -1152,6 +1206,53 @@ export class Sim {
       this.flings++;
     }
   }
+  /**
+   * A ball can't shove the robot (dominance), but it can't be crushed either: a foam ball squeezed more than ~12 mm
+   * between the robot and a wall, the floor or other balls stops the robot moving further into it (the robot's
+   * velocity into the ball is removed, never added to). Without this the robot drove through pinned balls.
+   */
+  private pinch() {
+    if (!this.elements.length) return;
+    const SQUISH = 0.012;
+    const robot = this.robotHandles ??= new Set([this.chassis.handle, ...[...this.moving.values()].flatMap((m) => (m.rb ? [m.rb.handle] : []))]);
+    const t = this.chassis.translation(), r = this.chassis.rotation();
+    const q = new Quaternion(r.x, r.y, r.z, r.w), qi = q.clone().invert();
+    const comW = this.com.clone().applyQuaternion(q).add(new Vector3(t.x, t.y, t.z));
+    const invIw = (x: Vector3) => {
+      const l = x.clone().applyQuaternion(qi);
+      l.set(l.x * this.invI.x, l.y * this.invI.y, l.z * this.invI.z);
+      return l.applyQuaternion(q);
+    };
+    for (const e of this.elements) {
+      const col = e.body.collider(0);
+      if (!col) continue;
+      const p = e.body.translation();
+      this.world.contactPairsWith(col, (other) => {
+        const par = other.parent();
+        if (!par || !robot.has(par.handle)) return;
+        this.world.contactPair(col, other, (man, flipped) => {
+          let deep = 0;
+          for (let i = 0; i < man.numContacts(); i++) deep = Math.max(deep, -man.contactDist(i));
+          if (deep < SQUISH) return;
+          const nn = man.normal();
+          const n = new Vector3(nn.x, nn.y, nn.z).multiplyScalar(flipped ? -1 : 1).normalize(); // ball -> robot
+          const P = new Vector3(p.x, p.y, p.z).addScaledVector(n, e.r);
+          const lv = this.chassis.linvel(), av = this.chassis.angvel();
+          const rel = P.clone().sub(comW);
+          const vp = new Vector3(lv.x, lv.y, lv.z).add(new Vector3(av.x, av.y, av.z).cross(rel));
+          const into = -vp.dot(n); // robot surface moving toward the ball's centre
+          if (into <= 0) return;
+          const rxn = rel.clone().cross(n);
+          const meff = 1 / (1 / this.mass + rxn.dot(invIw(rxn)));
+          // squeezed harder the deeper it goes: past 12 mm all of the approach is stopped
+          const k = Math.min(1, (deep - SQUISH) / 0.006 + 0.5);
+          const J = n.clone().multiplyScalar(into * meff * k);
+          this.chassis.applyImpulseAtPoint({ x: J.x, y: J.y, z: J.z }, { x: P.x, y: P.y, z: P.z }, true);
+        });
+      });
+    }
+  }
+
   /** Fastest surface the robot can hit a ball with right now (m/s): rollers, tubing, arm tips, the chassis. */
   private surfaceSpeed() {
     const lv = this.chassis.linvel(), av = this.chassis.angvel();
@@ -1344,8 +1445,8 @@ export class Sim {
     for (const e of this.elements) {
       const p = e.body.translation();
       q.set(p.x, p.y, p.z).applyMatrix4(inv);
-      // its centre inside the outline, and off the floor (a ball the robot drives over isn't held)
-      if (this.robotBox.containsPoint(q) && p.y > e.r * 1.25) out[e.kind === 'pollen' ? 'pollen' : 'nectar']++;
+      // its centre inside the robot's outline (pulled in under it counts: the robot controls it)
+      if (this.robotBox.containsPoint(q)) out[e.kind === 'pollen' ? 'pollen' : 'nectar']++;
     }
     return out;
   }
@@ -1424,39 +1525,41 @@ function hullDesc(R: R, part: CatalogPart, inst: { position: [number, number, nu
 
 const IDENT = new Matrix4();
 
-/** Triangle mesh of a part in CAD world metres (null when there's no mesh or it's huge). */
-function trimeshDesc(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
+/** Solid boxes for a part (see solid.ts), as colliders in CAD world metres. Null without a mesh. */
+function boxColliders(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
   const tri = meshOf(part)?.triangles;
-  if (!tri || tri.length < 9 || tri.length / 9 > 40000) return null;
+  if (!tri || tri.length < 36) return null;
   const M = instanceMatrix(inst);
-  const nv = tri.length / 3;
-  const verts = new Float32Array(tri.length);
-  const v = new Vector3();
-  for (let i = 0; i < nv; i++) {
-    v.set(tri[i * 3], tri[i * 3 + 1], tri[i * 3 + 2]).applyMatrix4(M).multiplyScalar(MM);
-    verts[i * 3] = v.x;
-    verts[i * 3 + 1] = v.y;
-    verts[i * 3 + 2] = v.z;
+  const q = q4(inst.quaternion);
+  const c = new Vector3();
+  return solidBoxes(tri).map((b) => {
+    c.set((b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, (b.min[2] + b.max[2]) / 2).applyMatrix4(M).multiplyScalar(MM);
+    return R.ColliderDesc.cuboid(((b.max[0] - b.min[0]) / 2) * MM, ((b.max[1] - b.min[1]) / 2) * MM, ((b.max[2] - b.min[2]) / 2) * MM)
+      .setTranslation(c.x, c.y, c.z)
+      .setRotation({ x: q.x, y: q.y, z: q.z, w: q.w });
+  });
+}
+
+/** A round part spinning on its own axis (gear, hub, sprocket, shaft): one smooth cylinder. */
+function roundCollider(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }) {
+  if (!part.bounds) return null;
+  const ax = spinAxisLocal(part);
+  const c = spinCentreLocal(part, ax);
+  const lo = v3(part.bounds[0]), hi = v3(part.bounds[1]);
+  const k = ax.x ? 0 : ax.y ? 1 : 2;
+  const len = (hi.getComponent(k) - lo.getComponent(k)) / 2;
+  let r = 0;
+  for (const x of [lo.x, hi.x]) for (const y of [lo.y, hi.y]) for (const z of [lo.z, hi.z]) {
+    const d = new Vector3(x, y, z).sub(c);
+    d.setComponent(k, 0);
+    r = Math.max(r, d.length() / Math.SQRT2); // box corners overshoot a disc by √2
   }
-  // outward winding (signed volume > 0) so the mesh's pseudo-normals point out: a ball that slips into a part
-  // gets pushed back out the side it came in, and rolling over a flat face made of many triangles doesn't bump
-  let vol = 0;
-  for (let i = 0; i + 8 < verts.length; i += 9) {
-    const [ax, ay, az, bx, by, bz, cx, cy, cz] = verts.subarray(i, i + 9);
-    vol += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
-  }
-  const flip = vol < 0; // verts are already in world space, so a mirrored instance is accounted for
-  const idx = new Uint32Array(nv);
-  for (let i = 0; i < nv; i += 3) {
-    idx[i] = i;
-    idx[i + 1] = flip ? i + 2 : i + 1;
-    idx[i + 2] = flip ? i + 1 : i + 2;
-  }
-  try {
-    return R.ColliderDesc.trimesh(verts, idx, R.TriMeshFlags.FIX_INTERNAL_EDGES | R.TriMeshFlags.DELETE_BAD_TOPOLOGY_TRIANGLES) ?? R.ColliderDesc.trimesh(verts, idx);
-  } catch {
-    return null;
-  }
+  const mid = (hi.getComponent(k) + lo.getComponent(k)) / 2;
+  c.setComponent(k, mid);
+  const M = instanceMatrix(inst);
+  const wc = c.applyMatrix4(M).multiplyScalar(MM);
+  const q = q4(inst.quaternion).multiply(new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), ax));
+  return [R.ColliderDesc.cylinder(Math.max(0.0005, len * MM), Math.max(0.001, r * MM)).setTranslation(wc.x, wc.y, wc.z).setRotation({ x: q.x, y: q.y, z: q.z, w: q.w })];
 }
 
 /** Hull points of a part (CAD world m), sampled like hullDesc. */

@@ -5,6 +5,7 @@ import {
   ACESFilmicToneMapping,
   AmbientLight,
   BoxGeometry,
+  BufferGeometry,
   CanvasTexture,
   Color,
   CylinderGeometry,
@@ -12,11 +13,13 @@ import {
   Group,
   HemisphereLight,
   InstancedMesh,
+  Material,
   Matrix4,
   Mesh,
   MeshStandardMaterial,
   PerspectiveCamera,
   Quaternion,
+  Plane,
   PlaneGeometry,
   Raycaster,
   RepeatWrapping,
@@ -28,13 +31,14 @@ import {
   WebGLRenderer,
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { Gamepad2, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCadStore } from '../store/useCadStore';
 import { gameElement } from '../lib/gameElements';
 import { ensureMeshes, meshOf } from '../services/robotCheck';
 import { rigVisual } from '../services/assetLoader';
 import { instanceMatrix } from '../lib/snap';
-import { buildRig, isHardware, type Actuator, type Rig, type RoleOverride } from '../lib/drive/rig';
+import { buildRig, isHardware, type Actuator, type Rig, type RoleOverride, type ServoMode } from '../lib/drive/rig';
 import { chainKind, chainLinkMatrices, linkGeometry } from '../lib/chain';
 import { ELEMENTS, FIELD_TILES, HALF, loadRapier, MM, Sim, TILE, type Commands, type ElementKind, type Telemetry } from './engine';
 import { Btn } from '../components/ui';
@@ -73,6 +77,27 @@ function saveRoles(r: Record<string, RoleOverride>) {
   }
 }
 
+// continuous rotation or position, per servo (the 2000 Series Dual Mode servo is either, set by its programmer)
+const SERVO_KEY = 'ignite3d-sim-servo-modes';
+function loadServoModes(): Record<string, ServoMode> {
+  try {
+    return JSON.parse(localStorage.getItem(SERVO_KEY) ?? '{}') as Record<string, ServoMode>;
+  } catch {
+    return {};
+  }
+}
+function saveServoModes(r: Record<string, ServoMode>) {
+  try {
+    localStorage.setItem(SERVO_KEY, JSON.stringify(r));
+  } catch {
+    /* private mode */
+  }
+}
+/** Speed-controlled (slider): motors spinning things, and continuous-rotation servos. */
+const speedCtl = (a: Actuator) => a.role === 'spinner' || (a.kind === 'servo' && !!a.continuous && a.role === 'arm');
+/** Angle-controlled (dial): position servos. */
+const angleCtl = (a: Actuator) => a.kind === 'servo' && !a.continuous && a.role === 'arm';
+
 export default function TestDrive() {
   const close = () => useCadStore.getState().set({ modal: null });
   const host = useRef<HTMLDivElement>(null);
@@ -107,7 +132,20 @@ export default function TestDrive() {
       saveRoles(next);
       return next;
     });
-  const rolesKey = JSON.stringify(roles);
+  const [servoModes, setServoModes] = useState<Record<string, ServoMode>>(loadServoModes);
+  const setServoMode = (id: string, m: ServoMode | null) =>
+    setServoModes((cur) => {
+      const next = { ...cur };
+      if (m) next[id] = m;
+      else delete next[id];
+      saveServoModes(next);
+      return next;
+    });
+  // position servos: the angle each one is told to hold (deg at the spline)
+  const [targets, setTargets] = useState<Record<number, number>>({});
+  const targetsRef = useRef(targets);
+  targetsRef.current = targets;
+  const rolesKey = JSON.stringify([roles, servoModes]);
 
   // mechanisms the user controls (not the drivetrain)
   const controls = useMemo(() => (rig ? rig.actuators.filter((a) => a.role === 'spinner' || a.role === 'arm') : []), [rig]);
@@ -131,7 +169,9 @@ export default function TestDrive() {
         if (disposed) return;
         setStatus({ phase: 'loading', msg: 'Finding motors, gears and wheels…' });
         const catalog = useCadStore.getState().catalog;
-        const r = buildRig(insts, catalog, { roles: JSON.parse(rolesKey) as Record<string, RoleOverride> });
+        const [rk, sk] = JSON.parse(rolesKey) as [Record<string, RoleOverride>, Record<string, ServoMode>];
+        const r = buildRig(insts, catalog, { roles: rk, servoModes: sk });
+        setTargets({});
         setStatus({ phase: 'loading', msg: 'Starting physics…' });
         const RAPIER = await loadRapier();
         if (disposed) return;
@@ -143,7 +183,8 @@ export default function TestDrive() {
         // ---------------------------------------------------------- three.js scene
         const el = host.current!;
         const renderer = new WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-        renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
+        // 1.5× is plenty sharp for a sim and keeps the frame rate up on high-DPI screens
+        renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio));
         renderer.outputColorSpace = SRGBColorSpace;
         renderer.toneMapping = ACESFilmicToneMapping;
         renderer.shadowMap.enabled = true;
@@ -197,18 +238,36 @@ export default function TestDrive() {
           if (!b.parts.length) continue;
           const g = new Group();
           g.matrixAutoUpdate = false;
+          // one merged mesh per material (and shadow / no shadow) per body: a few draw calls instead of hundreds
+          const batches = new Map<string, { material: Material; shadow: boolean; geos: BufferGeometry[] }>();
           for (const p of b.parts) {
             const v = rigVisual(p.part);
             const m = instanceMatrix(p.inst);
             for (const { geometry, material } of v.meshes) {
               // surgical tubing: only the holder here; the tubes are drawn bent (below)
               if (p.part.tubing && (material as MeshStandardMaterial).color?.getHexString() !== new Color(TUBING_HOLDER_COLOR).getHexString()) continue;
-              const mesh = new Mesh(geometry, material);
+              const shadow = !isHardware(p.part);
+              const mat = Array.isArray(material) ? material[0] : material;
+              const key = `${mat.uuid}:${shadow}`;
+              const geo = new BufferGeometry();
+              const src = geometry.index ? geometry.toNonIndexed() : geometry;
+              geo.setAttribute('position', src.getAttribute('position').clone());
+              if (src.getAttribute('normal')) geo.setAttribute('normal', src.getAttribute('normal').clone());
+              else geo.computeVertexNormals();
+              geo.applyMatrix4(m);
+              (batches.get(key) ?? batches.set(key, { material: mat, shadow, geos: [] }).get(key)!).geos.push(geo);
+            }
+          }
+          for (const { material, shadow, geos } of batches.values()) {
+            const merged = (geos.length > 1 ? mergeGeometries(geos, false) : geos[0]) ?? null;
+            const list = merged ? [merged] : geos;
+            for (const geo of list) {
+              const mesh = new Mesh(geo, material);
               mesh.matrixAutoUpdate = false;
-              mesh.matrix.copy(m);
-              mesh.castShadow = !isHardware(p.part);
+              mesh.castShadow = shadow;
               g.add(mesh);
             }
+            if (merged && geos.length > 1) for (const x of geos) x.dispose();
           }
           scene.add(g);
           groups.set(b.id, g);
@@ -333,7 +392,7 @@ export default function TestDrive() {
           // spinners toggle: first key = forward on/off, second = reverse on/off
           controlsRef.current.forEach((a, i) => {
             const pair = KEY_PAIRS[i];
-            if (!pair || a.role !== 'spinner') return;
+            if (!pair || !speedCtl(a)) return;
             const mag = lastMag.current[a.id] ?? 1;
             if (k === pair[0]) setToggles((s) => ({ ...s, [a.id]: (s[a.id] ?? 0) > 0 ? 0 : mag }));
             if (k === pair[1]) setToggles((s) => ({ ...s, [a.id]: (s[a.id] ?? 0) < 0 ? 0 : -mag }));
@@ -357,6 +416,7 @@ export default function TestDrive() {
           let turn = (has('e', 'arrowright') ? 1 : 0) - (has('q', 'arrowleft') ? 1 : 0);
           const slow = keys.has('shift') ? 0.4 : 1;
           const act: Record<number, number> = {};
+          const target: Record<number, number> = {};
           const gp = navigator.getGamepads?.().find((g) => g && g.connected);
           if (gp) {
             fwd += -dz(gp.axes[1] ?? 0);
@@ -367,16 +427,30 @@ export default function TestDrive() {
             const pair = KEY_PAIRS[i];
             let u = 0;
             if (a.role === 'spinner') u = (togglesRef.current[a.id] ?? 0) * (sim.inSign[a.id] ?? 1);
+            else if (speedCtl(a)) u = togglesRef.current[a.id] ?? 0;
             else if (pair) u = (keys.has(pair[0]) ? 1 : 0) - (keys.has(pair[1]) ? 1 : 0);
             if (gp) {
               const b = (n: number) => gp.buttons[n]?.value ?? 0;
               const padU = [b(7) - b(6), b(12) - b(13), b(5) - b(4), b(3) - b(0), b(2) - b(1)][i] ?? 0;
               if (Math.abs(padU) > 0.1) u = a.role === 'spinner' ? padU * (sim.inSign[a.id] ?? 1) : padU;
             }
-            act[a.id] = Math.max(-1, Math.min(1, u)) * (a.role === 'arm' ? 0.6 * slow : 1);
+            if (angleCtl(a)) {
+              // position servo: keys / pad nudge the angle it holds, at the servo's own speed
+              if (Math.abs(u) > 0.1) {
+                const half = (a.rangeDeg ?? 300) / 2;
+                const step = ((a.degPerS ?? 290) / 60) * u * slow;
+                const cur = targetsRef.current[a.id] ?? 0;
+                const next = Math.max(-half, Math.min(half, cur + step));
+                targetsRef.current = { ...targetsRef.current, [a.id]: next };
+                setTargets(targetsRef.current);
+              }
+              target[a.id] = targetsRef.current[a.id] ?? 0;
+              return;
+            }
+            act[a.id] = Math.max(-1, Math.min(1, u)) * (a.role === 'arm' && !speedCtl(a) ? 0.6 * slow : 1);
           });
           const c = (x: number) => Math.max(-1, Math.min(1, x)) * slow;
-          return { fwd: c(fwd), strafe: c(strafe), turn: c(turn) * 0.8, act };
+          return { fwd: c(fwd), strafe: c(strafe), turn: c(turn) * 0.8, act, target };
         };
 
         // ---------------------------------------------------------- loop
@@ -407,12 +481,14 @@ export default function TestDrive() {
           last = now;
           const cmd = read();
           let steps = 0;
-          while (acc >= 1 / 120 && steps < 6) {
+          // at most 4 physics steps a frame: if the computer can't keep up, the sim slows down a little instead of
+          // the frame rate collapsing (catching up costs more steps, which makes the next frame later still)
+          while (acc >= 1 / 120 && steps < 4) {
             sim.step(cmd, 1 / 120);
             acc -= 1 / 120;
             steps++;
           }
-          if (steps === 6) acc = 0;
+          if (steps === 4) acc = Math.min(acc, 1 / 120);
           setPad(!!navigator.getGamepads?.().some((g) => g && g.connected));
           if (balls.size !== sim.elements.length) syncBalls();
           // poses
@@ -454,7 +530,7 @@ export default function TestDrive() {
         prevChassis.copy(c0);
         raf = requestAnimationFrame(tick);
         setStatus({ phase: 'ready', msg: '' });
-        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read, cam, orbit, setFollow };
+        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read, cam, orbit, setFollow, renderer, scene, Plane };
 
         cleanup.push(() => {
           ro.disconnect();
@@ -595,22 +671,36 @@ export default function TestDrive() {
                         <div className="min-w-0">
                           <div className="flex items-baseline justify-between gap-2">
                             <span className="truncate font-medium">{a.label}</span>
-                            {a.role === 'spinner' && (
+                            {speedCtl(a) && (
                               <span className={`shrink-0 font-mono text-[11.5px] num ${pct ? 'text-white' : 'text-white/40'}`} data-testid="sim-spin-pct">
-                                {pct > 0 ? `+${pct}% in` : pct < 0 ? `${pct}% out` : 'off'}
+                                {a.role === 'spinner' ? (pct > 0 ? `+${pct}% in` : pct < 0 ? `${pct}% out` : 'off') : pct ? `${pct > 0 ? '+' : ''}${pct}%` : 'stopped'}
+                              </span>
+                            )}
+                            {angleCtl(a) && (
+                              <span className="shrink-0 font-mono text-[11.5px] num text-white" data-testid="sim-servo-deg">
+                                {(targets[a.id] ?? 0).toFixed(0)}°
                               </span>
                             )}
                           </div>
                           <div className="truncate text-[11px] text-white/45" title={a.name}>
-                            {a.role === 'spinner' ? 'on / off' : 'hold'} {pair ? <><Kbd>{pair[0].toUpperCase()}</Kbd><Kbd>{pair[1].toUpperCase()}</Kbd></> : null}
+                            {a.kind === 'servo' ? (a.continuous ? 'CR servo · on / off' : `servo ${a.rangeDeg ?? 300}° · turn`) : a.role === 'spinner' ? 'on / off' : 'hold'} {pair ? <><Kbd>{pair[0].toUpperCase()}</Kbd><Kbd>{pair[1].toUpperCase()}</Kbd></> : null}
                             {pad && PAD_LABELS[i] ? ` · pad ${PAD_LABELS[i]}` : ''}
-                            {a.role === 'arm' && tele?.angles[a.id] !== undefined ? ` · ${tele.angles[a.id].toFixed(0)}°` : ''}
+                            {a.role === 'arm' && !speedCtl(a) && tele?.angles[a.id] !== undefined ? ` · at ${tele.angles[a.id].toFixed(0)}°` : ''}
                             {tele?.stopped[a.id] ? <span className="text-amber-300" data-testid="sim-stop"> · hard stop</span> : ''}
                           </div>
                         </div>
-                        {a.role === 'spinner' && (
+                        {angleCtl(a) && (
+                          <ServoDial
+                            range={a.rangeDeg ?? 300}
+                            value={targets[a.id] ?? 0}
+                            actual={tele?.angles[a.id]}
+                            label={a.label}
+                            onChange={(v) => setTargets((t) => ({ ...t, [a.id]: v }))}
+                          />
+                        )}
+                        {speedCtl(a) && (
                           <div className="mt-1 flex items-center gap-1.5">
-                            <span className="text-[10.5px] text-sky-300/80">Out</span>
+                            <span className="text-[10.5px] text-sky-300/80">{a.role === 'spinner' ? 'Out' : 'Rev'}</span>
                             <div className="relative flex-1">
                               <span className="pointer-events-none absolute left-1/2 top-1/2 h-3 w-px -translate-y-1/2 bg-white/30" />
                               <input
@@ -630,7 +720,7 @@ export default function TestDrive() {
                                 onKeyUp={(e) => e.currentTarget.blur()}
                               />
                             </div>
-                            <span className="text-[10.5px] text-accent">In</span>
+                            <span className="text-[10.5px] text-accent">{a.role === 'spinner' ? 'In' : 'Fwd'}</span>
                             <Btn tone="ghost" data-testid="sim-spin-stop" disabled={!pct} onClick={() => setPower(0)} title="Stop">
                               ■
                             </Btn>
@@ -657,16 +747,16 @@ export default function TestDrive() {
             </section>
 
             {rig.actuators.length > 0 && (
-              <details className="rounded-lg bg-white/5 p-3" data-testid="sim-roles" open={Object.keys(roles).length > 0}>
-                <summary className="cursor-pointer text-[11px] font-semibold uppercase tracking-wider text-white/50">Motor roles {Object.keys(roles).length ? `· ${Object.keys(roles).length} set by you` : '· auto'}</summary>
-                <p className="mt-1.5 text-[11px] text-white/45">Guessed wrong? Tell it what each motor does.</p>
+              <details className="rounded-lg bg-white/5 p-3" data-testid="sim-roles" open={Object.keys(roles).length + Object.keys(servoModes).length > 0}>
+                <summary className="cursor-pointer text-[11px] font-semibold uppercase tracking-wider text-white/50">Motor roles {Object.keys(roles).length + Object.keys(servoModes).length ? `· ${Object.keys(roles).length + Object.keys(servoModes).length} set by you` : '· auto'}</summary>
+                <p className="mt-1.5 text-[11px] text-white/45">Guessed wrong? Tell it what each motor does — and whether each servo is continuous rotation (CR) or a normal position servo.</p>
                 <ul className="mt-1.5 space-y-1.5">
                   {rig.actuators.map((a) => {
                     const own = roles[a.instanceId];
                     const short = a.label.replace(/ \(nothing attached\)/, '');
                     return (
-                      <li key={a.instanceId} className="flex items-center gap-2 text-[12px]">
-                        <span className="min-w-0 flex-1 truncate" title={a.name}>
+                      <li key={a.instanceId} className={`flex items-center gap-2 text-[12px] ${a.kind === 'servo' ? 'flex-wrap' : ''}`}>
+                        <span className={`min-w-0 truncate ${a.kind === 'servo' ? 'basis-full' : 'flex-1'}`} title={a.name}>
                           {short}
                         </span>
                         <select
@@ -681,6 +771,20 @@ export default function TestDrive() {
                           <option value="spinner">Intake / spinner</option>
                           <option value="arm">Arm / pivot</option>
                         </select>
+                        {a.kind === 'servo' && (
+                          <select
+                            data-testid="sim-servo-mode"
+                            aria-label={`${short}: continuous rotation or position servo`}
+                            title="Continuous rotation (CR) spins at a speed you set; a position servo turns to an angle"
+                            className="rounded border border-white/15 bg-[#2a2e35] px-1 py-0.5 text-[11.5px]"
+                            value={servoModes[a.instanceId] ?? 'auto'}
+                            onChange={(e) => setServoMode(a.instanceId, e.target.value === 'auto' ? null : (e.target.value as ServoMode))}
+                          >
+                            <option value="auto">Auto ({a.continuous ? 'CR' : 'position'})</option>
+                            <option value="cr">CR (speed)</option>
+                            <option value="position">Position (angle)</option>
+                          </select>
+                        )}
                       </li>
                     );
                   })}
@@ -774,4 +878,77 @@ function tileTexture() {
   const t = new CanvasTexture(c);
   t.colorSpace = SRGBColorSpace;
   return t;
+}
+
+/** A position servo's angle: drag round the dial (or type it). The arc is the servo's range; the faint hand is where it is now. */
+function ServoDial({ range, value, actual, label, onChange }: { range: number; value: number; actual?: number; label: string; onChange: (v: number) => void }) {
+  const half = Math.min(range, 359) / 2;
+  const R = 26, C = 32;
+  // 0° points up; positive turns clockwise on the dial
+  const pt = (deg: number, r = R) => {
+    const t = ((deg - 90) * Math.PI) / 180;
+    return [C + r * Math.cos(t), C + r * Math.sin(t)] as const;
+  };
+  const [x0, y0] = pt(-half), [x1, y1] = pt(half);
+  const big = half * 2 > 180 ? 1 : 0;
+  const fromEvent = (e: React.PointerEvent<SVGSVGElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const dx = e.clientX - (r.left + r.width / 2), dy = e.clientY - (r.top + r.height / 2);
+    let deg = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
+    if (deg > 180) deg -= 360;
+    onChange(Math.round(Math.max(-half, Math.min(half, deg))));
+  };
+  const [hx, hy] = pt(value, R - 4);
+  const show = range > 359 ? `${range}° (multi-turn: drag sets −180…180)` : `${range}° range`;
+  return (
+    <div className="mt-1 flex items-center gap-3">
+      <svg
+        width={64}
+        height={64}
+        viewBox="0 0 64 64"
+        role="slider"
+        aria-label={`${label} angle`}
+        aria-valuemin={-half}
+        aria-valuemax={half}
+        aria-valuenow={Math.round(value)}
+        data-testid="sim-servo-dial"
+        className="shrink-0 cursor-pointer touch-none select-none"
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          fromEvent(e);
+        }}
+        onPointerMove={(e) => {
+          if (e.buttons) fromEvent(e);
+        }}
+      >
+        <circle cx={C} cy={C} r={R + 4} fill="rgba(255,255,255,0.05)" />
+        <path d={`M ${x0} ${y0} A ${R} ${R} 0 ${big} 1 ${x1} ${y1}`} fill="none" stroke="rgba(255,255,255,0.25)" strokeWidth={4} strokeLinecap="round" />
+        {actual !== undefined && (
+          <line x1={C} y1={C} x2={pt(actual, R - 8)[0]} y2={pt(actual, R - 8)[1]} stroke="rgba(125,211,252,0.6)" strokeWidth={2} strokeLinecap="round" />
+        )}
+        <line x1={C} y1={C} x2={hx} y2={hy} stroke="#ff6a13" strokeWidth={3} strokeLinecap="round" />
+        <circle cx={hx} cy={hy} r={4} fill="#ff6a13" />
+        <circle cx={C} cy={C} r={3} fill="#ff6a13" />
+      </svg>
+      <div className="min-w-0 text-[11px] text-white/50">
+        <label className="flex items-center gap-1">
+          <input
+            type="number"
+            min={-half}
+            max={half}
+            step={5}
+            value={Math.round(value)}
+            aria-label={`${label} angle in degrees`}
+            className="w-16 rounded border border-white/15 bg-[#2a2e35] px-1 py-0.5 text-[12px] text-white"
+            onChange={(e) => onChange(Math.max(-half, Math.min(half, Number(e.target.value) || 0)))}
+          />
+          °
+        </label>
+        <div className="mt-0.5">{show}</div>
+        <button type="button" className="mt-0.5 text-sky-300/80 hover:underline" onClick={() => onChange(0)}>
+          centre (0°)
+        </button>
+      </div>
+    </div>
+  );
 }

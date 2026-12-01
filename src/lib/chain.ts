@@ -57,12 +57,50 @@ export interface Sprocket {
   pitch: number;
 }
 
+/**
+ * Where along its axis a sprocket's teeth are (part frame, mm), from its mesh: a set-screw or hub-mount sprocket is
+ * a thin toothed plate beside a hub, so the middle of its bounds is not where the chain runs. Set by whoever has
+ * the meshes (services/robotCheck); null = use the middle of the bounds.
+ */
+let toothPlaneSource: ((part: CatalogPart, axis: Vector3) => number | null) | null = null;
+export function setToothPlaneSource(fn: typeof toothPlaneSource) {
+  toothPlaneSource = fn;
+}
+const planeCache = new WeakMap<Float32Array, number | null>();
+/** Axial position of the outermost ring of vertices (the tooth tips) of a mesh spinning about `axis` round `c`. */
+export function toothPlaneFromMesh(tri: Float32Array, axis: Vector3, c: Vector3): number | null {
+  const hit = planeCache.get(tri);
+  if (hit !== undefined) return hit;
+  const v = new Vector3();
+  let rmax = 0;
+  const n = tri.length / 3;
+  const rad = new Float32Array(n), ax = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    v.set(tri[i * 3], tri[i * 3 + 1], tri[i * 3 + 2]).sub(c);
+    ax[i] = v.dot(axis);
+    rad[i] = v.addScaledVector(axis, -ax[i]).length();
+    rmax = Math.max(rmax, rad[i]);
+  }
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < n; i++)
+    if (rad[i] > rmax - 1.2) {
+      lo = Math.min(lo, ax[i]);
+      hi = Math.max(hi, ax[i]);
+    }
+  const out = Number.isFinite(lo) && rmax > 3 ? (lo + hi) / 2 : null;
+  planeCache.set(tri, out);
+  return out;
+}
+
 export function sprocketOf(inst: PlacedInstance, part: CatalogPart | undefined): Sprocket | null {
   if (!part) return null;
   const info = toothInfo(part);
   if (!info || info.kind !== 'sprocket') return null;
   const axL = spinAxisLocal(part);
-  const c = toothCentreLocal(part, axL).applyMatrix4(instanceMatrix(inst));
+  const cl = toothCentreLocal(part, axL);
+  const plane = toothPlaneSource?.(part, axL);
+  if (plane != null) cl.addScaledVector(axL, plane - cl.dot(axL));
+  const c = cl.applyMatrix4(instanceMatrix(inst));
   const d = axL.applyQuaternion(q4(inst.quaternion)).normalize();
   return { inst, c, d, r: info.r, teeth: info.teeth, pitch: info.pitch };
 }
