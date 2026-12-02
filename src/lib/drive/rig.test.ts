@@ -1203,6 +1203,24 @@ describe.skipIf(!real)('Live Test servos', () => {
     expect(s.role).toBe('spinner');
     expect(s.label).toMatch(/Servo roller/);
   });
+  it('a wheel screwed onto the ServoBlock hub still turns with the servo (the hub screws aren’t the frame)', () => {
+    const I = (instanceId: string, sku: string, position: number[], q: number[]): PlacedInstance => ({ instanceId, sku, position: position as [number, number, number], quaternion: q as [number, number, number, number], hidden: false, ghosted: false });
+    const q = [0, -0.7071068, 0, 0.7071068];
+    const list = [
+      ...servoBlock(),
+      I('S1', '2800-0004-0009', [0, 34.9, -23.31], q),
+      I('S2', '2800-0004-0009', [11.31, 34.9, -12], q),
+      I('S3', '2800-0004-0009', [0, 34.9, -0.69], q),
+      I('S4', '2800-0004-0009', [-11.31, 34.9, -12], q),
+    ];
+    const rig = buildRig(list, cat);
+    const s = rig.actuators.find((a) => a.instanceId === 'SERVO')!;
+    const bodyOf = (id: string) => rig.bodies.find((b) => b.parts.some((p) => p.instanceId === id))!;
+    expect(s.label).not.toMatch(/nothing attached/);
+    expect(bodyOf('WHEEL').id).not.toBe(bodyOf('BLOCK').id);
+    expect(bodyOf('WHEEL').drive?.actuator).toBe(s.id);
+    expect(bodyOf('S1').id, 'the screws turn with the wheel').toBe(bodyOf('WHEEL').id);
+  });
   it('a servo set to Position turns to the angle you dial, at its own speed; set to CR it spins', async () => {
     const list = servoBlock();
     const pos = buildRig(list, cat, { servoModes: { SERVO: 'position' } });

@@ -69,6 +69,10 @@ interface SimRoller {
   R: number;
   w: number;
   squish: number;
+  /** radius of its rigid core (m): what's left when the tread and the ball have squished all they can */
+  core: number;
+  /** surgical tubing: the free length (m) — bent tubes push along their motion, not straight out from the hub */
+  tube?: number;
   /** Friction coefficient on game elements. */
   grip: number;
 }
@@ -194,6 +198,8 @@ export class Sim {
   private prevV = new Vector3();
   private accel = new Vector3();
   tubes: SimTube[] = [];
+  /** balls an intake roller / tubing is working on this step (they spin and slip: no rolling-resistance calming) */
+  private elDriven = new Set<number>();
   /** the robot's bounding box (chassis frame, m): game elements inside it count as held */
   robotBox = new Box3();
   /** how many times a fling / launch was calmed (for tests + the stats readout) */
@@ -287,7 +293,9 @@ export class Sim {
           // soft intake wheel: a rigid core (radius − squish); the squish is modelled as a spring in step()
           // the rigid core leaves room for the tread AND the foam ball to squish (POLLEN / NECTAR give ~6 mm)
           const tubing = p.part.tubing;
-          const core = tubing ? holderDims(tubing).r + 1 : Math.max(roller.radius * 0.45, roller.radius - roller.squish - 6);
+          // (a foam ball squished between an intake wheel and the frame gives a lot: the spring does the work, the core
+          // only stops a ball going right through the wheel)
+          const core = tubing ? holderDims(tubing).r + 1 : Math.max(roller.radius * 0.3, roller.radius - roller.squish - 12);
           if (tubing) this.addTubes(b.id, owner, p.inst, tubing);
           // rim (after the tread squishes) must stay above the floor when an arm / free pivot carries it
           const rim = (tubing ? core : roller.radius - roller.squish * 0.6) * MM;
@@ -310,7 +318,7 @@ export class Sim {
               .setCollisionGroups(grp(ROBOT, ELEM)),
             target,
           );
-          this.rollers.push({ body: owner, c: roller.centre.clone().multiplyScalar(MM), a: roller.axle.clone(), R: roller.radius * MM, w: roller.width * MM, squish: roller.squish * MM, grip: roller.grip });
+          this.rollers.push({ body: owner, c: roller.centre.clone().multiplyScalar(MM), a: roller.axle.clone(), R: roller.radius * MM, w: roller.width * MM, squish: roller.squish * MM, grip: roller.grip, core: core * MM, tube: tubing ? holderDims(tubing).out * MM : undefined });
           continue;
         }
         // game elements touch the real shape (a stopper, a U-channel, a funnel): triangle mesh; the floor only
@@ -325,9 +333,15 @@ export class Sim {
         // game elements meet solid shapes: a smooth cylinder for a round part spinning on its axis (no corners to
         // kick balls), else the part's mesh as a few solid boxes (no hollow shell to sink into, far cheaper than
         // triangles). The floor only needs the chassis' convex hulls.
-        const elemCols = roundOnAxis && owner !== chassis.id ? roundCollider(R, p.part, p.inst) : boxColliders(R, p.part, p.inst, meshOf);
+        // a wheel / roller or a bare shaft held still (no motor: an idler row, a bar across the robot) is still round: a
+        // ball rides over it as over a real roller instead of hitting the corner of a box. Rubber grips the ball
+        // (that's how a ball spun by an intake wheel climbs a row of rollers), steel doesn't
+        const wiStill = !roundOnAxis ? wheelInfo(p.part) : null;
+        const roundStill = !roundOnAxis && (!!wiStill || /\b(REX|D|round)\s+shaft\b/i.test(p.part.name));
+        const elemCols = roundOnAxis && owner !== chassis.id ? roundCollider(R, p.part, p.inst) : roundStill ? roundCollider(R, p.part, p.inst) : boxColliders(R, p.part, p.inst, meshOf);
+        const frE = roundStill ? (wiStill ? 1.2 : 0.3) : fr;
         for (const d of elemCols ?? (hull ? [hull] : [])) {
-          d.setFriction(fr).setFrictionCombineRule(R.CoefficientCombineRule.Min).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, ELEM));
+          d.setFriction(frE).setFrictionCombineRule(R.CoefficientCombineRule.Min).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, ELEM));
           this.world.createCollider(d, target);
         }
         if (owner === chassis.id) {
@@ -786,7 +800,10 @@ export class Sim {
       const F = ((2 * t.k) / (cc * cc)) * Math.min(bend, 1.2) + t.lam * t.L * spin * spin * rMid * Math.min(bend, 1.6);
       const J = b.clone().multiplyScalar(-F * dt * Math.sign(t.phi)); // what the tube does to the obstacle
       const el = this.elementOf.get(hit.h.collider.handle);
-      if (el) el.body.applyImpulseAtPoint({ x: J.x, y: J.y, z: J.z }, { x: P.x, y: P.y, z: P.z }, true);
+      if (el) {
+        el.body.applyImpulseAtPoint({ x: J.x, y: J.y, z: J.z }, { x: P.x, y: P.y, z: P.z }, true);
+        this.elDriven.add(el.id);
+      }
       // the obstacle pushes the tube (and whatever free pivot carries it) the other way
       if (hit.h.collider.parent() !== rb) this.pushPivots(t.body, P, J.clone().negate());
     }
@@ -807,14 +824,41 @@ export class Sim {
     });
     let flowOut: Vector3 | null = null;
     if (spinRollers.length) {
-      const low = spinRollers.reduce((a, b) => (b.c.y < a.c.y ? b : a));
-      const intake = spinRollers.filter((r) => actOf(r) === actOf(low));
+      // every roller about as low as the lowest (both corner wheels of a funnel, not just whichever is a hair lower)
+      const lowY = Math.min(...spinRollers.map((r) => r.c.y));
+      const intake = spinRollers.filter((r) => r.c.y < lowY + 0.03);
       const c = intake.reduce((s, r) => s.add(r.c), new Vector3()).multiplyScalar(1 / intake.length);
       const o = c.sub(this.com).setY(0);
       if (o.length() > 0.03) flowOut = o.normalize();
     }
+    const lowY = spinRollers.length ? Math.min(...spinRollers.map((r) => r.c.y)) : 0;
+    const intakeActs = new Set(spinRollers.filter((r) => r.c.y < lowY + 0.03).map(actOf));
     for (const a of this.rig.actuators) {
       if (a.role !== 'spinner') continue;
+      // a transfer whose rollers climb away from the intake (a staircase of tubing hubs) is an elevator: balls go up its
+      // intake-facing side and over the top, so that side moves up. (Rollers level with the path pull balls under.)
+      const mine = this.rollers.filter((r) => actOf(r) === a.id && this.moving.has(r.body));
+      if (flowOut && !intakeActs.has(a.id) && mine.length >= 2) {
+        const along = mine.map((r) => r.c.clone().sub(this.com).dot(flowOut!)); // + toward the intake
+        const lo = mine.reduce((i, _r, k) => (along[k] > along[i] ? k : i), 0); // nearest the intake
+        const hi = mine.reduce((i, _r, k) => (along[k] < along[i] ? k : i), 0); // furthest back
+        const dx = along[lo] - along[hi], dy = mine[hi].c.y - mine[lo].c.y;
+        if (dx > 0.04 && dy > 0.5 * dx) {
+          let up = 0;
+          for (const r of mine) {
+            const m = this.moving.get(r.body)!;
+            const ratio = this.rig.bodies[r.body].drive!.ratio;
+            const ax = m.axis.clone();
+            const u = flowOut.clone().addScaledVector(ax, -flowOut.dot(ax));
+            if (u.lengthSq() < 1e-6) continue;
+            up += ax.clone().multiplyScalar(ratio).cross(u.normalize()).y; // intake-facing side's motion for +1 power
+          }
+          if (up !== 0) {
+            this.inSign[a.id] = up > 0 ? 1 : -1;
+            continue;
+          }
+        }
+      }
       let score = 0;
       for (const r of this.rollers) {
         const m = this.moving.get(r.body);
@@ -824,7 +868,12 @@ export class Sim {
         if (o.lengthSq() < 1e-8) continue;
         o.normalize();
         const ax = m.axis.clone(); // joint axis (≈ roller axle) at rest
+        // the side of the roller the element meets: the outside-bottom for a roller across the path, the side facing
+        // the middle for a wheel spinning flat at a corner (a funnel wheel sweeps balls inward and back)
+        const lat = this.com.clone().sub(r.c).setY(0);
+        lat.addScaledVector(o, -lat.dot(o));
         let u = o.clone().add(new Vector3(0, -1, 0));
+        if (lat.length() > 0.02) u.add(lat.normalize());
         u.addScaledVector(ax, -u.dot(ax));
         if (u.lengthSq() < 1e-6) {
           u = new Vector3(0, -1, 0).addScaledVector(ax, -ax.y);
@@ -863,7 +912,7 @@ export class Sim {
   private buildField() {
     const R = this.R;
     const floor = this.world.createRigidBody(R.RigidBodyDesc.fixed());
-    this.world.createCollider(R.ColliderDesc.cuboid(HALF + 0.5, 0.05, HALF + 0.5).setTranslation(0, -0.05, 0).setFriction(0.9).setCollisionGroups(grp(GROUND, ROBOT | ELEM)), floor);
+    this.world.createCollider(R.ColliderDesc.cuboid(HALF + 0.5, 0.05, HALF + 0.5).setTranslation(0, -0.05, 0).setFriction(0.7).setFrictionCombineRule(R.CoefficientCombineRule.Min).setCollisionGroups(grp(GROUND, ROBOT | ELEM)), floor);
     const h = 0.31, t = 0.025;
     for (const [x, z, hx, hz] of [
       [0, HALF + t, HALF + t * 2, t],
@@ -894,7 +943,7 @@ export class Sim {
     );
     // squishy foam balls: the collider is a little smaller than the ball you see
     const col = this.world.createCollider(
-      this.R.ColliderDesc.ball(spec.r * 0.95).setMass(spec.m).setFriction(0.8).setRestitution(0.35).setCollisionGroups(grp(ELEM, GROUND | ROBOT | ELEM)),
+      this.R.ColliderDesc.ball(spec.r * 0.95).setMass(spec.m).setFriction(1.2).setRestitution(0.35).setCollisionGroups(grp(ELEM, GROUND | ROBOT | ELEM)),
       body,
     );
     const el: SimElement = { id: this.nextEl++, kind, r: spec.r, m: spec.m, body };
@@ -1121,15 +1170,24 @@ export class Sim {
       // a ball rolled in under it: the intake rides up over it (balls give ~4 mm before they push)
       const fp = this.floorPen(id, m.angle);
       const ball = fp > 0.0015 ? 0 : this.ballPen(id, m.angle);
-      const pen = fp > 0.0015 ? fp : ball > 0.006 ? ball : 0;
+      const pen = fp > 0.0015 ? fp : ball > 0.003 ? ball : 0;
       if (pen > 0) {
         const penAt = (a: number) => (fp > 0.0015 ? this.floorPen(id, a) : this.ballPen(id, a));
         const dir = penAt(m.angle + 0.01) < pen ? 1 : -1;
-        const to = m.angle + dir * 0.015;
-        // riding up over a ball (or out of the floor) still can't swing it through its stoppers / the frame
-        if (!(this.armShapes.has(id) && this.blockedAt(id, to) && !this.blockedAt(id, m.angle))) m.angle = to;
+        // it rides up as far as the ball pushes it, this step (a light frame on a foam ball doesn't lag behind: a ball
+        // shoved in under it fast would otherwise be crushed against the rigid roller core)
+        const a0 = m.angle;
+        for (let k = 0; k < 10; k++) {
+          const to = m.angle + dir * 0.01;
+          // riding up over a ball (or out of the floor) still can't swing it through its stoppers / the frame, nor
+          // tip it over the top (a ball lifts an intake, it doesn't flip it onto its back)
+          if (this.armShapes.has(id) && this.blockedAt(id, to) && !this.blockedAt(id, m.angle)) break;
+          if (fp <= 0.0015 && Math.abs(to) > 1.05 && Math.abs(to) > Math.abs(m.angle)) break;
+          m.angle = to;
+          if (penAt(m.angle) <= (fp > 0.0015 ? 0.0015 : 0.003)) break;
+        }
         m.omega = 0;
-        m.speed = 0;
+        m.speed = (m.angle - a0) / dt;
         continue;
       }
       const { tau, I } = this.swingTorque(m);
@@ -1162,9 +1220,13 @@ export class Sim {
     // mechanisms trail the chassis by a step and visibly slide back and forth as it speeds up / slows down)
     this.updateKinematics(dt, this.predictedChassis(dt));
     const lvPre = this.chassis.linvel(), avPre = this.chassis.angvel();
+    const elPre = this.elements.map((e) => e.body.linvel());
+    const elPos = this.elements.map((e) => e.body.translation());
     this.world.step();
+    this.unkick(elPre, dt, elPos);
     this.t += dt;
     this.calmChassis(lvPre, avPre);
+    this.unsandwich();
     this.pinch();
     this.calmElements(dt);
     this.syncWorld();
@@ -1211,6 +1273,124 @@ export class Sim {
    * between the robot and a wall, the floor or other balls stops the robot moving further into it (the robot's
    * velocity into the ball is removed, never added to). Without this the robot drove through pinned balls.
    */
+  /**
+   * The solver separates overlapping shapes with a velocity: a ball squeezed between two things that can't give (the
+   * floor, the frame, a roller's core) comes out at 10–20 m/s in one step. A real foam ball just squishes. A step can
+   * change a ball's velocity only as much as a real hit could: about what the robot parts round it move into it at.
+   */
+  private unkick(pre: { x: number; y: number; z: number }[], dt: number, pos0?: { x: number; y: number; z: number }[]) {
+    // the solver also pushes deep overlaps apart by moving the ball outright (no velocity at all): a ball sunk in a
+    // roller assembly pops 15 cm onto the frame in one step. It moves only as far as its speed takes it, plus a little
+    if (pos0)
+      this.elements.forEach((e, i) => {
+        const a = pos0[i], v0 = pre[i];
+        if (!a || !v0) return;
+        const v = e.body.linvel(), p = e.body.translation();
+        const ex = new Vector3((v0.x + v.x) * 0.5 * dt, (v0.y + v.y) * 0.5 * dt, (v0.z + v.z) * 0.5 * dt);
+        const off = new Vector3(p.x - a.x - ex.x, p.y - a.y - ex.y, p.z - a.z - ex.z);
+        const MAXC = 0.005;
+        if (off.length() <= MAXC) return;
+        off.setLength(off.length() - MAXC);
+        e.body.setTranslation({ x: p.x - off.x, y: p.y - off.y, z: p.z - off.z }, true);
+      });
+    const lv = this.chassis.linvel(), av = this.chassis.angvel();
+    const comW = this.com.clone().applyMatrix4(this.chassisMatrix());
+    const W = new Vector3(av.x, av.y, av.z);
+    const rollerBodies = new Set(this.rollers.map((r) => r.body));
+    this.elements.forEach((e, i) => {
+      const v0 = pre[i];
+      if (!v0) return;
+      const v = e.body.linvel();
+      const dv = new Vector3(v.x - v0.x, v.y - v0.y, v.z - v0.z);
+      const d = dv.length();
+      if (d < 1) return;
+      const p = e.body.translation();
+      const P = new Vector3(p.x, p.y, p.z);
+      // the robot's own motion there
+      let move = new Vector3(lv.x, lv.y, lv.z).add(W.clone().cross(P.clone().sub(comW))).length();
+      // swinging arms / frames near it (rollers turning on their axle only rub it: their core's rim speed)
+      for (const m of this.moving.values()) {
+        if (!m.rb || Math.abs(m.speed) < 0.5) continue;
+        const piv = m.pivot.clone().applyMatrix4(m.world);
+        const dist = P.distanceTo(piv);
+        const reach = this.armReach.get(m.rig.id) ?? 0;
+        if (dist > reach + e.r + 0.02) continue;
+        if (rollerBodies.has(m.rig.id)) {
+          for (const r of this.rollers) if (r.body === m.rig.id) move = Math.max(move, Math.abs(m.speed) * r.core);
+        } else move = Math.max(move, Math.abs(m.speed) * Math.min(reach, dist));
+      }
+      const allowed = 1.35 * move + 0.8 + 9.81 / 120;
+      if (d <= allowed) return;
+      const k = allowed / d;
+      e.body.setLinvel({ x: v0.x + dv.x * k, y: v0.y + dv.y * k, z: v0.z + dv.z * k }, true);
+      // the step already moved it at the solver's speed: take back the extra distance (no 10 cm jumps)
+      const back = (1 - k) * dt;
+      e.body.setTranslation({ x: p.x - dv.x * back, y: p.y - dv.y * back, z: p.z - dv.z * back }, true);
+      this.flings++;
+    });
+  }
+
+  /**
+   * A ball caught between the robot and the floor: both are immovable to it, so the solver can only push it into the
+   * floor, and it pops out underneath. A real foam ball squishes a little and squirts out sideways (ahead of a bar
+   * that's too low for it, out from under a plate). Keep it on the floor and move it out the way the robot pushes it.
+   */
+  private unsandwich() {
+    if (!this.elements.length) return;
+    const robot = this.robotHandles ??= new Set([this.chassis.handle, ...[...this.moving.values()].flatMap((m) => (m.rb ? [m.rb.handle] : []))]);
+    const lv = this.chassis.linvel(), av = this.chassis.angvel();
+    const t = this.chassis.translation();
+    const comW = this.com.clone().applyMatrix4(this.chassisMatrix());
+    for (const e of this.elements) {
+      const p = e.body.translation();
+      const rest = e.r * 0.95; // collider radius: the ball resting on the floor
+      const sunk = rest - p.y;
+      if (sunk < 0.003 || p.y > e.r * 2) continue;
+      // which way the robot is pushing it (robot -> ball, sideways part), deepest contacts first
+      const out = new Vector3();
+      let touching = false;
+      const col = e.body.collider(0);
+      if (!col) continue;
+      this.world.contactPairsWith(col, (other) => {
+        const par = other.parent();
+        if (!par || !robot.has(par.handle)) return;
+        this.world.contactPair(col, other, (man, flipped) => {
+          let deep = 0;
+          for (let i = 0; i < man.numContacts(); i++) deep = Math.max(deep, -man.contactDist(i));
+          if (man.numContacts() === 0) return;
+          touching = true;
+          const nn = man.normal();
+          const n = new Vector3(nn.x, nn.y, nn.z).multiplyScalar(flipped ? 1 : -1); // robot -> ball
+          out.addScaledVector(n.setY(0), Math.max(0.001, deep));
+        });
+      });
+      if (!touching) {
+        // nothing pressing it any more: just back onto the floor
+        e.body.setTranslation({ x: p.x, y: rest, z: p.z }, true);
+        const v = e.body.linvel();
+        if (v.y < 0) e.body.setLinvel({ x: v.x, y: 0, z: v.z }, true);
+        continue;
+      }
+      // pressed straight down (under a plate): out the way the robot is moving there, else away from its centre
+      if (out.lengthSq() < 1e-10) {
+        const rel = new Vector3(p.x, p.y, p.z).sub(comW);
+        out.set(lv.x, 0, lv.z).add(new Vector3(av.x, av.y, av.z).cross(rel).setY(0));
+        if (out.lengthSq() < 1e-8) out.set(p.x - t.x, 0, p.z - t.z);
+      }
+      out.normalize();
+      const step = Math.min(sunk, 0.006);
+      e.body.setTranslation({ x: p.x + out.x * step, y: Math.max(p.y, rest - 0.002), z: p.z + out.z * step }, true);
+      const v = e.body.linvel();
+      // it leaves at the robot's speed there, never faster than it came in
+      const rel = new Vector3(p.x, p.y, p.z).sub(comW);
+      const vr = new Vector3(lv.x, lv.y, lv.z).add(new Vector3(av.x, av.y, av.z).cross(rel));
+      const along = Math.max(0, vr.dot(out));
+      const vh = new Vector3(v.x, 0, v.z);
+      const keep = vh.addScaledVector(out, Math.max(0, along - vh.dot(out)));
+      e.body.setLinvel({ x: keep.x, y: Math.max(0, v.y), z: keep.z }, true);
+    }
+  }
+
   private pinch() {
     if (!this.elements.length) return;
     const SQUISH = 0.012;
@@ -1253,6 +1433,47 @@ export class Sim {
     }
   }
 
+  private touchesRobot(e: SimElement) {
+    const col = e.body.collider(0);
+    if (!col) return false;
+    const robot = this.robotHandles ??= new Set([this.chassis.handle, ...[...this.moving.values()].flatMap((m) => (m.rb ? [m.rb.handle] : []))]);
+    let hit = false;
+    this.world.contactPairsWith(col, (other) => {
+      if (hit) return;
+      const par = other.parent();
+      if (!par || !robot.has(par.handle)) return;
+      this.world.contactPair(col, other, (man) => {
+        for (let i = 0; i < man.numContacts(); i++) if (man.contactDist(i) < 0.002) hit = true;
+      });
+    });
+    return hit;
+  }
+  /** Fastest robot surface touching this ball (m/s): the rollers / tubing round it, plus the robot's own motion. */
+  private nearSurface(e: SimElement) {
+    const p = e.body.translation();
+    const P = new Vector3(p.x, p.y, p.z);
+    const lv = this.chassis.linvel(), av = this.chassis.angvel();
+    let v = Math.hypot(lv.x, lv.y, lv.z) + Math.hypot(av.x, av.y, av.z) * this.reach;
+    let fast = 0;
+    for (const r of this.rollers) {
+      const m = this.moving.get(r.body);
+      if (!m) continue;
+      const c = r.c.clone().applyMatrix4(m.world);
+      if (c.distanceTo(P) > r.R + e.r + Math.max(r.w, 0.02)) continue;
+      fast = Math.max(fast, Math.abs(m.speed) * r.R);
+    }
+    // a spinning gear / hub / arm right there: its rim speed
+    for (const m of this.moving.values()) {
+      if (!m.rb || Math.abs(m.speed) < 1) continue;
+      const piv = m.pivot.clone().applyMatrix4(m.world);
+      const reach = this.armReach.get(m.rig.id) ?? 0;
+      const d = P.distanceTo(piv);
+      if (d > reach + e.r + 0.01) continue;
+      fast = Math.max(fast, Math.abs(m.speed) * Math.min(reach, d));
+    }
+    return v + fast;
+  }
+
   /** Fastest surface the robot can hit a ball with right now (m/s): rollers, tubing, arm tips, the chassis. */
   private surfaceSpeed() {
     const lv = this.chassis.linvel(), av = this.chassis.angvel();
@@ -1289,12 +1510,17 @@ export class Sim {
       ema.multiplyScalar(0.75).add(new Vector3(lv.x, lv.y, lv.z).multiplyScalar(0.25));
       let s = Math.hypot(lv.x, lv.y, lv.z);
       let limit = Math.min(cap, prev + 1.5); // one step adds at most ~180 m/s² (a real hit is spread over a few ms)
+      // squeezed by the robot (against the floor, the frame, another roller): it leaves no faster than the robot parts
+      // round it move. The solver, given an overlap with two immovable things, would shoot it out at any speed
+      if (s > prev && s > 0.5 && this.touchesRobot(e)) limit = Math.min(limit, Math.max(prev, 1.1 * this.nearSurface(e) + 0.4));
       if (s > 1.5 && s > 2.5 * ema.length() + 0.3) limit = Math.min(limit, Math.max(1, 1.5 * ema.length()));
       const kc = s > limit ? limit / s : 1; // speed cap (all directions)
       if (kc < 1) this.flings++;
       const p = e.body.translation();
       let kh = kc, kw = 1, wy = 1;
-      if (p.y < e.r * 1.05) {
+      // free on the floor (nothing driving it: a ball an intake is spinning against the frame slips and climbs)
+      const driven = this.elDriven.has(e.id) || this.touchesRobot(e);
+      if (p.y < e.r * 1.05 && !driven) {
         // on the floor: rolling resistance slows the roll; a ball spinning on the spot stops quickly
         const h = Math.hypot(lv.x, lv.z) * kc;
         const kr = h > 1e-4 ? Math.max(0, 1 - (ROLL * dt) / h) : 0;
@@ -1302,7 +1528,9 @@ export class Sim {
         kw = kr;
         wy = Math.exp(-6 * dt);
       }
-      const wcap = (limit / e.r) * 1.2;
+      // spin: nothing on the robot moves faster than `surf`, so a ball's surface can't either (a ball spun past that
+      // by a wedge of contacts shoots off along the floor when the spin turns into roll)
+      const wcap = driven ? Math.min((limit / e.r) * 1.2, (1.1 * this.nearSurface(e) + 0.3) / e.r) : (limit / e.r) * 1.2;
       const w = Math.hypot(av.x, av.y, av.z) * kw;
       if (w > wcap) kw *= wcap / w;
       if (kh !== 1 || kc !== 1) e.body.setLinvel({ x: lv.x * kh, y: lv.y * kc, z: lv.z * kh }, true);
@@ -1310,6 +1538,7 @@ export class Sim {
       s = Math.min(s, limit);
       this.elPrevV.set(e.id, s);
     }
+    this.elDriven.clear(); // (tubing marks after this, rollers before the next one)
   }
 
   private traction(power: Record<number, number>, dt: number) {
@@ -1419,7 +1648,19 @@ export class Sim {
         const vs = spin.clone().cross(contact.clone().sub(c)).add(cv.clone().add(cw.clone().cross(contact.clone().sub(comW))));
         const relN = ve.clone().sub(vs).dot(n);
         const Fn = Math.max(0, k * Math.min(pen, r.squish + 0.006 + e.r * 0.1) - 0.6 * relN);
-        const Jn = n.clone().multiplyScalar(Fn * dt);
+        // a tube bent back by the ball pushes square to its own tip: mostly the way it's moving, less outward the less
+        // it's bent (θ: how far it folds back to clear the ball). A wheel's tread just pushes straight out
+        let push = n;
+        if (r.tube && spin.lengthSq() > 1e-6) {
+          const tan = spin.clone().cross(n).normalize(); // surface motion there
+          const th = Math.acos(Math.max(0, 1 - Math.min(pen, r.tube) / r.tube));
+          // (a ball already moving as fast as the tubes there isn't pushed on further: they can't flick it faster)
+          const us = vs.dot(tan), lag = Math.max(0, Math.min(1, (us - ve.dot(tan)) / Math.max(0.3, Math.abs(us))));
+          push = n.clone().multiplyScalar(Math.sin(th)).addScaledVector(tan, Math.cos(th) * lag);
+          if (push.lengthSq() < 1e-8) push = n;
+          else push.normalize().multiplyScalar(Math.max(Math.sin(th), lag > 0 ? 1 : 0));
+        }
+        const Jn = push.clone().multiplyScalar(Fn * dt);
         // grip: drag the ball's surface toward the roller's surface speed, limited by μ·Fn
         const avE = e.body.angvel();
         const relT = ve.clone().add(new Vector3(avE.x, avE.y, avE.z).cross(n.clone().multiplyScalar(-e.r))).sub(vs); // ball surface vs roller surface
@@ -1428,6 +1669,7 @@ export class Sim {
         const lim = r.grip * Math.max(Fn, e.m * G) * dt; // silicone / soft rubber on foam: μ ≈ 1.5–2.2
         if (want.length() > lim) want.setLength(lim);
         // squish pushes on the centre; grip acts on the ball's surface, so the ball rolls (it doesn't skid on the tiles)
+        this.elDriven.add(e.id);
         e.body.applyImpulse({ x: Jn.x, y: Jn.y, z: Jn.z }, true);
         const onBall = P.clone().addScaledVector(n, -e.r);
         e.body.applyImpulseAtPoint({ x: want.x, y: want.y, z: want.z }, { x: onBall.x, y: onBall.y, z: onBall.z }, true);

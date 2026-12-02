@@ -326,6 +326,20 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     if (roundish(j) && Math.abs(spinLine(j).d.dot(d)) > 0.995 && distToLine(spinLine(j).c, c, d) < 1) return false; // stacked on the same axle
     return boreOn(j, c, d);
   };
+  // a ServoBlock's hub turns with the servo inside it: a wheel / hub screwed onto that hub is the servo's output, not
+  // bolted to the block (only the block's frame holes, away from the spline, hold things still)
+  const servoHubs: { block: number; c: Vector3; d: Vector3 }[] = [];
+  nodes.forEach((n, ni) => {
+    if (hw[ni] || !isServo(n.rp.part)) return;
+    const near = n.box.clone().expandByScalar(3);
+    const c = new Vector3().applyMatrix4(n.m);
+    const d = new Vector3(0, 1, 0).applyQuaternion(n.q).normalize();
+    nodes.forEach((o, oi) => {
+      if (oi !== ni && !hw[oi] && isServoBlock(o.rp.part) && o.box.intersectsBox(near)) servoHubs.push({ block: oi, c, d });
+    });
+  });
+  const onServoHub = (i: number, j: number, pos: Vector3) =>
+    servoHubs.some((h) => (h.block === i || h.block === j) && distToLine(pos, h.c, h.d) < 16 && pos.clone().sub(h.c).dot(h.d) > 0);
   nodes.forEach((n, i) => {
     if (hw[i]) return;
     for (const s of n.snaps) {
@@ -354,6 +368,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
                 // inner race turns in it
                 if ((bearingLike(i) && !s.snap.male) || (bearingLike(t.i) && !t.s.snap.male)) continue;
                 if (!screwed(s.pos) && (spinsAgainst(i, t.i) || spinsAgainst(t.i, i))) continue;
+                if (onServoHub(i, t.i, s.pos)) continue;
                 const ca = axleContact(i, t.i), cb = !ca && axleContact(t.i, i);
                 if (ca || cb) {
                   const [a, b] = ca ? [i, t.i] : [t.i, i];
@@ -406,15 +421,17 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     // a gear / wheel bolted flat on the plate its own axle runs through: that one is decided like a face contact
     // (deferred, below) so screws lined up by chance never weld a turning part to its support
     const axlePair = (a: number, b: number) => axleContact(a, b) || axleContact(b, a);
-    let skipped = false;
+    let skipped = false, hubbed = false;
     if (!through.some((x) => bearingLike(x.j)))
       for (let a = 0; a < through.length; a++)
         for (let b = a + 1; b < through.length; b++) {
-          if (axlePair(through[a].j, through[b].j)) skipped = true;
+          if (onServoHub(through[a].j, through[b].j, ax.o)) hubbed = true;
+          else if (axlePair(through[a].j, through[b].j)) skipped = true;
           else rigid.union(through[a].j, through[b].j, 'screw');
         }
     // the screw rides with the part its head sits on (with the frame when that's a part that may turn past it)
-    const home = skipped ? (through.find((x) => !roundish(x.j)) ?? through[0]) : through[0];
+    // (a screw into a ServoBlock's hub turns with the hub: it rides with what it holds on, not the block)
+    const home = hubbed ? (through.find((x) => !isServoBlock(nodes[x.j].rp.part)) ?? through[0]) : skipped ? (through.find((x) => !roundish(x.j)) ?? through[0]) : through[0];
     rigid.union(i, home.j, 'screw head');
   });
 
