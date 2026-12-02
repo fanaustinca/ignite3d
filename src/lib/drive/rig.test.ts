@@ -1245,3 +1245,71 @@ describe.skipIf(!real)('Live Test servos', () => {
     expect(cr.role).toBe('spinner');
   });
 });
+
+describe.skipIf(!real)('Live Test custom parts', () => {
+  // a 4 mm printed plate, modelled from a corner (as most STLs are): its origin is not its centre
+  const T = 4, W = 120;
+  const plateTris = (L: number) => {
+    const a = [0, 0, 0], b = [L, T, W];
+    const v = (i: number) => [i & 1 ? b[0] : a[0], i & 2 ? b[1] : a[1], i & 4 ? b[2] : a[2]];
+    const out: number[] = [];
+    for (const [p, q, r, s] of [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]) out.push(...v(p), ...v(q), ...v(r), ...v(p), ...v(r), ...v(s));
+    return new Float32Array(out);
+  };
+  it('an uploaded part drawn from a corner sits where its mesh is, and a fast ball can’t sink into it', async () => {
+    const { withMeshBounds } = await import('../../services/robotCheck');
+    const { setVisual } = await import('../../services/assetLoader');
+    const { Box3: B3, BufferGeometry, Float32BufferAttribute, MeshStandardMaterial } = await import('three');
+    // laid flat across the top of the example robot's frame, the whole length of it
+    const list = buildExampleRobot(cat);
+    const boxes = list.flatMap((i) => {
+      const p = cat[i.sku];
+      return p.bounds && !isHardware(p) && p.category !== 'Wheels' ? [new B3(new Vector3(...p.bounds[0]), new Vector3(...p.bounds[1])).applyMatrix4(instanceMatrix(i))] : [];
+    });
+    const all = boxes.reduce((u, b) => u.union(b), new B3());
+    const mid = all.getCenter(new Vector3());
+    const L = Math.round(all.max.x - all.min.x);
+    let top = -Infinity;
+    // (on the screw heads too)
+    for (const i of list) {
+      const p = cat[i.sku];
+      if (!p.bounds || p.category === 'Wheels') continue;
+      const b = new B3(new Vector3(...p.bounds[0]), new Vector3(...p.bounds[1])).applyMatrix4(instanceMatrix(i));
+      if (b.min.z < mid.z + W / 2 && b.max.z > mid.z - W / 2) top = Math.max(top, b.max.y);
+    }
+    const tri = plateTris(L);
+    const g = new BufferGeometry();
+    g.setAttribute('position', new Float32BufferAttribute(tri, 3));
+    g.computeBoundingBox();
+    // saved by an older version: its size only, no bounds
+    const plate: CatalogPart = { sku: '9000-4242-0001', name: 'Printed shelf', category: 'Custom', isCustom: true, dimensions: [L, T, W], massGrams: 30, priceUsd: 0, snapPoints: [] };
+    setVisual(plate.sku, { meshes: [{ geometry: g, material: new MeshStandardMaterial() }], source: 'custom', bounds: g.boundingBox!.clone() });
+    const c2 = withMeshBounds({ ...cat, [plate.sku]: plate });
+    expect(c2[plate.sku].bounds).toEqual([[0, 0, 0], [L, T, W]]);
+    // tilted up 35° like a ramp, its low edge resting on the frame
+    const tilt = new Quaternion().setFromAxisAngle(new Vector3(0, 0, 1), (35 * Math.PI) / 180);
+    const origin = new Vector3(all.min.x, top - 0.5, mid.z - W / 2);
+    const inst: PlacedInstance = { instanceId: 'SHELF', sku: plate.sku, position: origin.toArray() as [number, number, number], quaternion: [tilt.x, tilt.y, tilt.z, tilt.w], hidden: false, ghosted: false };
+    const rig = buildRig0([...list, inst], c2);
+    expect(rig.bodies.some((b) => b.parts.some((p) => p.instanceId === 'SHELF')), rig.notes.join(' | ')).toBe(true);
+    expect(rig.notes.join(' ')).not.toMatch(/below the drive wheels|doesn’t touch the robot/);
+    const R = await loadRapier();
+    const sim = new Sim(R, rig, c2, (p) => (p.sku === plate.sku ? { triangles: tri } : null));
+    for (let i = 0; i < 30; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    const M = sim.chassisMatrix();
+    const local = (x: number, y: number, z: number) => new Vector3(x, y, z).applyQuaternion(tilt).add(origin);
+    const surf = local(120, T, W / 2).multiplyScalar(0.001).applyMatrix4(M);
+    const up = local(120, T + 1, W / 2).multiplyScalar(0.001).applyMatrix4(M).sub(surf).normalize();
+    // a ball flung at it by a transfer at 3.6 m/s (30 mm a step), 4 mm short of touching
+    const e = sim.addElement('pollen', surf.clone().addScaledVector(up, 0.0356 * 0.95 + 0.004));
+    let deepest = Infinity;
+    for (let i = 0; i < 20; i++) {
+      if (i < 2) e.body.setLinvel({ x: -up.x * 3.6, y: -up.y * 3.6, z: -up.z * 3.6 }, true);
+      sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+      const p = e.body.translation();
+      deepest = Math.min(deepest, new Vector3(p.x, p.y, p.z).sub(surf).dot(up));
+    }
+    expect(deepest, 'the ball stops on the plate (it doesn’t sink 2 cm in, or through)').toBeGreaterThan(0.0356 * 0.95 - 0.006);
+    sim.dispose();
+  });
+});

@@ -35,7 +35,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { Gamepad2, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCadStore } from '../store/useCadStore';
 import { gameElement } from '../lib/gameElements';
-import { ensureMeshes, meshOf } from '../services/robotCheck';
+import { ensureMeshes, meshOf, withMeshBounds } from '../services/robotCheck';
 import { rigVisual } from '../services/assetLoader';
 import { instanceMatrix } from '../lib/snap';
 import { buildRig, isHardware, type Actuator, type Rig, type RoleOverride, type ServoMode } from '../lib/drive/rig';
@@ -168,7 +168,7 @@ export default function TestDrive() {
         await ensureMeshes(insts.map((i) => i.sku));
         if (disposed) return;
         setStatus({ phase: 'loading', msg: 'Finding motors, gears and wheels…' });
-        const catalog = useCadStore.getState().catalog;
+        const catalog = withMeshBounds(useCadStore.getState().catalog);
         const [rk, sk] = JSON.parse(rolesKey) as [Record<string, RoleOverride>, Record<string, ServoMode>];
         const r = buildRig(insts, catalog, { roles: rk, servoModes: sk });
         setTargets({});

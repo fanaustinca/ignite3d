@@ -199,6 +199,8 @@ export function UploadStudio() {
       name: meta.name.trim() || fileName.replace(/\.\w+$/, ''),
       category: 'Custom',
       dimensions: [size.x, size.y, size.z].map((x) => Math.round(x * 100) / 100) as Vec3,
+      // where the mesh actually sits (an STL is often drawn from a corner, not centred on its origin)
+      bounds: [bounds.min.toArray() as Vec3, bounds.max.toArray() as Vec3],
       massGrams: Number(meta.mass) || 0,
       priceUsd: Number(meta.price) || 0,
       snapPoints: holes,

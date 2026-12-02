@@ -222,6 +222,9 @@ export class Sim {
     // more solver passes + CCD substeps: a ball wedged between an intake and the frame settles instead of popping out
     this.world.integrationParameters.numSolverIterations = 8;
     this.world.integrationParameters.maxCcdSubsteps = 4;
+    // contacts are found this far ahead (default 2 mm): a ball moving 3 m/s covers 25 mm a step, and without a contact
+    // waiting for it, it sinks that deep into a thin plate (a printed ramp) before anything pushes back — or through it
+    this.world.integrationParameters.normalizedPredictionDistance = 0.03;
     this.buildField();
     const chassis = rig.bodies.find((b) => b.label === 'Chassis')!;
     this.chassisId = chassis.id;
@@ -338,7 +341,9 @@ export class Sim {
         // (that's how a ball spun by an intake wheel climbs a row of rollers), steel doesn't
         const wiStill = !roundOnAxis ? wheelInfo(p.part) : null;
         const roundStill = !roundOnAxis && (!!wiStill || /\b(REX|D|round)\s+shaft\b/i.test(p.part.name));
-        const elemCols = roundOnAxis && owner !== chassis.id ? roundCollider(R, p.part, p.inst) : roundStill ? roundCollider(R, p.part, p.inst) : boxColliders(R, p.part, p.inst, meshOf);
+        // an uploaded part (a printed ramp, a curved guide) is often sloped or curved: as boxes it would be a staircase
+        // that stops a ball dead, so balls meet its real surface
+        const elemCols = roundOnAxis && owner !== chassis.id ? roundCollider(R, p.part, p.inst) : roundStill ? roundCollider(R, p.part, p.inst) : p.part.isCustom ? (meshColliders(R, p.part, p.inst, meshOf) ?? boxColliders(R, p.part, p.inst, meshOf)) : boxColliders(R, p.part, p.inst, meshOf);
         const frE = roundStill ? (wiStill ? 1.2 : 0.3) : fr;
         for (const d of elemCols ?? (hull ? [hull] : [])) {
           d.setFriction(frE).setFrictionCombineRule(R.CoefficientCombineRule.Min).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, ELEM));
@@ -813,6 +818,31 @@ export class Sim {
    * For each intake: which spin direction pulls elements in. Elements arrive from outside the robot and from below
    * (on the floor), so look at the roller surface on that side and make it move toward the robot's centre.
    */
+  /**
+   * Is there a ramp / plate under these rollers, a ball's width below their reach? Then balls are carried up between
+   * the two (the rollers' bottoms move away from the intake); with nothing under them they can only go up the front.
+   */
+  private rampUnder(rs: SimRoller[]) {
+    if (!rs.length) return false;
+    this.world.updateSceneQueries();
+    const cm = this.chassisMatrix();
+    const down = new Vector3(0, -1, 0).transformDirection(cm);
+    const spin = new Set(rs.map((r) => r.body));
+    const ball = ELEMENTS.pollen.r * 2;
+    for (const r of rs) {
+      const o = r.c.clone().applyMatrix4(cm);
+      const h = this.world.castRay(new this.R.Ray(o, down), r.R + ball + 0.03, true, undefined, grp(ELEM, ROBOT), undefined, undefined, (c) => {
+        const par = c.parent();
+        if (!par) return false;
+        // not the rollers themselves (their own hub / shaft)
+        for (const [id, m] of this.moving) if (m.rb && m.rb.handle === par.handle && spin.has(id)) return false;
+        return true;
+      });
+      if (h && h.timeOfImpact > r.R * 0.6) return true;
+    }
+    return false;
+  }
+
   private computeInSigns() {
     // the flow: elements come in at the lowest rollers (the intake) and move on from there. Every roller pulls them the
     // same way — away from the intake's side of the robot — so a transfer sitting near the robot's centre still
@@ -843,7 +873,7 @@ export class Sim {
         const lo = mine.reduce((i, _r, k) => (along[k] > along[i] ? k : i), 0); // nearest the intake
         const hi = mine.reduce((i, _r, k) => (along[k] < along[i] ? k : i), 0); // furthest back
         const dx = along[lo] - along[hi], dy = mine[hi].c.y - mine[lo].c.y;
-        if (dx > 0.04 && dy > 0.5 * dx) {
+        if (dx > 0.04 && dy > 0.5 * dx && !this.rampUnder(mine.filter((_r, k) => k !== lo))) {
           let up = 0;
           for (const r of mine) {
             const m = this.moving.get(r.body)!;
@@ -1286,7 +1316,8 @@ export class Sim {
         const a = pos0[i], v0 = pre[i];
         if (!a || !v0) return;
         const v = e.body.linvel(), p = e.body.translation();
-        const ex = new Vector3((v0.x + v.x) * 0.5 * dt, (v0.y + v.y) * 0.5 * dt, (v0.z + v.z) * 0.5 * dt);
+        // Rapier moves a body by its velocity after the solve: anything past that is the overlap push-out
+        const ex = new Vector3(v.x * dt, v.y * dt, v.z * dt);
         const off = new Vector3(p.x - a.x - ex.x, p.y - a.y - ex.y, p.z - a.z - ex.z);
         const MAXC = 0.005;
         if (off.length() <= MAXC) return;
@@ -1301,8 +1332,10 @@ export class Sim {
       const v0 = pre[i];
       if (!v0) return;
       const v = e.body.linvel();
-      const dv = new Vector3(v.x - v0.x, v.y - v0.y, v.z - v0.z);
-      const d = dv.length();
+      // only a ball sped UP out of nowhere is a kick: one stopped (or turned) by a fixed part lost speed, and giving it
+      // that speed back drove it into the part, step after step, until it came out the other side
+      const s0 = Math.hypot(v0.x, v0.y, v0.z), s1 = Math.hypot(v.x, v.y, v.z);
+      const d = s1 - s0;
       if (d < 1) return;
       const p = e.body.translation();
       const P = new Vector3(p.x, p.y, p.z);
@@ -1321,11 +1354,11 @@ export class Sim {
       }
       const allowed = 1.35 * move + 0.8 + 9.81 / 120;
       if (d <= allowed) return;
-      const k = allowed / d;
-      e.body.setLinvel({ x: v0.x + dv.x * k, y: v0.y + dv.y * k, z: v0.z + dv.z * k }, true);
+      const k = (s0 + allowed) / s1;
+      e.body.setLinvel({ x: v.x * k, y: v.y * k, z: v.z * k }, true);
       // the step already moved it at the solver's speed: take back the extra distance (no 10 cm jumps)
       const back = (1 - k) * dt;
-      e.body.setTranslation({ x: p.x - dv.x * back, y: p.y - dv.y * back, z: p.z - dv.z * back }, true);
+      e.body.setTranslation({ x: p.x - v.x * back, y: p.y - v.y * back, z: p.z - v.z * back }, true);
       this.flings++;
     });
   }
@@ -1780,6 +1813,28 @@ function boxColliders(R: R, part: CatalogPart, inst: { position: [number, number
       .setTranslation(c.x, c.y, c.z)
       .setRotation({ x: q.x, y: q.y, z: q.z, w: q.w });
   });
+}
+
+/**
+ * An uploaded part's own surface: its triangles, in CAD world metres. Exact for slopes and curves (contacts found
+ * 30 mm ahead keep a ball from getting inside the shell).
+ */
+function meshColliders(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
+  const tri = meshOf(part)?.triangles;
+  if (!tri || tri.length < 36) return null;
+  const M = instanceMatrix(inst);
+  const v = new Float32Array(tri.length);
+  const w = new Vector3();
+  for (let i = 0; i < tri.length; i += 3) {
+    w.set(tri[i], tri[i + 1], tri[i + 2]).applyMatrix4(M).multiplyScalar(MM);
+    v[i] = w.x;
+    v[i + 1] = w.y;
+    v[i + 2] = w.z;
+  }
+  const idx = new Uint32Array(tri.length / 3);
+  for (let i = 0; i < idx.length; i++) idx[i] = i;
+  const mesh = R.ColliderDesc.trimesh(v, idx);
+  return mesh ? [mesh] : null;
 }
 
 /** A round part spinning on its own axis (gear, hub, sprocket, shaft): one smooth cylinder. */

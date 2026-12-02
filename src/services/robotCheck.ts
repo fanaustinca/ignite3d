@@ -1,6 +1,6 @@
 // Robot Check: collision detection (live, incremental) + structure & stability report.
 import { create } from 'zustand';
-import type { CatalogPart, PlacedInstance } from '../types/cad';
+import type { CatalogPart, PlacedInstance, Vec3 } from '../types/cad';
 import { useCadStore } from '../store/useCadStore';
 import { fetchGlbVisual, peekVisual, rigVisual, visualTriangles, type PartVisual } from './assetLoader';
 import { ensureAllSnaps } from './visuals';
@@ -84,6 +84,25 @@ export function meshOf(part: CatalogPart) {
   return { triangles: t };
 }
 
+/**
+ * The catalogue with every uploaded part's true extent taken from its mesh. A custom part only records its size, so
+ * it was taken to be centred on its origin; an STL drawn from a corner then sat somewhere else entirely in Live Test
+ * (left out as "not touching the robot", or welded to the wrong part), and balls went straight through it.
+ */
+export function withMeshBounds(catalog: Record<string, CatalogPart>): Record<string, CatalogPart> {
+  let out = catalog;
+  for (const [sku, p] of Object.entries(catalog)) {
+    if (!p.isCustom) continue;
+    const v = peekVisual(sku);
+    if (!v || v.source === 'procedural' || !v.bounds || v.bounds.isEmpty()) continue;
+    const b: [Vec3, Vec3] = [v.bounds.min.toArray() as Vec3, v.bounds.max.toArray() as Vec3];
+    if (p.bounds && p.bounds.every((c, i) => c.every((x, k) => Math.abs(x - b[i][k]) < 0.01))) continue;
+    if (out === catalog) out = { ...catalog };
+    out[sku] = { ...p, bounds: b };
+  }
+  return out;
+}
+
 const meshTried = new Set<string>();
 /** Load real meshes + snaps for every SKU in the build (each SKU is tried once; procedural fallback otherwise). */
 export async function ensureMeshes(skus: string[]) {
@@ -92,7 +111,8 @@ export async function ensureMeshes(skus: string[]) {
   await ensureAllSnaps(uniq);
   const todo = uniq.filter((s) => {
     const v = peekVisual(s);
-    return st.catalog[s] && !st.catalog[s].isCustom && (!v || v.source === 'procedural') && !meshTried.has(s);
+    // custom parts too: their mesh comes from this browser's cache (never the network)
+    return st.catalog[s] && (!v || v.source === 'procedural') && !meshTried.has(s);
   });
   for (const s of todo) meshTried.add(s);
   let i = 0;
@@ -124,12 +144,12 @@ export async function runRobotCheck() {
     const st = useCadStore.getState();
     const instances = st.instances;
     const col = useCheckStore.getState().live
-      ? await findCollisions(instances, st.catalog, meshOf, {
+      ? await findCollisions(instances, withMeshBounds(st.catalog), meshOf, {
           onProgress: (d, t) => id === runId && useCheckStore.getState().set({ progress: t ? d / t : 1 }),
         })
       : { collisions: [], ms: 0, pairsChecked: 0 };
     if (id !== runId) return;
-    const report = analyzeStructure(instances, st.catalog, meshOf);
+    const report = analyzeStructure(instances, withMeshBounds(st.catalog), meshOf);
     const fresh = useCadStore.getState().instances === instances;
     useCheckStore.getState().set({ collisions: col.collisions, collisionsFresh: fresh, report, reportStale: !fresh, running: false, progress: 1 });
     lastChecked = new Map(instances.map((i) => [i.instanceId, poseOf(i)]));
@@ -170,7 +190,7 @@ async function liveCheck() {
         liveAgain = true;
         return;
       }
-      const res = await findCollisions(instances, st2.catalog, meshOf, { only: changed });
+      const res = await findCollisions(instances, withMeshBounds(st2.catalog), meshOf, { only: changed });
       if (useCadStore.getState().instances !== instances) {
         liveAgain = true;
         return;
@@ -209,7 +229,7 @@ function schedule(ms: number) {
 /** Structure report is cheap: recompute whenever the panel is open and the build changed. */
 function refreshReport() {
   const st = useCadStore.getState();
-  useCheckStore.getState().set({ report: analyzeStructure(st.instances, st.catalog, meshOf), reportStale: false });
+  useCheckStore.getState().set({ report: analyzeStructure(st.instances, withMeshBounds(st.catalog), meshOf), reportStale: false });
 }
 
 let started = false;
