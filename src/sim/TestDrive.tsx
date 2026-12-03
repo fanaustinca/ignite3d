@@ -16,6 +16,7 @@ import {
   Material,
   Matrix4,
   Mesh,
+  MeshBasicMaterial,
   MeshStandardMaterial,
   PerspectiveCamera,
   Quaternion,
@@ -36,13 +37,17 @@ import { Gamepad2, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCadStore } from '../store/useCadStore';
 import { gameElement } from '../lib/gameElements';
 import { ensureMeshes, meshOf, withMeshBounds } from '../services/robotCheck';
-import { rigVisual } from '../services/assetLoader';
+import { peekVisual, rigVisual } from '../services/assetLoader';
+import { drawGeometry, liteify, liteSettled, shadowGeometry } from '../services/liteMesh';
 import { instanceMatrix } from '../lib/snap';
 import { buildRig, isHardware, type Actuator, type Rig, type RoleOverride, type ServoMode } from '../lib/drive/rig';
 import { chainKind, chainLinkMatrices, linkGeometry } from '../lib/chain';
 import { ELEMENTS, FIELD_TILES, HALF, loadRapier, MM, Sim, TILE, type Commands, type ElementKind, type Telemetry } from './engine';
 import { Btn } from '../components/ui';
 import { TUBING_HOLDER_COLOR } from '../lib/tubing';
+
+/** Layer of the coarse shadow-casting copies of the robot (the main camera never draws them). */
+const SHADOW_LAYER = 1;
 
 const KEY_PAIRS: [string, string][] = [
   ['1', '2'],
@@ -166,6 +171,15 @@ export default function TestDrive() {
         const insts = st.instances.filter((i) => !i.hidden && !i.ghosted);
         if (!insts.length) throw new Error('Build a robot first — the scene is empty.');
         await ensureMeshes(insts.map((i) => i.sku));
+        // the lighter drawing meshes (simplified in the background) and much coarser shadow-casting ones make the
+        // frames far cheaper: wait for them
+        await liteSettled();
+        for (const sku of new Set(insts.map((i) => i.sku))) {
+          const part = st.catalog[sku];
+          const v = part && peekVisual(sku);
+          if (v) void liteify(v.meshes, 'shadow');
+        }
+        await liteSettled();
         if (disposed) return;
         setStatus({ phase: 'loading', msg: 'Finding motors, gears and wheels…' });
         const catalog = withMeshBounds(useCadStore.getState().catalog);
@@ -203,6 +217,9 @@ export default function TestDrive() {
         sun.position.set(1.5, 3, 1);
         sun.castShadow = true;
         sun.shadow.mapSize.set(2048, 2048);
+        // robot parts cast shadows from coarse copies that only the shadow camera sees
+        sun.shadow.camera.layers.enable(SHADOW_LAYER);
+        const shadowCasterMat = new MeshBasicMaterial({ colorWrite: false });
         const sc = sun.shadow.camera;
         sc.left = sc.bottom = -HALF - 0.3;
         sc.right = sc.top = HALF + 0.3;
@@ -238,36 +255,50 @@ export default function TestDrive() {
           if (!b.parts.length) continue;
           const g = new Group();
           g.matrixAutoUpdate = false;
-          // one merged mesh per material (and shadow / no shadow) per body: a few draw calls instead of hundreds
-          const batches = new Map<string, { material: Material; shadow: boolean; geos: BufferGeometry[] }>();
+          // one merged mesh per material per body: a few draw calls instead of hundreds. Shadows are cast by a
+          // separate, much coarser copy (one merged mesh per body, on the shadow-only layer)
+          const batches = new Map<string, { material: Material; geos: BufferGeometry[] }>();
+          const shadowGeos: BufferGeometry[] = [];
+          const bake = (geometry: BufferGeometry, m: Matrix4, normals: boolean) => {
+            const geo = new BufferGeometry();
+            const src = geometry.index ? geometry.toNonIndexed() : geometry;
+            geo.setAttribute('position', src.getAttribute('position').clone());
+            if (normals) {
+              if (src.getAttribute('normal')) geo.setAttribute('normal', src.getAttribute('normal').clone());
+              else geo.computeVertexNormals();
+            }
+            return geo.applyMatrix4(m);
+          };
           for (const p of b.parts) {
             const v = rigVisual(p.part);
             const m = instanceMatrix(p.inst);
-            for (const { geometry, material } of v.meshes) {
+            for (const vm of v.meshes) {
+              const { material } = vm;
               // surgical tubing: only the holder here; the tubes are drawn bent (below)
               if (p.part.tubing && (material as MeshStandardMaterial).color?.getHexString() !== new Color(TUBING_HOLDER_COLOR).getHexString()) continue;
-              const shadow = !isHardware(p.part);
               const mat = Array.isArray(material) ? material[0] : material;
-              const key = `${mat.uuid}:${shadow}`;
-              const geo = new BufferGeometry();
-              const src = geometry.index ? geometry.toNonIndexed() : geometry;
-              geo.setAttribute('position', src.getAttribute('position').clone());
-              if (src.getAttribute('normal')) geo.setAttribute('normal', src.getAttribute('normal').clone());
-              else geo.computeVertexNormals();
-              geo.applyMatrix4(m);
-              (batches.get(key) ?? batches.set(key, { material: mat, shadow, geos: [] }).get(key)!).geos.push(geo);
+              (batches.get(mat.uuid) ?? batches.set(mat.uuid, { material: mat, geos: [] }).get(mat.uuid)!).geos.push(bake(drawGeometry(vm), m, true));
+              // screws / nuts / small hardware cast no shadow
+              if (!isHardware(p.part)) shadowGeos.push(bake(shadowGeometry(vm), m, false));
             }
           }
-          for (const { material, shadow, geos } of batches.values()) {
-            const merged = (geos.length > 1 ? mergeGeometries(geos, false) : geos[0]) ?? null;
-            const list = merged ? [merged] : geos;
-            for (const geo of list) {
+          const mergeAll = (geos: BufferGeometry[]) => {
+            const merged = geos.length > 1 ? mergeGeometries(geos, false) : geos[0];
+            if (merged && geos.length > 1) for (const x of geos) x.dispose();
+            return merged ? [merged] : geos;
+          };
+          for (const { material, geos } of batches.values())
+            for (const geo of mergeAll(geos)) {
               const mesh = new Mesh(geo, material);
               mesh.matrixAutoUpdate = false;
-              mesh.castShadow = shadow;
               g.add(mesh);
             }
-            if (merged && geos.length > 1) for (const x of geos) x.dispose();
+          for (const geo of shadowGeos.length ? mergeAll(shadowGeos) : []) {
+            const mesh = new Mesh(geo, shadowCasterMat);
+            mesh.matrixAutoUpdate = false;
+            mesh.castShadow = true;
+            mesh.layers.set(SHADOW_LAYER);
+            g.add(mesh);
           }
           scene.add(g);
           groups.set(b.id, g);

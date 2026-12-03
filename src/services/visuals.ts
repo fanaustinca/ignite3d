@@ -1,7 +1,16 @@
 // Bridges the asset loader and the store: requests .glb upgrades and tracks status.
 import { useEffect, useMemo } from 'react';
 import { useCadStore } from '../store/useCadStore';
-import { fetchGlbVisual, fetchPartSnaps, visualFor, type PartVisual } from './assetLoader';
+import { fetchGlbVisual, fetchPartSnaps, onLiteMeshes, visualFor, type PartVisual } from './assetLoader';
+
+// lighter drawing meshes arrive in the background: redraw with them (batched, they come a few at a time)
+let liteBump: ReturnType<typeof setTimeout> | null = null;
+onLiteMeshes(() => {
+  liteBump ??= setTimeout(() => {
+    liteBump = null;
+    useCadStore.getState().bumpVisuals();
+  }, 150);
+});
 
 const attempted = new Set<string>();
 

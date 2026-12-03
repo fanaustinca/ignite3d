@@ -183,6 +183,7 @@ export class Sim {
   /** Hard stops: hull shapes of arm parts (by moving body) and of everything they could hit. */
   private armShapes = new Map<number, StopShape[]>();
   private obstacles: StopShape[] = [];
+  private obstaclesFor = new Map<number, number[]>();
   /** Arm shape × obstacle pairs that already overlap at rest, with how deep (m): they may not get deeper. */
   private restOverlap = new Map<string, number>();
   private meshed = new Set<string>();
@@ -505,6 +506,9 @@ export class Sim {
     const shapes = this.armShapes.get(id);
     if (!shapes?.length) return false;
     const M = this.relPose(id, angle);
+    // the arm's parts where they'd be, and the box round all of them (most obstacles are nowhere near it)
+    const boxes = shapes.map((a) => a.box.clone().applyMatrix4(M));
+    const all = boxes.reduce((u, b) => u.union(b), new Box3());
     const poses = new Map<number, Matrix4>();
     const poseOf = (owner: number) => {
       if (owner === this.chassisId) return IDENT;
@@ -512,13 +516,24 @@ export class Sim {
       if (!p) poses.set(owner, (p = this.relPose(owner)));
       return p;
     };
-    for (const [k, a] of shapes.entries()) {
-      const ab = a.box.clone().applyMatrix4(M);
-      for (const [j, o] of this.obstacles.entries()) {
-        if (o.owner === id || this.meshed.has(`${id}:${o.owner}`)) continue;
-        if (o.owner !== this.chassisId && this.related(id, o.owner)) continue;
-        const P = poseOf(o.owner);
-        if (!ab.intersectsBox(o.box.clone().applyMatrix4(P))) continue;
+    const ob = new Box3();
+    let cand = this.obstaclesFor.get(id);
+    if (!cand) {
+      // what it can hit never changes: not itself, not parts it's meshed with, not its own parents / children
+      cand = [...this.obstacles.keys()].filter((j) => {
+        const o = this.obstacles[j];
+        return o.owner !== id && !this.meshed.has(`${id}:${o.owner}`) && (o.owner === this.chassisId || !this.related(id, o.owner));
+      });
+      this.obstaclesFor.set(id, cand);
+    }
+    for (const j of cand) {
+      const o = this.obstacles[j];
+      const P = poseOf(o.owner);
+      if (P === IDENT) ob.copy(o.box);
+      else ob.copy(o.box).applyMatrix4(P);
+      if (!all.intersectsBox(ob)) continue;
+      for (const [k, a] of shapes.entries()) {
+        if (!boxes[k].intersectsBox(ob)) continue;
         const rest = this.restOverlap.get(`${id}:${k}:${j}`);
         if (rest === undefined ? intersects(a, M, o, P) : depth(a, M, o, P) > rest + 0.0008) return true;
       }

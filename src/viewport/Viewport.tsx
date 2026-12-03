@@ -35,6 +35,7 @@ import { bestAlignment, occupiedFaces } from '../lib/placement';
 import type { CatalogPart, PlacedInstance, Quat, SnapPoint, Vec3 } from '../types/cad';
 import { useVisual } from '../services/visuals';
 import { visualFor } from '../services/assetLoader';
+import { drawGeometry } from '../services/liteMesh';
 import { compatible, instanceMatrix, mateTransform, q4, SNAP_COLORS, toQuat, toVec3, v3, worldSnaps, type WorldSnap } from '../lib/snap';
 import { instanceWorldBox, massProps, robotBounds, sizeCheck, SIZE_LIMIT_MM } from '../lib/metrics';
 import { useCheckStore } from '../services/robotCheck';
@@ -104,13 +105,13 @@ function SkuBatch({ sku, list, mode }: { sku: string; list: PlacedInstance[]; mo
   return (
     <>
       {visual.meshes.map((m, k) => (
-        <InstancedPart key={`${k}-${visual.source}`} geometry={m.geometry} material={mode === 'xray' ? xrayMaterial(m.material) : m.material} list={list} />
+        <InstancedPart key={`${k}-${visual.source}-${m.lite ? 'lite' : 'full'}`} geometry={drawGeometry(m)} pickGeometry={m.geometry} material={mode === 'xray' ? xrayMaterial(m.material) : m.material} list={list} />
       ))}
     </>
   );
 }
 
-function InstancedPart({ geometry, material, list }: { geometry: Mesh['geometry']; material: Material; list: PlacedInstance[] }) {
+function InstancedPart({ geometry, pickGeometry, material, list }: { geometry: Mesh['geometry']; pickGeometry: Mesh['geometry']; material: Material; list: PlacedInstance[] }) {
   const ref = useRef<InstancedMesh>(null);
   const cap = Math.max(1, list.length);
   useLayoutEffect(() => {
@@ -127,7 +128,24 @@ function InstancedPart({ geometry, material, list }: { geometry: Mesh['geometry'
       pickables.delete(mesh);
     };
   }, [list]);
-  return <instancedMesh ref={ref} args={[geometry, material, cap]} frustumCulled={false} />;
+  // drawn with the lighter mesh, but the mouse picks on the exact one (hole rims / chamfers decide which face a click
+  // lands on, and snapping goes by that face)
+  const raycast = useMemo(() => pickOn(pickGeometry, InstancedMesh.prototype.raycast), [pickGeometry]);
+  return <instancedMesh ref={ref} args={[geometry, material, cap]} frustumCulled={false} raycast={raycast} />;
+}
+
+/** A raycast that tests `pick` instead of the object's drawn geometry. */
+function pickOn<T extends Mesh>(pick: Mesh['geometry'], base: (this: T, rc: Raycaster, out: Intersection[]) => void) {
+  return function (this: T, rc: Raycaster, out: Intersection[]) {
+    const drawn = this.geometry;
+    if (drawn === pick) return base.call(this, rc, out);
+    this.geometry = pick;
+    try {
+      base.call(this, rc, out);
+    } finally {
+      this.geometry = drawn;
+    }
+  };
 }
 
 function SelectedPart({ inst, preview }: { inst: PlacedInstance; preview?: { position: Vec3; quaternion: Quat } }) {
@@ -147,7 +165,7 @@ function SelectedPart({ inst, preview }: { inst: PlacedInstance; preview?: { pos
   return (
     <group ref={ref} position={t.position} quaternion={q4(t.quaternion)}>
       {visual.meshes.map((m, k) => (
-        <mesh key={k} geometry={m.geometry} material={inst.ghosted ? xrayMaterial(m.material) : selectedMaterial(m.material)} />
+        <mesh key={k} geometry={drawGeometry(m)} raycast={pickOn(m.geometry, Mesh.prototype.raycast)} material={inst.ghosted ? xrayMaterial(m.material) : selectedMaterial(m.material)} />
       ))}
     </group>
   );
@@ -164,7 +182,7 @@ function HoverOverlay() {
   return (
     <group position={inst.position} quaternion={q4(inst.quaternion)} raycast={() => null}>
       {visual.meshes.map((m, k) => (
-        <mesh key={k} geometry={m.geometry} material={mat} raycast={() => null} />
+        <mesh key={k} geometry={drawGeometry(m)} material={mat} raycast={() => null} />
       ))}
     </group>
   );
@@ -880,13 +898,13 @@ function Interaction() {
   return (
     <>
       <group ref={ghostRef} visible={false}>
-        {ghostVisual?.meshes.map((m, k) => <mesh key={k} geometry={m.geometry} material={ghostMats[k]} raycast={() => null} />)}
+        {ghostVisual?.meshes.map((m, k) => <mesh key={k} geometry={drawGeometry(m)} material={ghostMats[k]} raycast={() => null} />)}
       </group>
       <group ref={fastenGhostRef} visible={false}>
-        {fastenVisual?.meshes.map((m, k) => <mesh key={k} geometry={m.geometry} material={fastenMats[k]} raycast={() => null} />)}
+        {fastenVisual?.meshes.map((m, k) => <mesh key={k} geometry={drawGeometry(m)} material={fastenMats[k]} raycast={() => null} />)}
       </group>
       <group ref={nutGhostRef} visible={false}>
-        {nutVisual?.meshes.map((m, k) => <mesh key={k} geometry={m.geometry} material={nutMats[k]} raycast={() => null} />)}
+        {nutVisual?.meshes.map((m, k) => <mesh key={k} geometry={drawGeometry(m)} material={nutMats[k]} raycast={() => null} />)}
       </group>
       <instancedMesh ref={markersRef} args={[markerGeo, undefined, 1500]} frustumCulled={false} raycast={() => null} count={0}>
         <meshBasicMaterial toneMapped={false} />
@@ -1312,7 +1330,7 @@ function ClashPart({ inst, mat }: { inst: PlacedInstance; mat: Material }) {
   return (
     <group position={inst.position} quaternion={q4(inst.quaternion)} raycast={() => null}>
       {visual.meshes.map((m, k) => (
-        <mesh key={k} geometry={m.geometry} material={mat} raycast={() => null} renderOrder={5} />
+        <mesh key={k} geometry={drawGeometry(m)} material={mat} raycast={() => null} renderOrder={5} />
       ))}
     </group>
   );

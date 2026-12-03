@@ -1,7 +1,7 @@
 {
   "name": "ignite3d",
   "private": true,
-  "version": "1.14.1",
+  "version": "1.15.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -22,6 +22,7 @@
     "idb-keyval": "^6.2.1",
     "lucide-react": "^0.460.0",
     "lz-string": "^1.5.0",
+    "meshoptimizer": "1.0.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "three": "^0.170.0",

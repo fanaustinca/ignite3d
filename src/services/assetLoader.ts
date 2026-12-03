@@ -1,6 +1,7 @@
 // Lazy asset pipeline: catalog.json once at boot, .glb meshes only when a part is used.
 // Order for meshes: memory -> IndexedDB (part-mesh-{sku}) -> jsDelivr CDN -> local ./parts/
 // -> procedural fallback (always available instantly, upgraded in place when a .glb arrives).
+import { liteify } from './liteMesh';
 import { Box3, BufferAttribute, BufferGeometry, Color, Material, Matrix4, Mesh, MeshStandardMaterial, SphereGeometry, Vector3 } from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
@@ -16,7 +17,8 @@ import { pieceFilter, splitGeometry } from '../lib/drive/turret';
 export type AssetSource = 'procedural' | 'cached' | 'remote' | 'local' | 'custom' | 'loading';
 
 export interface PartVisual {
-  meshes: { geometry: BufferGeometry; material: Material }[];
+  /** `lite`: a lighter copy for drawing only (see liteMesh.ts); collisions / checks / exports use `geometry`. */
+  meshes: { geometry: BufferGeometry; material: Material; lite?: BufferGeometry; shadow?: BufferGeometry }[];
   source: AssetSource;
   bounds: Box3;
 }
@@ -266,6 +268,17 @@ export function clearGlbIndex() {
 }
 
 const memory = new Map<string, PartVisual>();
+const liteListeners = new Set<() => void>();
+/** Called whenever a part's lighter drawing mesh arrives (the viewport redraws with it). */
+export function onLiteMeshes(f: () => void) {
+  liteListeners.add(f);
+  return () => liteListeners.delete(f);
+}
+function startLite(v: PartVisual) {
+  void liteify(v.meshes).then((changed) => {
+    if (changed) for (const f of liteListeners) f();
+  });
+}
 const inflight = new Map<string, Promise<PartVisual | null>>();
 
 export function peekVisual(sku: string) {
@@ -273,6 +286,7 @@ export function peekVisual(sku: string) {
 }
 export function setVisual(sku: string, v: PartVisual) {
   memory.set(sku, v);
+  startLite(v);
 }
 export function forgetVisual(sku: string) {
   memory.delete(sku);
@@ -306,6 +320,7 @@ export function fetchGlbVisual(part: CatalogPart, cfg: AssetConfig, repo: RepoRe
         const v = rubberize(part, await parseGlb(cached, cfg, part.glbScale ?? 1));
         v.source = part.isCustom ? 'custom' : 'cached';
         memory.set(sku, v);
+        startLite(v);
         return v;
       } catch {
         /* corrupt cache entry: fall through to network */
@@ -333,6 +348,7 @@ export function fetchGlbVisual(part: CatalogPart, cfg: AssetConfig, repo: RepoRe
         v.source = src;
         await cacheSet(key, buf);
         memory.set(sku, v);
+        startLite(v);
         return v;
       } catch {
         /* network error / parse error -> next source */
@@ -472,19 +488,28 @@ export function fetchPartSnaps(part: CatalogPart, cfg: AssetConfig): Promise<Sna
 }
 
 /** Visual of a Live Test rig part: a piece of a split part (turret ring / pinion / base) keeps its share of the mesh. */
-const pieceCache = new Map<string, { from: PartVisual; v: PartVisual }>();
+const pieceCache = new Map<string, { from: PartVisual; stamp: string; v: PartVisual }>();
 export function rigVisual(part: CatalogPart): PartVisual {
   if (!part.splitOf) return peekVisual(part.sku) ?? visualFor(part);
   const orig = BUILTIN_CATALOG.find((p) => p.sku === part.splitOf!.sku) ?? { ...part, sku: part.splitOf.sku, splitOf: undefined };
   const from = peekVisual(orig.sku) ?? visualFor(orig);
   const key = `${part.sku}`;
+  // the lighter drawing / shadow meshes arrive later: split those too once they're there
+  const stamp = from.meshes.map((m) => `${m.lite ? 1 : 0}${m.shadow ? 1 : 0}`).join();
   const hit = pieceCache.get(key);
-  if (hit && hit.from === from) return hit.v;
+  if (hit && hit.from === from && hit.stamp === stamp) return hit.v;
   const keep = pieceFilter(orig, part.splitOf.piece);
-  const meshes = from.meshes.map((m) => ({ geometry: splitGeometry(m.geometry, keep), material: m.material })).filter((m) => m.geometry.attributes.position.count > 0);
+  const meshes = from.meshes
+    .map((m) => ({
+      geometry: splitGeometry(m.geometry, keep),
+      material: m.material,
+      lite: m.lite && splitGeometry(m.lite, keep),
+      shadow: m.shadow && splitGeometry(m.shadow, keep),
+    }))
+    .filter((m) => m.geometry.attributes.position.count > 0);
   const bounds = new Box3();
   for (const m of meshes) bounds.union(m.geometry.boundingBox!);
   const v: PartVisual = { meshes, source: from.source, bounds };
-  pieceCache.set(key, { from, v });
+  pieceCache.set(key, { from, stamp, v });
   return v;
 }

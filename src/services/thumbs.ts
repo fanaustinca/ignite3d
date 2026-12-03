@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { AmbientLight, Box3, DirectionalLight, Group, HemisphereLight, Mesh, PerspectiveCamera, Scene, Vector3, WebGLRenderer } from 'three';
 import type { PartVisual } from './assetLoader';
 import { useVisual } from './visuals';
+import { drawGeometry } from './liteMesh';
 
 const SIZE = 192;
 let renderer: WebGLRenderer | null | undefined;
@@ -41,7 +42,7 @@ export function renderThumb(key: string, v: PartVisual): string | null {
   const r = setup();
   if (!r) return null;
   const g = new Group();
-  for (const m of v.meshes) g.add(new Mesh(m.geometry, m.material));
+  for (const m of v.meshes) g.add(new Mesh(drawGeometry(m), m.material));
   scene.add(g);
   const b = v.bounds.isEmpty() ? new Box3().setFromObject(g) : v.bounds;
   const c = b.getCenter(new Vector3());
