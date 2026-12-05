@@ -8,6 +8,7 @@
 //
 // Mechanisms (arms, intakes, servos) are kinematic bodies driven by angle; they push game elements but never
 // fight the chassis, so nothing can explode. Soft intake wheels grab elements with a spring "squish" model.
+import { GAME_HALF, GameField } from './field';
 import type RAPIER_NS from '@dimforge/rapier3d-compat';
 import { Box3, Matrix4, Quaternion, Vector3 } from 'three';
 import type { CatalogPart } from '../types/cad';
@@ -35,6 +36,8 @@ const G = 9.81;
 export const TILE = 24 * IN;
 export const FIELD_TILES = 4;
 export const HALF = (FIELD_TILES * TILE) / 2;
+/** Practice: 4 × 4 tiles, nothing on them. Game: the full 6 × 6 tile BIOBUZZ field with the HIVES and FLOWERS. */
+export type FieldMode = 'practice' | 'game';
 export const ELEMENTS = {
   pollen: { r: (GAME_ELEMENTS[0].d * MM) / 2, m: 0.025, color: 0xf2cf1d },
   nectar: { r: (GAME_ELEMENTS[1].d * MM) / 2, m: 0.045, color: 0xd8262c },
@@ -215,7 +218,14 @@ export class Sim {
   private ptsSphere = new Map<number, { c: Vector3; r: number }>();
   private robotHandles: Set<number> | null = null;
 
-  constructor(R: R, rig: Rig, _catalog: Record<string, CatalogPart>, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
+  /** half the field's inside width (m) */
+  half = HALF;
+  field: FieldMode = 'practice';
+  game: GameField | null = null;
+  private spawnCentre = new Vector3();
+  constructor(R: R, rig: Rig, _catalog: Record<string, CatalogPart>, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null, opts: { field?: FieldMode } = {}) {
+    this.field = opts.field ?? 'practice';
+    this.half = this.field === 'game' ? GAME_HALF : HALF;
     this.R = R;
     this.rig = rig;
     this.world = new R.World({ x: 0, y: -G, z: 0 });
@@ -245,6 +255,7 @@ export class Sim {
     this.reach = (Math.hypot(box.max.x - box.min.x, box.max.z - box.min.z) / 2) * MM;
     this.robotBox = box.clone().applyMatrix4(new Matrix4().makeScale(MM, MM, MM));
     this.spawn = { p: new Vector3(-centre.x * MM, -rig.groundY * MM + 0.002, -centre.z * MM), q: new Quaternion() };
+    this.spawnCentre.set(centre.x * MM, 0, centre.z * MM);
 
     this.chassis = this.world.createRigidBody(
       // soft CCD only: hard CCD stops the chassis dead at a 25 g ball's time of impact (it ignores dominance)
@@ -441,6 +452,8 @@ export class Sim {
     this.prepareStops();
     this.updateKinematics(0);
     this.syncWorld();
+    // game field: start on the red side, front toward the HIVE
+    if (this.field === 'game') this.placeAt(new Vector3(-1.3, 0, 0), new Vector3(1, 0, 0));
   }
 
   // ------------------------------------------------------------------ hard stops (arms hit the frame / stoppers)
@@ -957,6 +970,7 @@ export class Sim {
   private buildField() {
     const R = this.R;
     const floor = this.world.createRigidBody(R.RigidBodyDesc.fixed());
+    const HALF = this.half;
     this.world.createCollider(R.ColliderDesc.cuboid(HALF + 0.5, 0.05, HALF + 0.5).setTranslation(0, -0.05, 0).setFriction(0.7).setFrictionCombineRule(R.CoefficientCombineRule.Min).setCollisionGroups(grp(GROUND, ROBOT | ELEM)), floor);
     const h = 0.31, t = 0.025;
     for (const [x, z, hx, hz] of [
@@ -966,6 +980,13 @@ export class Sim {
       [-HALF - t, 0, t, HALF],
     ])
       this.world.createCollider(R.ColliderDesc.cuboid(hx, h / 2, hz).setTranslation(x, h / 2, z).setFriction(0.4).setRestitution(0.3).setCollisionGroups(grp(GROUND, ROBOT | ELEM)), floor);
+    // (game field: tall invisible walls bring balls that fly out back in, as on a real field)
+    if (this.field === 'game') {
+      for (const [x, z, hx, hz] of [[0, HALF + t, HALF + t * 2, t], [0, -HALF - t, HALF + t * 2, t], [HALF + t, 0, t, HALF], [-HALF - t, 0, t, HALF]])
+        this.world.createCollider(R.ColliderDesc.cuboid(hx, 1.5, hz).setTranslation(x, 1.5 + h, z).setCollisionGroups(grp(GROUND, ELEM)), floor);
+      // HIVE frame + FLOWERS hit robots and balls; the HIVES only balls (they're far above any robot)
+      this.game = new GameField(R, this.world, { stat: grp(GROUND, ROBOT | ELEM), hive: grp(GROUND, ELEM) });
+    }
   }
 
   // ------------------------------------------------------------------ elements
@@ -976,7 +997,7 @@ export class Sim {
       // somewhere on the tiles, but never inside / under the robot
       const c = this.com.clone().applyMatrix4(this.chassisMatrix());
       for (let k = 0; k < 40; k++) {
-        p = new Vector3((Math.random() - 0.5) * (2 * HALF - 0.3), spec.r + 0.02, (Math.random() - 0.5) * (2 * HALF - 0.3));
+        p = new Vector3((Math.random() - 0.5) * (2 * this.half - 0.3), spec.r + 0.02, (Math.random() - 0.5) * (2 * this.half - 0.3));
         if (Math.hypot(p.x - c.x, p.z - c.z) > this.reach + spec.r + 0.05) break;
       }
     }
@@ -1007,8 +1028,17 @@ export class Sim {
     const t = this.chassis.translation(), r = this.chassis.rotation();
     return out.compose(new Vector3(t.x, t.y, t.z), tmpQ.set(r.x, r.y, r.z, r.w), new Vector3(1, 1, 1));
   }
+  /** Spawn with the robot's middle at `at` (field, m) and its front facing `dir` (horizontal). */
+  placeAt(at: Vector3, dir: Vector3) {
+    const fwd = this.frontAxes().fwd;
+    const yaw = Math.atan2(dir.x, dir.z) - Math.atan2(fwd.x, fwd.z);
+    const q = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), yaw);
+    const c = this.spawnCentre.clone().applyQuaternion(q);
+    this.spawn = { p: new Vector3(at.x - c.x, this.spawn.p.y, at.z - c.z), q };
+    this.resetRobot();
+  }
   resetRobot() {
-    const q = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), 0);
+    const q = this.spawn.q.clone();
     this.chassis.setTranslation(this.spawn.p, true);
     this.chassis.setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }, true);
     this.chassis.setLinvel({ x: 0, y: 0, z: 0 }, true);
@@ -1267,7 +1297,9 @@ export class Sim {
     const lvPre = this.chassis.linvel(), avPre = this.chassis.angvel();
     const elPre = this.elements.map((e) => e.body.linvel());
     const elPos = this.elements.map((e) => e.body.translation());
+    this.game?.beforeStep();
     this.world.step();
+    this.game?.afterStep();
     this.unkick(elPre, dt, elPos);
     this.t += dt;
     this.calmChassis(lvPre, avPre);
@@ -1284,13 +1316,13 @@ export class Sim {
     // safety net: anything that escapes the field comes back
     for (const e of this.elements) {
       const p = e.body.translation();
-      if (p.y < -0.5 || Math.abs(p.x) > HALF + 0.4 || Math.abs(p.z) > HALF + 0.4) {
-        e.body.setTranslation({ x: (Math.random() - 0.5) * HALF, y: 0.3, z: (Math.random() - 0.5) * HALF }, true);
+      if (p.y < -0.5 || Math.abs(p.x) > this.half + 0.4 || Math.abs(p.z) > this.half + 0.4) {
+        e.body.setTranslation({ x: (Math.random() - 0.5) * this.half, y: 0.3, z: (Math.random() - 0.5) * this.half }, true);
         e.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
       }
     }
     const cp = this.chassis.translation();
-    if (cp.y < -1 || Math.abs(cp.x) > HALF + 1 || Math.abs(cp.z) > HALF + 1) this.resetRobot();
+    if (cp.y < -1 || Math.abs(cp.x) > this.half + 1 || Math.abs(cp.z) > this.half + 1) this.resetRobot();
   }
 
   /**

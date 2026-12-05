@@ -84,6 +84,10 @@
   mirroring (mecanum L↔R swap), hide / x-ray (clicks go through X-rayed parts to what's behind), autosave, light & dark themes.
 - **Kit picker:** choose a goBILDA kit under the search box to see exactly its parts with quantities (from the kit's
   bill of materials); electronics, wiring, belts and chain are listed as non-CAD items.
+- **Live Test game field:** Practice (empty 8 × 8 ft) or the full 12 × 12 ft BIOBUZZ field — HIVE frame with both tipping
+  HIVES (7 POLLEN at rest in the up CELL hold, the 8th tips it), four FLOWERS, POLLEN and NECTAR, live ball counts and
+  tips. Turrets get Turret aim: pick the turret's front, choose a HIVE or the nearest FLOWER, and Auto-align (`V`) keeps it
+  pointed there while you drive.
 - **Printed parts that just sit on something** (a turret top on the turntable, a turret base on a block) ride with it
   in Live Test even when their holes don't line up with its holes — they no longer hang off the one shaft through them.
 - **Custom parts:** upload `.glb`/`.stl`, click to tag holes (auto-centres on round holes, detects

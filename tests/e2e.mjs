@@ -1255,6 +1255,45 @@ await test('Live Test (beta): finds the drivetrain, drives with the keyboard map
   assert((await st(() => window.__ignite.store.getState().instances.length)) > 50, 'build untouched');
 });
 
+await test('Live Test game field: HIVES, FLOWERS and game pieces; 7 POLLEN in the up CELL hold the HIVE, the 8th tips it', async () => {
+  await st(() => window.__ignite.loadExample());
+  await page.click('[data-testid="open-test"]');
+  await page.waitForFunction(() => !!window.__igniteSim, { timeout: 90000 });
+  await page.click('[data-testid="sim-field-game"]');
+  await page.waitForFunction(() => !!window.__igniteSim?.sim?.game, { timeout: 90000 });
+  await page.waitForSelector('[data-testid="sim-score"]', { timeout: 10000 });
+  const n = await st(() => window.__igniteSim.sim.elements.length);
+  assert(n === 30, 'game pieces on the field: ' + n);
+  // the robot starts on the red side, clear of the HIVE frame
+  const x = await st(() => window.__igniteSim.sim.chassis.translation().x);
+  assert(x < -0.8, 'starts on the red side: x = ' + x);
+  // Field Guide §12: 7 POLLEN resting against the back wall of the up CELL hold, the 8th tips it
+  const r = await st(() => {
+    const { sim, cam } = window.__igniteSim;
+    const g = sim.game, h = g.hives[0];
+    // (the field starts with 3 NECTAR in that CELL: clear it first)
+    sim.removeElements();
+    for (let i = 0; i < 120; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    const tips0 = h.tips;
+    const hq = h.body.rotation();
+    const Q = cam.quaternion.clone().set(hq.x, hq.y, hq.z, hq.w);
+    const at = (x, y, z) => cam.position.clone().set(x, y, z).applyQuaternion(Q).add({ x: h.x, y: 1.1163, z: 0 });
+    const back = 0.2393 + 0.003 + 0.0356 + 0.001, floor = -0.0305 + 0.0356 + 0.001;
+    for (let i = 0; i < 7; i++) sim.addElement('pollen', at((i - 3) * 0.0715, floor, back));
+    for (let i = 0; i < 360; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    const with7 = h.tips - tips0;
+    sim.addElement('pollen', at(0, 0.06, back + 0.075));
+    for (let i = 0; i < 480; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    return { with7, with8: h.tips - tips0 };
+  });
+  assert(r.with7 === 0 && r.with8 === 1, 'HIVE: 7 hold, 8 tip ' + JSON.stringify(r));
+  await shot('26-game-field');
+  await page.click('[data-testid="sim-field-practice"]');
+  await page.waitForFunction(() => window.__igniteSim && !window.__igniteSim.sim.game, { timeout: 90000 });
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !window.__igniteSim, { timeout: 8000 });
+});
+
 await test('no uncaught errors in the page', async () => {
   assert(pageErrors.length === 0, pageErrors.slice(0, 5).join('\n'));
 });

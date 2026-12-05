@@ -28,6 +28,9 @@ import {
   SphereGeometry,
   SRGBColorSpace,
   Vector2,
+  Line,
+  LineBasicMaterial,
+  LineDashedMaterial,
   Vector3,
   WebGLRenderer,
 } from 'three';
@@ -42,7 +45,9 @@ import { drawGeometry, liteify, liteSettled, shadowGeometry } from '../services/
 import { instanceMatrix } from '../lib/snap';
 import { buildRig, isHardware, type Actuator, type Rig, type RoleOverride, type ServoMode } from '../lib/drive/rig';
 import { chainKind, chainLinkMatrices, linkGeometry } from '../lib/chain';
-import { ELEMENTS, FIELD_TILES, HALF, loadRapier, MM, Sim, TILE, type Commands, type ElementKind, type Telemetry } from './engine';
+import { ELEMENTS, loadRapier, MM, Sim, TILE, type Commands, type ElementKind, type FieldMode, type Telemetry } from './engine';
+import { gameLayout } from './field';
+import { buildGameVisuals } from './fieldVisuals';
 import { Btn } from '../components/ui';
 import { TUBING_HOLDER_COLOR } from '../lib/tubing';
 
@@ -64,6 +69,14 @@ const KEY_PAIRS: [string, string][] = [
 const PAD_LABELS = ['RT / LT', 'D-pad ↑ / ↓', 'RB / LB', 'Y / A', 'X / B'];
 
 type Status = { phase: 'loading' | 'ready' | 'error'; msg: string };
+type AimTarget = 'hive-red' | 'hive-blue' | 'flower';
+/** the turret's motor, its turntable body and its front (turntable frame, unit, horizontal) */
+type TurretAim = { act: number; body: number; front: Vector3; key: string; guessed: boolean };
+const AIM_TARGETS: { k: AimTarget; label: string }[] = [
+  { k: 'hive-red', label: 'Red HIVE' },
+  { k: 'hive-blue', label: 'Blue HIVE' },
+  { k: 'flower', label: 'Nearest FLOWER' },
+];
 
 // what the user said each motor is (kept per motor in this browser, so a fix sticks between runs)
 const ROLE_KEY = 'ignite3d-sim-roles';
@@ -148,6 +161,32 @@ export default function TestDrive() {
     });
   // position servos: the angle each one is told to hold (deg at the spline)
   const [targets, setTargets] = useState<Record<number, number>>({});
+  const [aimErr, setAimErr] = useState<number | null>(null);
+  // field: empty practice tiles, or the full game field (HIVES, FLOWERS) where a turret can auto-aim
+  const [fieldMode, setFieldMode] = useState<FieldMode>(() => {
+    try {
+      return localStorage.getItem('ignite3d-sim-field') === 'game' ? 'game' : 'practice';
+    } catch {
+      return 'practice';
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('ignite3d-sim-field', fieldMode);
+    } catch {
+      /* private mode */
+    }
+  }, [fieldMode]);
+  const [aim, setAim] = useState<{ on: boolean; target: AimTarget }>({ on: false, target: 'hive-red' });
+  const aimRef = useRef(aim);
+  aimRef.current = aim;
+  const [picking, setPicking] = useState(false);
+  const pickingRef = useRef(false);
+  pickingRef.current = picking;
+  const [turret, setTurret] = useState<TurretAim | null>(null);
+  const turretRef = useRef<TurretAim | null>(null);
+  turretRef.current = turret;
+  const [score, setScore] = useState<{ flowers: number[]; cells: number[]; tips: number[] } | null>(null);
   const targetsRef = useRef(targets);
   targetsRef.current = targets;
   const rolesKey = JSON.stringify([roles, servoModes]);
@@ -189,7 +228,7 @@ export default function TestDrive() {
         setStatus({ phase: 'loading', msg: 'Starting physics…' });
         const RAPIER = await loadRapier();
         if (disposed) return;
-        const sim = new Sim(RAPIER, r, catalog, (p) => meshOf(p));
+        const sim = new Sim(RAPIER, r, catalog, (p) => meshOf(p), { field: fieldMode });
         simRef.current = sim;
         setFrontYaw(sim.frontYaw);
         setRig(r);
@@ -221,6 +260,8 @@ export default function TestDrive() {
         sun.shadow.camera.layers.enable(SHADOW_LAYER);
         const shadowCasterMat = new MeshBasicMaterial({ colorWrite: false });
         const sc = sun.shadow.camera;
+        const HALF = sim.half;
+        const FIELD_TILES = Math.round((2 * HALF) / TILE);
         sc.left = sc.bottom = -HALF - 0.3;
         sc.right = sc.top = HALF + 0.3;
         scene.add(sun);
@@ -248,6 +289,65 @@ export default function TestDrive() {
           rail.position.set(x, 0.31, z);
           scene.add(rail);
         }
+
+        const gameVis = sim.game ? buildGameVisuals(scene, sim.game) : null;
+        if (gameVis) cleanup.push(() => gameVis.dispose());
+        // the turret (gear-driven turret, or any motor turning something about a vertical axis): which way its shooter
+        // points, so it can aim itself on the game field
+        const tAct = r.actuators.find((a) => a.role === 'arm' && r.bodies.some((b) => b.drive?.actuator === a.id && b.parts.some((p) => p.part.splitOf?.piece === 'ring')))
+          ?? r.actuators.find((a) => a.role === 'arm' && r.bodies.some((b) => b.drive?.actuator === a.id && b.axis && Math.abs(b.axis.y) > 0.9));
+        const tBody = tAct ? (r.bodies.filter((b) => b.drive?.actuator === tAct.id && b.axis && Math.abs(b.axis.y) > 0.9).sort((a, b) => b.parts.length - a.parts.length)[0] ?? null) : null;
+        if (tAct && tBody && sim.moving.get(tBody.id)) {
+          const key = `ignite3d-turret-front:${tBody.parts[0]?.inst.instanceId ?? ''}`;
+          let front: Vector3 | null = null;
+          try {
+            const v = JSON.parse(localStorage.getItem(key) ?? 'null') as [number, number, number] | null;
+            if (v) front = new Vector3(...v);
+          } catch {
+            /* none saved */
+          }
+          // first guess: from the turntable's axis toward the middle of what it carries
+          if (!front) {
+            const m = sim.moving.get(tBody.id)!;
+            const c = new Vector3();
+            let w = 0;
+            for (const b of r.bodies) {
+              let cur: number | null = b.id;
+              while (cur !== null && cur !== tBody.id) cur = r.bodies[cur].parent;
+              if (cur !== tBody.id) continue;
+              for (const p of b.parts) {
+                if (p.part.splitOf || !p.part.bounds) continue;
+                const bx = p.part.bounds;
+                c.addScaledVector(new Vector3((bx[0][0] + bx[1][0]) / 2, (bx[0][1] + bx[1][1]) / 2, (bx[0][2] + bx[1][2]) / 2).applyMatrix4(instanceMatrix(p.inst)).multiplyScalar(MM), p.part.massGrams);
+                w += p.part.massGrams;
+              }
+            }
+            const d = w ? c.multiplyScalar(1 / w).sub(m.pivot) : new Vector3(1, 0, 0);
+            d.addScaledVector(m.axis, -d.dot(m.axis));
+            front = d.lengthSq() > 1e-8 ? d.normalize() : new Vector3(1, 0, 0);
+          }
+          setTurret({ act: tAct.id, body: tBody.id, front, key, guessed: !localStorage.getItem(key) });
+        } else setTurret(null);
+        const aimLine = new Line(new BufferGeometry().setFromPoints([new Vector3(), new Vector3()]), new LineBasicMaterial({ color: 0xff7a1a }));
+        const toTarget = new Line(new BufferGeometry().setFromPoints([new Vector3(), new Vector3()]), new LineDashedMaterial({ color: 0x8be9fd, dashSize: 0.05, gapSize: 0.04 }));
+        aimLine.visible = toTarget.visible = false;
+        scene.add(aimLine, toTarget);
+        /** turret pivot, its front and the target, in the field */
+        const aimGeom = () => {
+          const t = turretRef.current;
+          if (!t || !sim.game) return null;
+          const m = sim.moving.get(t.body);
+          if (!m) return null;
+          const cmx = sim.chassisMatrix();
+          const W = sim.bodyWorld(t.body, cmx);
+          const pivot = m.pivot.clone().applyMatrix4(W);
+          const fw = t.front.clone().transformDirection(W).setY(0).normalize();
+          const tgt = aimRef.current.target === 'flower' ? sim.game.nearestFlower(pivot) : sim.game.upCell(aimRef.current.target === 'hive-red' ? 'red' : 'blue');
+          const d = tgt.clone().sub(pivot).setY(0).normalize();
+          const err = Math.atan2(fw.z * d.x - fw.x * d.z, fw.x * d.x + fw.z * d.z);
+          const axisY = m.axis.clone().transformDirection(cmx).y;
+          return { pivot, fw, tgt, err, axisY, m };
+        };
 
         // robot: one Three group per rig body (parts in CAD mm, group carries the body's world pose)
         const groups = new Map<number, Group>();
@@ -391,7 +491,8 @@ export default function TestDrive() {
           const g = gameElement(i.sku)!;
           sim.addElement(g.kind, new Vector3(i.position[0] * MM, Math.max(i.position[1] * MM, g.d * MM * 0.5 + 0.002), i.position[2] * MM).add(sim.spawn.p));
         }
-        if (!placed.length) {
+        if (sim.game) for (const e of gameLayout()) sim.addElement(e.kind, e.p);
+        else if (!placed.length) {
           for (let i = 0; i < 8; i++) sim.addElement('pollen');
           sim.addElement('nectarRed');
           sim.addElement('nectarBlue');
@@ -401,6 +502,27 @@ export default function TestDrive() {
         // click the floor to drop a POLLEN there (Shift = NECTAR)
         const ray = new Raycaster();
         const onClick = (e: MouseEvent) => {
+          if (pickingRef.current && turretRef.current) {
+            // pick the turret's front: click the part of the turret that points where shots go
+            const rect = renderer.domElement.getBoundingClientRect();
+            ray.setFromCamera(new Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1), cam);
+            const hit = ray.intersectObjects([...groups.values()], true)[0];
+            if (!hit) return;
+            const t = turretRef.current;
+            const m = sim.moving.get(t.body)!;
+            const local = hit.point.clone().applyMatrix4(sim.bodyWorld(t.body, sim.chassisMatrix()).clone().invert()).sub(m.pivot);
+            local.addScaledVector(m.axis, -local.dot(m.axis));
+            if (local.lengthSq() < 1e-6) return;
+            local.normalize();
+            try {
+              localStorage.setItem(t.key, JSON.stringify(local.toArray()));
+            } catch {
+              /* private mode */
+            }
+            setTurret({ ...t, front: local, guessed: false });
+            setPicking(false);
+            return;
+          }
           if (!e.altKey) return;
           const rect = renderer.domElement.getBoundingClientRect();
           ray.setFromCamera(new Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1), cam);
@@ -429,6 +551,7 @@ export default function TestDrive() {
             if (k === pair[1]) setToggles((s) => ({ ...s, [a.id]: (s[a.id] ?? 0) < 0 ? 0 : -mag }));
           });
           if (k === 'backspace') sim.resetRobot();
+          if (k === 'v' && sim.game && turretRef.current) setAim((a) => ({ ...a, on: !a.on }));
           if (k === 'p') setPaused((v) => !v);
           if (k === '.' && pausedRef.current) stepOnce.current += 4; // one frame at 30 fps
           if (['w', 'a', 's', 'd', 'q', 'e', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
@@ -480,6 +603,22 @@ export default function TestDrive() {
             }
             act[a.id] = Math.max(-1, Math.min(1, u)) * (a.role === 'arm' && !speedCtl(a) ? 0.6 * slow : 1);
           });
+          const t = turretRef.current;
+          if (t && aimRef.current.on && sim.game) {
+            const i = controlsRef.current.findIndex((a) => a.id === t.act);
+            const pair = KEY_PAIRS[i];
+            const manual = pair && (keys.has(pair[0]) || keys.has(pair[1]));
+            const g = aimGeom();
+            if (g && !manual) {
+              const a = r.actuators[t.act];
+              const d = r.bodies[t.body].drive!;
+              const wmax = Math.abs(a.freeRadS * d.ratio) || 1;
+              // power → turn rate about world up; full speed until ~0.12 s from the target, then ease in
+              const k = Math.sign(a.freeRadS * d.ratio * g.axisY) || 1;
+              const u = Math.max(-1, Math.min(1, g.err / (wmax * 0.12)));
+              act[t.act] = Math.abs(g.err) < 0.004 ? 0 : u * k;
+            }
+          }
           const c = (x: number) => Math.max(-1, Math.min(1, x)) * slow;
           return { fwd: c(fwd), strafe: c(strafe), turn: c(turn) * 0.8, act, target };
         };
@@ -529,6 +668,16 @@ export default function TestDrive() {
             g.matrixWorldNeedsUpdate = true;
           }
           syncChains(cm);
+          gameVis?.update();
+          const ag = turretRef.current && sim.game ? aimGeom() : null;
+          aimLine.visible = !!ag;
+          toTarget.visible = !!ag && aimRef.current.on;
+          if (ag) {
+            const p0 = ag.pivot.clone().setY(ag.pivot.y + 0.02);
+            aimLine.geometry.setFromPoints([p0, p0.clone().addScaledVector(ag.fw, 0.6)]);
+            toTarget.geometry.setFromPoints([p0, ag.tgt]);
+            toTarget.computeLineDistances();
+          }
           syncTubes(cm);
           for (const e of sim.elements) {
             const m = balls.get(e.id);
@@ -552,6 +701,11 @@ export default function TestDrive() {
           if (now - teleT > 120) {
             teleT = now;
             setTele(sim.telemetry());
+            if (sim.game) {
+              setScore(sim.game.score(sim.elements.map((e) => { const p = e.body.translation(); return new Vector3(p.x, p.y, p.z); })));
+              const ag = turretRef.current ? aimGeom() : null;
+              setAimErr(ag ? (ag.err * 180) / Math.PI : null);
+            }
           }
         };
         // first frame: frame the robot
@@ -589,7 +743,7 @@ export default function TestDrive() {
       cleanup.forEach((f) => f());
       simRef.current = null;
     };
-  }, [rolesKey]);
+  }, [rolesKey, fieldMode]);
 
   const driveLabel = rig ? { mecanum: 'Mecanum', tank: 'Tank / differential', omni: 'Omni', 'x-drive': 'X-drive', 'swerve?': 'Swerve', none: 'No drivetrain found' }[rig.drive.kind] : '';
   const canStrafe = rig && ['mecanum', 'omni', 'x-drive'].includes(rig.drive.kind);
@@ -685,6 +839,53 @@ export default function TestDrive() {
                     ))}
                 </div>
               )}
+            </section>
+
+            <section className="rounded-lg bg-white/5 p-3" data-testid="sim-field">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-white/50">Field</span>
+                <div className="flex gap-1">
+                  <Btn data-testid="sim-field-practice" active={fieldMode === 'practice'} onClick={() => setFieldMode('practice')} title="Empty 8 × 8 ft of tiles">
+                    Practice
+                  </Btn>
+                  <Btn data-testid="sim-field-game" active={fieldMode === 'game'} onClick={() => setFieldMode('game')} title="The full BIOBUZZ field: HIVES, FLOWERS, POLLEN and NECTAR">
+                    Game field
+                  </Btn>
+                </div>
+              </div>
+              {fieldMode === 'game' && score && (
+                <div className="grid grid-cols-2 gap-x-3 text-[11.5px] text-white/70 num" data-testid="sim-score">
+                  <div><span className="text-red-300">Red HIVE</span> · {score.cells[0]} in · {score.tips[0]} tips</div>
+                  <div><span className="text-sky-300">Blue HIVE</span> · {score.cells[1]} in · {score.tips[1]} tips</div>
+                  <div className="col-span-2">FLOWERS · {score.flowers.join(' / ')}</div>
+                </div>
+              )}
+              {turret && fieldMode === 'game' && (
+                <div className="mt-2 border-t border-white/10 pt-2" data-testid="sim-turret">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium">Turret aim</span>
+                    <span className="font-mono text-[11.5px] text-white/60 num">{aimErr === null ? '' : Math.abs(aimErr) < 0.5 ? 'on target' : `${aimErr > 0 ? '+' : ''}${aimErr.toFixed(0)}° off`}</span>
+                  </div>
+                  <div className="mt-1 text-[11px] text-white/50">
+                    Front {turret.guessed ? '(a guess — the orange line)' : '(picked)'} ·{' '}
+                    <button type="button" data-testid="sim-turret-pick" className={`underline ${picking ? 'text-accent' : 'text-white/80'}`} onClick={() => setPicking((v) => !v)}>
+                      {picking ? 'now click the turret where it shoots from…' : 'pick front'}
+                    </button>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {AIM_TARGETS.map((t) => (
+                      <Btn key={t.k} data-testid={`sim-aim-${t.k}`} active={aim.target === t.k} onClick={() => setAim((a) => ({ ...a, target: t.k }))}>
+                        {t.label}
+                      </Btn>
+                    ))}
+                  </div>
+                  <Btn className="mt-1.5" data-testid="sim-autoaim" tone={aim.on ? 'accent' : 'default'} onClick={() => setAim((a) => ({ ...a, on: !a.on }))}>
+                    Auto-align {aim.on ? 'ON' : 'off'} <Kbd>V</Kbd>
+                  </Btn>
+                  <div className="mt-1 text-[10.5px] text-white/40">Turns the turret so its front points at the target (its keys still move it by hand).</div>
+                </div>
+              )}
+              {turret && fieldMode === 'practice' && <p className="mt-1 text-[11px] text-white/45">Switch to the game field to pick the turret’s front and let it auto-align on a HIVE or FLOWER.</p>}
             </section>
 
             <section className="rounded-lg bg-white/5 p-3" data-testid="sim-mechanisms">
