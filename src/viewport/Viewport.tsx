@@ -1,3 +1,4 @@
+import { constrainMoves } from '../lib/shaftBind';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { GizmoHelper, GizmoViewcube, Grid, Html, OrbitControls, TransformControls } from '@react-three/drei';
@@ -669,6 +670,12 @@ function Interaction() {
       return;
     }
     viewportBus.measureHover = null;
+    if (st.tool === 'shaft' && !st.placingSku) {
+      setMarkers([]);
+      showTarget(null);
+      gl.domElement.style.cursor = hovPart ? (tubingShaftOk(hovPart) ? 'copy' : 'pointer') : 'default';
+      return;
+    }
     if (st.tool === 'tubing' && !st.placingSku) {
       setMarkers([]);
       showTarget(null);
@@ -822,6 +829,11 @@ function Interaction() {
     if (st.tool === 'chain' && !st.placingSku) {
       raycaster.setFromCamera(ndc.current, camera);
       st.chainClick(pick()?.instanceId ?? null);
+      return;
+    }
+    if (st.tool === 'shaft' && !st.placingSku) {
+      raycaster.setFromCamera(ndc.current, camera);
+      st.shaftClick(pick()?.instanceId ?? null);
       return;
     }
     if (st.tool === 'tubing' && !st.placingSku) {
@@ -1017,7 +1029,7 @@ function RotationRings({ sel, center }: { sel: PlacedInstance[]; center: Vector3
         delta.clone().multiply(m).decompose(pos, q, sc);
         prev[id] = { position: toVec3(pos), quaternion: toQuat(q.normalize()) };
       }
-      useCadStore.getState().set({ preview: prev });
+      { const st0 = useCadStore.getState(); st0.set({ preview: st0.instances.some((i) => i.bound) ? constrainMoves(st0.instances, st0.catalog, prev) : prev }); }
       setDrag({ k, deg: Math.round((ang * 180) / Math.PI) });
     };
     const up = () => {
@@ -1143,7 +1155,7 @@ function SelectionGizmo() {
               delta.clone().multiply(m).decompose(pos, q, sc);
               prev[id] = { position: toVec3(pos), quaternion: toQuat(q.normalize()) };
             }
-            useCadStore.getState().set({ preview: prev });
+            { const st0 = useCadStore.getState(); st0.set({ preview: st0.instances.some((i) => i.bound) ? constrainMoves(st0.instances, st0.catalog, prev) : prev }); }
           }}
           onMouseUp={() => {
             const st = useCadStore.getState();

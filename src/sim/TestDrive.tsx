@@ -563,7 +563,7 @@ export default function TestDrive() {
         prevChassis.copy(c0);
         raf = requestAnimationFrame(tick);
         setStatus({ phase: 'ready', msg: '' });
-        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read, cam, orbit, setFollow, renderer, scene, Plane };
+        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read, cam, orbit, setFollow, renderer, scene, Plane, groups };
 
         cleanup.push(() => {
           ro.disconnect();

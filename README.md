@@ -25,6 +25,15 @@
   joint, the head always lands on the exposed outer face (never inside a wall), and the locknut is added.
   A face pressed flat against another part (a motor standing on pattern spacers) gets no head or nut — that hole is
   left for the screws that go right through.
+- **Shaft tool (`Y`):** click a shaft, then the parts that go on it (or select them first and click the shaft). They are
+  pulled onto the shaft line and bound to it: move or turn the shaft and they follow; drag a bound part (or `[ ]`) and it
+  only slides along the shaft, and that spot is saved (share links, cloud, autosave). The Inspector shows and edits the
+  position; Live Test locks bound parts to their shaft. Tubing rollers are bound automatically.
+- **Group editing without breaking groups:** select a group, Shift+click more parts or groups and press `Ctrl+G` to add
+  them to that group, or merge groups (each one is kept inside the merged group and can be taken back out from the
+  Groups list; Ungroup splits a merged group back into its groups). Alt+click one part of a group to take just it out.
+- **Pattern (`P`):** repeat the selection N times a set distance apart along X / Y / Z, the mated hole axis, or the
+  shaft the parts are on.
 - **Move arrows + rotation rings** on the selection: drag a ring to turn the part about X / Y / Z, snapping
   in 45° steps (15° / 90° / free in the toolbar). `R` turns 90° about the mated hole axis.
 - **1,180 real goBILDA parts** (plus the REV Control Hub and Expansion Hub) converted from goBILDA's own STEP files — everything in goBILDA's kits and bundles
@@ -75,6 +84,8 @@
   mirroring (mecanum L↔R swap), hide / x-ray (clicks go through X-rayed parts to what's behind), autosave, light & dark themes.
 - **Kit picker:** choose a goBILDA kit under the search box to see exactly its parts with quantities (from the kit's
   bill of materials); electronics, wiring, belts and chain are listed as non-CAD items.
+- **Printed parts that just sit on something** (a turret top on the turntable, a turret base on a block) ride with it
+  in Live Test even when their holes don't line up with its holes — they no longer hang off the one shaft through them.
 - **Custom parts:** upload `.glb`/`.stl`, click to tag holes (auto-centres on round holes, detects
   through-thickness, one-click 16 mm 4-hole stamp), save to your browser, export a `{sku}.glb + {sku}.json`
   bundle or open a pre-filled GitHub issue to add it to the catalog.

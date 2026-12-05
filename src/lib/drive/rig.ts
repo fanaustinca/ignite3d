@@ -579,6 +579,71 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     else if (!weldsJoint(a, b)) rigid.union(a, b, 'contact (axle)');
   }
 
+  // ---- 3a. Shaft tool: a part bound to a shaft turns with it (a bearing on a shaft still lets it turn: skip those)
+  {
+    const nodeOf = new Map<string, number>();
+    nodes.forEach((n, i) => nodeOf.set(n.rp.instanceId, i));
+    nodes.forEach((n, i) => {
+      const b = n.rp.inst.bound;
+      const s = b && nodeOf.get(b.shaft);
+      if (s === undefined || hw[i] || bearingLike(i) || !isShaft(nodes[s].rp.part)) return;
+      if (!weldsJoint(i, s)) rigid.union(i, s, 'bound to shaft');
+    });
+  }
+
+  // ---- 3b. a printed (custom) part or a turret base drawn flat on another part — a turret top on a turntable, a turret
+  // on a block — is held by it even when the holes don't line up (glued, zip-tied, holes still to drill, screws not
+  // drawn). Otherwise it is held only by whatever shaft runs through it, and swings off that one joint.
+  // Seated = at least 3 hole faces of one lie on the other's face plane (facing each other, ≤ 0.8 mm apart): either its
+  // own holes over the other's hole field, or the other's holes under its flat box face. Never across a joint (a pivot
+  // plate rubbing on the support its axle turns in).
+  {
+    const SEAT_GAP = 0.8, SEAT_R = 30;
+    const faceSnaps = (i: number) => nodes[i].snaps.filter((s) => BOLT.has(s.snap.type) && !s.snap.male);
+    const seats = (i: number, j: number) => {
+      const mine = faceSnaps(i), theirs = faceSnaps(j);
+      const viaHoles = new Set<string>();
+      for (const s of mine)
+        for (const t of theirs) {
+          if (t.normal.dot(s.normal) > -0.98) continue;
+          const off = s.pos.clone().sub(t.pos);
+          if (Math.abs(off.dot(t.normal)) > SEAT_GAP) continue;
+          if (off.addScaledVector(t.normal, -off.dot(t.normal)).length() > SEAT_R) continue;
+          viaHoles.add(cell(s.pos));
+          break;
+        }
+      // the other part's hole faces lying on one of i's own box faces, facing into i, inside that face
+      const b = nodes[i].rp.part.bounds;
+      const viaFace = new Set<string>();
+      if (b) {
+        const inv = nodes[i].m.clone().invert();
+        const qi = nodes[i].q.clone().invert();
+        for (const t of theirs) {
+          const p = t.pos.clone().applyMatrix4(inv), nl = t.normal.clone().applyQuaternion(qi);
+          const P = [p.x, p.y, p.z], Nl = [nl.x, nl.y, nl.z];
+          for (let a = 0; a < 3; a++)
+            for (const side of [0, 1] as const) {
+              if (Math.abs(P[a] - b[side][a]) > SEAT_GAP || (side === 0 ? Nl[a] < 0.98 : Nl[a] > -0.98)) continue;
+              if ([0, 1, 2].every((k) => k === a || (P[k] > b[0][k] + 2 && P[k] < b[1][k] - 2))) viaFace.add(cell(t.pos));
+            }
+        }
+      }
+      return Math.max(viaHoles.size, viaFace.size);
+    };
+    nodes.forEach((n, i) => {
+      if (hw[i] || !(n.rp.part.isCustom || n.rp.part.splitOf?.piece === 'base')) return;
+      const near = n.box.clone().expandByScalar(SEAT_GAP + 0.5);
+      let best = -1, bestCount = 0;
+      nodes.forEach((o, j) => {
+        if (j === i || hw[j] || rigid.find(j) === rigid.find(i) || (roundish(j) && !o.rp.part.splitOf) || isShaft(o.rp.part) || bearingLike(j) || isMotor(o.rp.part) || !o.box.intersectsBox(near)) return;
+        const c = seats(i, j);
+        if (c >= 3 && c > bestCount) (bestCount = c), (best = j);
+      });
+      if (best < 0 || weldsJoint(i, best)) return;
+      rigid.union(i, best, 'sits flat on');
+    });
+  }
+
   // ---- 4. tolerance: parts that touch nothing ride along with what their box overlaps most (else the heaviest body)
   const isolated = (i: number) => {
     const r = rigid.find(i);

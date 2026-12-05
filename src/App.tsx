@@ -8,7 +8,7 @@ import { BomModal, ExportModal, HelpModal, SettingsModal, ShareModal } from './c
 import { UploadStudio } from './components/UploadStudio';
 import { CheckPanel } from './components/CheckPanel';
 import { CloudModal } from './components/CloudModal';
-import { GroupNameModal, TubingModal } from './components/ToolModals';
+import { GroupNameModal, PatternModal, TubingModal } from './components/ToolModals';
 import { startCloud, useCloudStore } from './services/cloud';
 import { initProjects, saveProjectBuild, useProjectStore } from './services/projects';
 import { ProjectsModal } from './components/ProjectsModal';
@@ -162,7 +162,7 @@ function useShortcuts() {
         case 'Escape':
           if (st.placingSku) st.startPlacing(null);
           else if (st.tool === 'measure' && st.measure.active) st.set({ measure: { ...st.measure, active: null } });
-          else if (st.tool !== 'select') st.set({ tool: 'select', chainFirst: null, tubingTarget: null, measure: { a: null, b: null, active: null } });
+          else if (st.tool !== 'select') st.set({ tool: 'select', chainFirst: null, tubingTarget: null, shaftPick: null, measure: { a: null, b: null, active: null } });
           else st.select([]);
           return;
         case 'ArrowLeft':
@@ -245,6 +245,13 @@ function useShortcuts() {
         }
         case 't':
           st.set({ tool: st.tool === 'tubing' ? 'select' : 'tubing', tubingTarget: null, placingSku: null });
+          return;
+        case 'y':
+          st.set({ tool: st.tool === 'shaft' ? 'select' : 'shaft', shaftPick: null, placingSku: null });
+          return;
+        case 'p':
+          if (st.selection.length) st.set({ modal: 'pattern' });
+          else st.toast('Pattern: select the parts to repeat first', 'info');
           return;
         case 'd':
           st.set({ tool: st.tool === 'measure' ? 'select' : 'measure', measure: { a: null, b: null, active: null }, placingSku: null });
@@ -361,6 +368,7 @@ export default function App() {
       {modal === 'export' && <ExportModal />}
       {modal === 'settings' && <SettingsModal />}
       {modal === 'tubing' && <TubingModal />}
+      {modal === 'pattern' && <PatternModal />}
       {modal === 'group' && <GroupNameModal />}
       {modal === 'upload' && <UploadStudio />}
       {modal === 'test' && (

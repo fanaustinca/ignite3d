@@ -28,6 +28,8 @@ import {
   Fan,
   Ruler,
   BoxSelect,
+  GitCommitHorizontal,
+  Columns3,
 } from 'lucide-react';
 import { useStore } from 'zustand';
 import { redo, undo, useCadStore } from '../store/useCadStore';
@@ -87,6 +89,16 @@ export function Toolbar() {
       <Tip label="Surgical tubing — click a shaft, pick tube count / size / length" keys="T">
         <Btn data-testid="tool-tubing" active={s.tool === 'tubing'} onClick={() => s.set({ tool: s.tool === 'tubing' ? 'select' : 'tubing', tubingTarget: null, placingSku: null })} aria-label="Surgical tubing tool">
           <Fan size={16} />
+        </Btn>
+      </Tip>
+      <Tip label="Shaft — click a shaft, then the parts to put on it: they ride with the shaft and slide along it (drag or [ ]); click a part again to take it off" keys="Y">
+        <Btn data-testid="tool-shaft" active={s.tool === 'shaft'} onClick={() => s.set({ tool: s.tool === 'shaft' ? 'select' : 'shaft', shaftPick: null, placingSku: null })} aria-label="Shaft tool">
+          <GitCommitHorizontal size={16} />
+        </Btn>
+      </Tip>
+      <Tip label="Pattern — repeat the selected parts N times along an axis or their shaft" keys="P">
+        <Btn data-testid="tool-pattern" disabled={!s.selection.length} onClick={() => s.set({ modal: 'pattern' })} aria-label="Pattern tool">
+          <Columns3 size={16} />
         </Btn>
       </Tip>
       <Tip label="Measure — click two points (holes snap); drag the arrows or use arrow keys to move a point" keys="D">
@@ -197,6 +209,8 @@ export function Toolbar() {
         </Btn>
       </Tip>
       <div className="flex-1" />
+      {/* (also in Help and the parts list: on narrow screens the toolbar keeps room for the tools) */}
+      <span className="hidden min-[2200px]:contents">
       <Tip label="Missing a part? Request it">
         <a data-testid="part-request-link" href={PART_REQUEST_FORM} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[12.5px] font-medium text-ink hover:bg-panel-2">
           <PackagePlus size={16} />
@@ -209,6 +223,7 @@ export function Toolbar() {
           <span className="hidden min-[2300px]:inline">Feedback</span>
         </a>
       </Tip>
+      </span>
       <Tip label="Help & shortcuts" keys="?">
         <Btn data-testid="open-help" onClick={() => s.set({ modal: 'help' })}>
           <CircleHelp size={16} />

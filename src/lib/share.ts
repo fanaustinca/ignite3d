@@ -11,6 +11,8 @@ type Row = [string, number, number, number, number, number, number, number, numb
 export function encodeBuild(instances: PlacedInstance[]): string {
   const skus = [...new Set(instances.map((i) => i.sku))];
   const groups = [...new Set(instances.map((i) => i.groupId).filter(Boolean))] as string[];
+  // groups kept inside merged groups ride along too (ids after the top-level ones)
+  const innerIds = [...new Set(instances.flatMap((i) => (i.innerGroups ?? []).map((g) => g.id)))].filter((g) => !groups.includes(g));
   const rows = instances.map((i) => [
     skus.indexOf(i.sku),
     ...i.position.map(r3),
@@ -20,17 +22,29 @@ export function encodeBuild(instances: PlacedInstance[]): string {
   ]);
   // group names ride along (older links have none)
   const names = groups.map((g) => instances.find((i) => i.groupId === g)?.groupName ?? '');
-  return compressToEncodedURIComponent(JSON.stringify({ v: 1, s: skus, r: rows, ...(names.some(Boolean) ? { g: names } : {}) }));
+  const innerNames = innerIds.map((g) => instances.flatMap((i) => i.innerGroups ?? []).find((x) => x.id === g)?.name ?? '');
+  const gi: Record<number, number[]> = {};
+  instances.forEach((i, k) => {
+    if (i.innerGroups?.length) gi[k] = i.innerGroups.map((g) => groups.length + innerIds.indexOf(g.id));
+  });
+  // Shaft tool bindings: row -> [shaft row, x, y, z, qx, qy, qz, qw] (older links have none)
+  const idx = new Map(instances.map((i, k) => [i.instanceId, k]));
+  const b: Record<number, number[]> = {};
+  instances.forEach((i, k) => {
+    const s = i.bound && idx.get(i.bound.shaft);
+    if (i.bound && s !== undefined) b[k] = [s, ...i.bound.p.map(r3), ...i.bound.q.map(r6)];
+  });
+  return compressToEncodedURIComponent(JSON.stringify({ v: 1, s: skus, r: rows, ...(names.some(Boolean) || innerIds.length ? { g: [...names, ...innerNames] } : {}), ...(Object.keys(b).length ? { b } : {}), ...(Object.keys(gi).length ? { gi } : {}) }));
 }
 
 export function decodeBuild(code: string): PlacedInstance[] | null {
   try {
     const json = decompressFromEncodedURIComponent(code);
     if (!json) return null;
-    const d = JSON.parse(json) as { v: number; s: string[]; r: number[][]; g?: string[] };
+    const d = JSON.parse(json) as { v: number; s: string[]; r: number[][]; g?: string[]; b?: Record<string, number[]>; gi?: Record<string, number[]> };
     if (d.v !== 1 || !Array.isArray(d.r)) return null;
     const gids = new Map<number, string>();
-    return d.r.map((row, k) => {
+    const out: PlacedInstance[] = d.r.map((row, k) => {
       const [si, x, y, z, qx, qy, qz, qw, flags, g] = row;
       if (g >= 0 && !gids.has(g)) gids.set(g, `g${g}-${Math.random().toString(36).slice(2, 8)}`);
       return {
@@ -44,6 +58,19 @@ export function decodeBuild(code: string): PlacedInstance[] | null {
         groupName: g >= 0 && d.g?.[g] ? d.g[g] : undefined,
       };
     });
+    for (const [k, v] of Object.entries(d.gi ?? {})) {
+      const it = out[Number(k)];
+      if (!it) continue;
+      it.innerGroups = v.map((g) => {
+        if (!gids.has(g)) gids.set(g, `g${g}-${Math.random().toString(36).slice(2, 8)}`);
+        return { id: gids.get(g)!, name: d.g?.[g] || 'Group' };
+      });
+    }
+    for (const [k, v] of Object.entries(d.b ?? {})) {
+      const it = out[Number(k)], sh = out[v[0]];
+      if (it && sh) it.bound = { shaft: sh.instanceId, p: [v[1], v[2], v[3]], q: [v[4], v[5], v[6], v[7]] };
+    }
+    return out;
   } catch {
     return null;
   }

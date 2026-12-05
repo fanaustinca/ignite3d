@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Bolt, Copy, Eye, EyeOff, FlipHorizontal2, Ghost, Group, Pencil, Trash2, Ungroup } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Bolt, Copy, Eye, EyeOff, FlipHorizontal2, Ghost, Group, LogOut, Pencil, Trash2, Ungroup } from 'lucide-react';
 import { Euler, Quaternion, Vector3 } from 'three';
 import { useCadStore } from '../store/useCadStore';
 import { massProps, robotBounds, sizeCheck } from '../lib/metrics';
@@ -7,6 +7,8 @@ import { SNAP_COLORS } from '../lib/snap';
 import { chainKind, isChainSku, resolveChains } from '../lib/chain';
 import type { Quat, SnapType, Vec3 } from '../types/cad';
 import { Btn, Section } from './ui';
+import { boundAlong, shaftSpan } from '../lib/shaftBind';
+import { selectionGroups, subgroupsOf } from '../lib/groups';
 import { loadExample } from '../lib/loadExample';
 import { viewportBus } from '../viewport/Viewport';
 import { holderDims, tubeSizeLabel } from '../lib/tubing';
@@ -68,7 +70,8 @@ function GroupsPanel() {
           const hidden = g.parts.every((p) => p.hidden);
           const on = g.parts.every((p) => sel.has(p.instanceId));
           return (
-            <li key={g.id} className={`group/row flex items-center gap-1 rounded-md px-1 py-0.5 ${on ? 'bg-accent-soft' : 'hover:bg-panel-2'}`}>
+            <Fragment key={g.id}>
+            <li className={`group/row flex items-center gap-1 rounded-md px-1 py-0.5 ${on ? 'bg-accent-soft' : 'hover:bg-panel-2'}`}>
               {editing === g.id ? (
                 <input
                   autoFocus
@@ -114,7 +117,7 @@ function GroupsPanel() {
               <button
                 type="button"
                 aria-label="Ungroup"
-                title="Ungroup"
+                title={subgroupsOf(instances, g.id).subs.length ? 'Ungroup (back into the groups it was merged from)' : 'Ungroup'}
                 className="rounded p-0.5 text-muted hover:text-ink"
                 onClick={() => {
                   st().selectGroup(g.id);
@@ -124,10 +127,28 @@ function GroupsPanel() {
                 <Ungroup size={13} />
               </button>
             </li>
+            {subgroupsOf(instances, g.id).subs.map((sg) => (
+              <li key={`${g.id}/${sg.ref.id}`} className="group/sub flex items-center gap-1 rounded-md py-0.5 pl-4 pr-1 hover:bg-panel-2" data-testid="subgroup-item">
+                <span className="min-w-0 flex-1 truncate text-[12px] text-muted">
+                  ↳ {sg.ref.name} <span className="num">· {sg.n}</span>
+                </span>
+                <button
+                  type="button"
+                  data-testid="subgroup-out"
+                  aria-label={`Take ${sg.ref.name} out of ${g.name}`}
+                  title={`Take “${sg.ref.name}” out of “${g.name}” (it stays a group of its own)`}
+                  className="rounded p-0.5 text-muted hover:text-ink"
+                  onClick={() => st().takeOutSubgroup(g.id, sg.ref.id)}
+                >
+                  <LogOut size={12} />
+                </button>
+              </li>
+            ))}
+            </Fragment>
           );
         })}
       </ul>
-      <div className="mt-1.5 text-[10.5px] text-muted">Click to select · double-click to rename · Alt+click a part in the view to pick it alone</div>
+      <div className="mt-1.5 text-[10.5px] text-muted">Click to select · double-click to rename · Alt+click a part in the view to pick it alone · Shift+click more parts / groups, then Ctrl+G to add them to a group or merge groups</div>
     </Section>
   );
 }
@@ -219,6 +240,42 @@ function RobotSummary() {
   );
 }
 
+/** Shaft tool binding: where a part sits on its shaft (editable), or what rides on a selected shaft. */
+function ShaftInfo({ id }: { id: string }) {
+  const st = useCadStore();
+  const inst = st.instances.find((i) => i.instanceId === id);
+  if (!inst) return null;
+  const riders = st.instances.filter((i) => i.bound?.shaft === id);
+  if (inst.bound) {
+    const shaft = st.instances.find((i) => i.instanceId === inst.bound!.shaft);
+    const [lo, hi] = shaftSpan(shaft ? st.catalog[shaft.sku] : undefined);
+    return (
+      <div className="mt-2 rounded-md bg-panel-2 p-2 text-[12px]" data-testid="shaft-info">
+        <div className="font-medium">On {(shaft ? st.catalog[shaft.sku]?.name : 'a shaft')?.replace(/\s*\(.*$/, '')}</div>
+        <div className="mt-1 flex items-center gap-1.5">
+          <span className="text-muted">at</span>
+          <div className="flex-1">
+            <NumField testid="shaft-along" value={boundAlong(inst)} suffix="mm" onCommit={(v) => st.slideBound(id, v)} />
+          </div>
+        </div>
+        <div className="mt-0.5 text-[11px] text-muted num">
+          {lo.toFixed(0)} … {hi.toFixed(0)} mm · rides with the shaft · <kbd>[</kbd> <kbd>]</kbd> slide
+        </div>
+        <Btn className="mt-1.5" data-testid="shaft-unbind" onClick={st.unbindSelected}>
+          Take off the shaft
+        </Btn>
+      </div>
+    );
+  }
+  if (riders.length)
+    return (
+      <div className="mt-2 rounded-md bg-panel-2 p-2 text-[12px]" data-testid="shaft-riders">
+        {riders.length} part{riders.length > 1 ? 's ride' : ' rides'} on this shaft — they move with it.
+      </div>
+    );
+  return null;
+}
+
 export function Inspector() {
   const st = useCadStore();
   const sel = useMemo(() => st.instances.filter((i) => st.selection.includes(i.instanceId)), [st.instances, st.selection]);
@@ -249,6 +306,7 @@ export function Inspector() {
   };
   // a chain: what this loop uses, not the whole pack
   const chain = one && isChainSku(one.sku) ? (resolveChains(st.instances, st.catalog).find((c) => c.chain.instanceId === one.instanceId)?.resolved ?? null) : undefined;
+  const groupInfo = selectionGroups(st.instances, st.selection);
   const totalMass = sel.reduce((a, i) => a + (st.catalog[i.sku]?.massGrams ?? 0), 0);
   const snapCounts: Partial<Record<SnapType, number>> = {};
   part?.snapPoints.forEach((s) => (snapCounts[s.type] = (snapCounts[s.type] ?? 0) + 1));
@@ -303,6 +361,7 @@ export function Inspector() {
                 </div>
               </div>
             )}
+            <ShaftInfo id={one.instanceId} />
             {one.groupId && <div className="mt-2 text-[11.5px] text-muted">In group “{one.groupName || 'Group'}” (Ctrl+Shift+G to ungroup)</div>}
           </div>
         ) : (
@@ -353,11 +412,16 @@ export function Inspector() {
             <FlipHorizontal2 size={14} /> Mirror
           </Btn>
           <Btn data-testid="group-selection" onClick={() => st.set({ modal: 'group' })} disabled={sel.length < 2}>
-            <Group size={14} /> Group
+            <Group size={14} /> {groupInfo.whole.length && groupInfo.whole.length + groupInfo.loose.length + groupInfo.partial.length > 1 ? 'Add / merge' : 'Group'}
           </Btn>
           <Btn onClick={st.ungroupSelected} disabled={!sel.some((i) => i.groupId)}>
             <Ungroup size={14} /> Ungroup
           </Btn>
+          {groupInfo.partial.length > 0 && groupInfo.whole.length === 0 && (
+            <Btn data-testid="group-remove-part" className="col-span-2" onClick={st.removeSelectedFromGroup} title="Take just the selected part(s) out of the group; the rest stays grouped">
+              <LogOut size={14} /> Remove from “{groupInfo.partial[0].name}”
+            </Btn>
+          )}
           <Btn onClick={() => st.fastenJoint()}>
             <Bolt size={14} /> Fasten
           </Btn>

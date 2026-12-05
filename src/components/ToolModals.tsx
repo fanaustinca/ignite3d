@@ -1,6 +1,9 @@
 // Dialogs for the Tubing tool (surgical tubing roller settings) and for naming a group.
 import { useMemo, useState } from 'react';
-import { useCadStore, nextGroupName } from '../store/useCadStore';
+import { useCadStore, nextGroupName, patternDir, type PatternAxis } from '../store/useCadStore';
+import { Box3, Vector3 } from 'three';
+import { instanceMatrix, v3 } from '../lib/snap';
+import { selectionGroups } from '../lib/groups';
 import { holderDims, TUBING_PRESETS, tubeSizeLabel, validTubing, type TubingSpec } from '../lib/tubing';
 import { Btn, Modal } from './ui';
 
@@ -150,15 +153,31 @@ export function TubingModal() {
 
 export function GroupNameModal() {
   const st = useCadStore();
-  const [name, setName] = useState(() => nextGroupName(st.instances));
+  const info = selectionGroups(st.instances, st.selection);
+  const units = info.whole.length + info.loose.length + info.partial.length;
+  // selection that already holds group(s): add to one of them, or merge them; a fresh group is still an option
+  const canAdd = info.whole.length >= 1 && units > 1;
+  const merging = info.whole.length >= 2;
+  const [name, setName] = useState(() => (merging ? info.whole.map((g) => g.name).join(' + ').slice(0, 40) : nextGroupName(st.instances)));
   const close = () => st.set({ modal: null });
   const ok = () => {
-    st.groupSelected(name);
+    if (merging) st.mergeSelectedGroups(name);
+    else st.groupSelected(name);
     close();
   };
   return (
-    <Modal testid="group-modal" title={`Group ${st.selection.length} parts`} onClose={close}>
-      <p className="mb-3 text-muted">Grouped parts move, rotate, copy and mirror together — build the robot in chunks (drivetrain, intake, arm…) and snap the chunks together.</p>
+    <Modal testid="group-modal" title={merging ? `Merge ${info.whole.length} groups` : `Group ${st.selection.length} parts`} onClose={close}>
+      {canAdd && (
+        <div className="mb-4 space-y-1.5" data-testid="group-add-options">
+          {info.whole.map((g) => (
+            <Btn key={g.id} className="w-full justify-start" data-testid="group-add-to" onClick={() => (st.addSelectionToGroup(g.id), close())}>
+              Add the rest to “{g.name}” <span className="ml-auto text-muted">keeps it as it is</span>
+            </Btn>
+          ))}
+          <div className="pt-1 text-[11.5px] text-muted">…or {merging ? 'merge them into one new group (each group is kept inside it and can be taken out again):' : 'make a new group:'}</div>
+        </div>
+      )}
+      {!canAdd && <p className="mb-3 text-muted">Grouped parts move, rotate, copy and mirror together — build the robot in chunks (drivetrain, intake, arm…) and snap the chunks together.</p>}
       <input
         data-testid="group-name"
         autoFocus
@@ -176,8 +195,76 @@ export function GroupNameModal() {
       <div className="mt-4 flex justify-end gap-2">
         <Btn onClick={close}>Cancel</Btn>
         <Btn tone="accent" data-testid="group-ok" onClick={ok} disabled={!name.trim()}>
-          Group
+          {merging ? 'Merge' : 'Group'}
         </Btn>
+      </div>
+    </Modal>
+  );
+}
+
+/** Pattern tool: repeat the selection along an axis. */
+export function PatternModal() {
+  const st = useCadStore();
+  const sel = st.instances.filter((i) => st.selection.includes(i.instanceId));
+  const axes: { k: PatternAxis; label: string }[] = [
+    { k: 'shaft', label: 'Along its shaft' },
+    { k: 'hole', label: 'Mated hole axis' },
+    { k: 'x', label: 'X' },
+    { k: 'y', label: 'Y (up)' },
+    { k: 'z', label: 'Z' },
+  ];
+  const ok = axes.filter((a) => patternDir(st.instances, sel, a.k));
+  const [axis, setAxis] = useState<PatternAxis>(ok[0]?.k ?? 'x');
+  // default spacing: the selection's size along that axis, rounded up to the 8 mm hole pitch
+  const size = useMemo(() => {
+    const d = patternDir(st.instances, sel, axis);
+    if (!d || !sel.length) return 24;
+    const box = new Box3();
+    for (const i of sel) {
+      const p = st.catalog[i.sku];
+      const b = p?.bounds;
+      if (b) box.union(new Box3(v3(b[0]), v3(b[1])).applyMatrix4(instanceMatrix(i)));
+      else box.expandByPoint(v3(i.position));
+    }
+    const s = box.getSize(new Vector3());
+    const ext = Math.abs(s.x * d.x) + Math.abs(s.y * d.y) + Math.abs(s.z * d.z);
+    return Math.max(8, Math.ceil((ext + 0.5) / 8) * 8);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [axis, st.selection]);
+  const [count, setCount] = useState(3);
+  const [spacing, setSpacing] = useState<number | null>(null);
+  const sp = spacing ?? size;
+  const close = () => st.set({ modal: null });
+  const go = () => {
+    if (st.patternSelected(count, sp, axis)) close();
+  };
+  return (
+    <Modal testid="pattern-modal" title={`Pattern ${sel.length} part${sel.length === 1 ? '' : 's'}`} onClose={close}>
+      <div className="space-y-3">
+        <div>
+          <span className="mb-1 block text-[11.5px] font-medium text-muted">Direction</span>
+          <div className="flex flex-wrap gap-1.5">
+            {axes.map((a) => {
+              const can = ok.some((o) => o.k === a.k);
+              return (
+                <Btn key={a.k} data-testid={`pattern-axis-${a.k}`} active={axis === a.k} disabled={!can} onClick={() => can && (setAxis(a.k), setSpacing(null))} title={can ? '' : a.k === 'shaft' ? 'Put the part on a shaft first (Shaft tool, Y)' : 'Snap the part to a hole first'}>
+                  {a.label}
+                </Btn>
+              );
+            })}
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Num label="Copies in total" value={count} onChange={(v) => setCount(Math.max(2, Math.min(40, Math.round(v) || 2)))} step={1} min={2} max={40} suffix="×" testid="pattern-count" />
+          <Num label="Spacing" value={sp} onChange={(v) => setSpacing(v)} step={8} suffix="mm" testid="pattern-spacing" hint="8 mm = one goBILDA hole" />
+        </div>
+        <p className="text-[11.5px] text-muted">Copies of parts on a shaft stay on it, and slide with [ ] like the original.</p>
+        <div className="flex justify-end gap-2">
+          <Btn onClick={close}>Cancel</Btn>
+          <Btn data-testid="pattern-go" tone="accent" onClick={go}>
+            Add {count - 1} cop{count - 1 === 1 ? 'y' : 'ies'}
+          </Btn>
+        </div>
       </div>
     </Modal>
   );

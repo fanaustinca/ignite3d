@@ -1008,6 +1008,67 @@ await test('Tubing tool: click a shaft -> pick 6 tubes x 60 mm on 2 holders -> r
   await shot('28-tubing-rollers');
 });
 
+await test('Shaft tool: click a shaft, then a hub -> the hub rides with the shaft, slides along it (Inspector), P patterns it along the shaft', async () => {
+  await st(() => {
+    const s = window.__ignite.store.getState();
+    s.clearScene();
+    const r = Math.SQRT1_2;
+    // shaft along X; a sonic hub 30 mm along it, drawn 3 mm off the shaft line
+    s.addInstance({ instanceId: 'SH', sku: '2106-4008-2400', position: [0, 60, 0], quaternion: [0, 0, r, r] });
+    s.addInstance({ instanceId: 'HB', sku: '1309-0016-4008', position: [30, 60, 3], quaternion: [0, 0, r, r] });
+    window.__ignite.setView([0, 260, 420], [0, 60, 0]);
+  });
+  await sleep(600);
+  await page.keyboard.press('y');
+  assert((await st(() => window.__ignite.store.getState().tool)) === 'shaft', 'Y picks the shaft tool');
+  for (const [p, what] of [[[-80, 60, 4], 'shaft'], [[30, 60, 16], 'hub']]) {
+    const xy = await st((p) => window.__ignite.project(p), p);
+    await page.mouse.move(xy.x, xy.y);
+    await sleep(150);
+    await page.mouse.click(xy.x, xy.y);
+    await sleep(250);
+    if (what === 'shaft') assert((await st(() => window.__ignite.store.getState().shaftPick)) === 'SH', 'clicking the shaft picks it');
+  }
+  const hb = await st(() => window.__ignite.store.getState().instances.find((i) => i.instanceId === 'HB'));
+  assert(hb.bound?.shaft === 'SH', 'the hub is bound to the shaft: ' + JSON.stringify(hb.bound));
+  assert(Math.abs(hb.position[2]) < 0.05 && Math.abs(hb.position[1] - 60) < 0.05, 'pulled onto the shaft line ' + hb.position);
+  await page.waitForSelector('[data-testid="shaft-info"]', { timeout: 5000 });
+  await shot('29-shaft-tool');
+  // the Inspector field moves it along the shaft
+  await page.click('[data-testid="shaft-along"]', { clickCount: 3 });
+  await page.keyboard.type('-50');
+  await page.keyboard.press('Enter');
+  await sleep(200);
+  const x1 = await st(() => window.__ignite.store.getState().instances.find((i) => i.instanceId === 'HB').position[0]);
+  // (the shaft's own axis points along world −X here)
+  assert(Math.abs(x1 - 50) < 0.3, 'Inspector slid it to -50 mm on the shaft: ' + x1);
+  // the shaft moves -> the hub comes along
+  await st(() => {
+    const s = window.__ignite.store.getState();
+    const sh = s.instances.find((i) => i.instanceId === 'SH');
+    s.updateTransforms({ SH: { position: [0, 100, 0], quaternion: sh.quaternion } });
+  });
+  const hb2 = await st(() => window.__ignite.store.getState().instances.find((i) => i.instanceId === 'HB'));
+  assert(Math.abs(hb2.position[1] - 100) < 0.05 && Math.abs(hb2.position[0] - 50) < 0.3, 'rode with the shaft ' + hb2.position);
+  // P: 3 hubs, 40 mm apart along the shaft
+  await page.keyboard.press('Escape');
+  await st(() => window.__ignite.store.getState().select(['HB']));
+  await page.keyboard.press('p');
+  await page.waitForSelector('[data-testid="pattern-modal"]', { timeout: 5000 });
+  await page.click('[data-testid="pattern-axis-shaft"]');
+  await page.click('[data-testid="pattern-count"]', { clickCount: 3 });
+  await page.keyboard.type('3');
+  await page.click('[data-testid="pattern-spacing"]', { clickCount: 3 });
+  await page.keyboard.type('40');
+  await page.click('[data-testid="pattern-go"]');
+  await sleep(300);
+  const hubs = await st(() => window.__ignite.store.getState().instances.filter((i) => i.sku === '1309-0016-4008'));
+  assert(hubs.length === 3 && hubs.every((h) => h.bound?.shaft === 'SH'), 'three hubs on the shaft');
+  const xs = hubs.map((h) => Math.round(h.position[0])).sort((a, b) => a - b);
+  assert(JSON.stringify(xs) === JSON.stringify([-30, 10, 50]), 'spaced 40 mm along the shaft ' + xs);
+  await page.keyboard.press('Escape');
+});
+
 await test('Measure tool: two clicks snap to hole centres, the length shows, arrow keys move the picked point', async () => {
   await st(() => {
     const s = window.__ignite.store.getState();

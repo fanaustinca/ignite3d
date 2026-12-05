@@ -123,3 +123,33 @@ describe.skipIf(!real)('Pollinator test robot', () => {
     expect(peak, 'shot up off the hood').toBeGreaterThan(0.15);
   }, 60000);
 });
+
+describe.skipIf(!real)('printed parts and turret bases that just sit on something', () => {
+  // (a user's turret: the goBILDA turret rested on blocks with its holes 3 mm off theirs and no screws drawn, and a
+  // printed turret top sat on the turntable with its holes between the turntable's — so the whole turret hung off the
+  // one shooter shaft through the printed top, and fell)
+  it('a turret base resting on a plate rides with it, and a printed top resting on the turntable turns with it', async () => {
+    const { Quaternion } = await import('three');
+    const TUR = '3208-0004-0001', PL = '1116-0040-0072';
+    const top: CatalogPart = {
+      sku: '9000-0000-0042', name: 'Printed turret top', category: 'Custom', isCustom: true, massGrams: 60, priceUsd: 2,
+      bounds: [[-150, 10.3, -55], [-42, 60, 55]],
+      snapPoints: [
+        ...[-1, 1].flatMap((sx) => [-1, 1].map((sz, k) => ({ id: `t${sx}${k}`, type: 'm4_hole' as const, position: [-96 + sx * 43, 10.3, sz * 43] as [number, number, number], normal: [0, -1, 0] as [number, number, number] }))),
+        // the shooter shaft runs through it
+        ...[-1, 1].map((sz) => ({ id: `b${sz}`, type: 'bearing_14mm' as const, position: [-96, 40, sz * 55] as [number, number, number], normal: [0, 0, sz] as [number, number, number] })),
+      ],
+    };
+    const c2 = { ...cat, [top.sku]: top };
+    const I = (instanceId: string, sku: string, position: [number, number, number]): PlacedInstance => ({ instanceId, sku, position, quaternion: [0, 0, 0, 1], hidden: false, ghosted: false });
+    // (two plates bolted face to face: the robot the turret stands on)
+    const shaftQ = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), new Vector3(0, 0, 1)).toArray() as [number, number, number, number];
+    const insts = [I('plate', PL, [-64, -11.25, 4]), I('plate2', PL, [-64, -13.75, 4]), I('tur', TUR, [0, 0, 0]), I('top', top.sku, [0, 0, 0]), { ...I('shaft', '2106-4008-1200', [-96, 40, 0]), quaternion: shaftQ }];
+    const rig = buildRig(insts, c2, { keepDetached: true });
+    const body = (id: string) => rig.bodies.find((b) => b.parts.some((p) => p.instanceId === id))!;
+    expect(body('tur#base').id, 'the base sits on the plate').toBe(body('plate').id);
+    expect(body('top').id, 'the printed top turns with the turntable').toBe(body('tur#ring').id);
+    expect(body('top').passive).toBeFalsy();
+    expect(body('tur#ring').parent).toBe(body('plate').id);
+  });
+});

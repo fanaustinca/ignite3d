@@ -150,10 +150,14 @@ export interface PlacedInstance {
   groupId?: string;
   /** Name of that group (shown in the Groups list); every member carries it. */
   groupName?: string;
+  /** Groups it was in before they were merged into `groupId` (outermost first), so they can be taken out again. */
+  innerGroups?: { id: string; name: string }[];
   /** World-space axis of the last snap mate, used by [ / ] nudge and R rotate. */
   snapAxis?: Vec3;
   /** World-space point on that axis (the mated hole centre). */
   snapPivot?: Vec3;
+  /** Shaft tool: bound to this shaft (instanceId); p / q = its pose in the shaft's frame (p[1] = mm along the shaft). */
+  bound?: { shaft: string; p: Vec3; q: Quat };
 }
 
 export interface BuildFile {

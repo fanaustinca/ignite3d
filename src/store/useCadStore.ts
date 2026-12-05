@@ -9,12 +9,16 @@ import { q4, rotateAbout, toQuat, toVec3, v3, worldSnaps, type WorldSnap } from 
 import { CHAIN_KINDS, CHAIN_PITCH, chainInstance, chainKind, checkChain, isChainSku, resolveChains, sprocketOf } from '../lib/chain';
 import { toothInfo } from '../lib/drive/partInfo';
 import { isShaft } from '../lib/drive/rig';
+import { addToGroup, freshInnerIds, mergeGroups, removeFromGroup, selectionGroups, takeOutSubgroup, ungroupOneLevel } from '../lib/groups';
+import { bindToShaft, boundAlong, constrainMoves, pruneBindings, refreshBindings, slideTo } from '../lib/shaftBind';
+
+const shortName = (p: CatalogPart | undefined) => (p?.name ?? 'part').replace(/\s*\(.*$/, '');
 import { DEFAULT_TUBING, holderDims, missingTubingParts, tubingPart, tubingSku, type TubingSpec } from '../lib/tubing';
 import { axisKey, planFasten, spreadPick, type FastenOptions, type FastenPlan, type ScrewSeg } from '../lib/fasten';
 
 export type Theme = 'dark' | 'light';
-export type Tool = 'select' | 'fasten' | 'chain' | 'tubing' | 'measure' | 'group';
-export type Modal = null | 'help' | 'settings' | 'bom' | 'export' | 'upload' | 'share' | 'cloud' | 'projects' | 'test' | 'tubing' | 'group';
+export type Tool = 'select' | 'fasten' | 'chain' | 'tubing' | 'measure' | 'group' | 'shaft';
+export type Modal = null | 'pattern' | 'help' | 'settings' | 'bom' | 'export' | 'upload' | 'share' | 'cloud' | 'projects' | 'test' | 'tubing' | 'group';
 
 export interface Toast {
   id: number;
@@ -52,6 +56,8 @@ interface CadState {
   chainFirst: string | null;
   /** Tubing tool: the shaft clicked (and where), waiting for the tubing dialog. */
   tubingTarget: { instanceId: string; point: Vec3 } | null;
+  /** Shaft tool: the shaft picked first (the next parts clicked go onto it). */
+  shaftPick: string | null;
   /** Last tubing settings (remembered in this browser). */
   tubingSpec: TubingSpec;
   /** Measure tool: two points (world mm); `active` is the one the arrows / arrow keys move. */
@@ -84,6 +90,13 @@ interface CadState {
   setInstances: (list: PlacedInstance[]) => void;
   updateTransforms: (map: Record<string, { position: Vec3; quaternion: Quat }>) => void;
   removeSelected: () => void;
+  /** Shaft tool click: a shaft picks it (or takes the selected parts), a part goes onto the picked shaft / comes off. */
+  shaftClick: (instanceId: string | null) => void;
+  unbindSelected: () => void;
+  /** Pattern tool: copy the selection `count - 1` more times, `spacing` mm apart along an axis. */
+  patternSelected: (count: number, spacing: number, axis: PatternAxis) => number;
+  /** Move a bound part to `along` mm on its shaft. */
+  slideBound: (id: string, along: number) => void;
   duplicateSelected: () => void;
   select: (ids: string[], additive?: boolean) => void;
   selectAll: () => void;
@@ -93,6 +106,14 @@ interface CadState {
   /** Group the selection (2+ parts) under a name; their relative positions stay locked. */
   groupSelected: (name?: string) => void;
   ungroupSelected: () => void;
+  /** Add the selected parts / groups to an existing group without breaking it up. */
+  addSelectionToGroup: (groupId: string) => void;
+  /** Merge the selected groups (+ loose parts) into one; each keeps its identity inside it. */
+  mergeSelectedGroups: (name?: string) => void;
+  /** Take the selected part(s) out of their group (Alt+click picks one part of a group). */
+  removeSelectedFromGroup: () => void;
+  /** Take a group back out of the merged group it's in. */
+  takeOutSubgroup: (groupId: string, subId: string) => void;
   renameGroup: (groupId: string, name: string) => void;
   /** Select every part of a group. */
   selectGroup: (groupId: string) => void;
@@ -111,6 +132,19 @@ interface CadState {
 
   set: (p: Partial<CadState>) => void;
   toast: (text: string, kind?: Toast['kind']) => void;
+}
+
+export type PatternAxis = 'x' | 'y' | 'z' | 'hole' | 'shaft';
+
+/** Direction a pattern runs (world, unit), or null when that axis isn't available for this selection. */
+export function patternDir(instances: PlacedInstance[], sel: PlacedInstance[], axis: PatternAxis): Vector3 | null {
+  if (axis === 'x') return new Vector3(1, 0, 0);
+  if (axis === 'y') return new Vector3(0, 1, 0);
+  if (axis === 'z') return new Vector3(0, 0, 1);
+  if (axis === 'hole') return sel[0]?.snapAxis ? v3(sel[0].snapAxis).normalize() : null;
+  const b = sel.find((i) => i.bound);
+  const sh = b && instances.find((i) => i.instanceId === b.bound!.shaft);
+  return sh ? new Vector3(0, 1, 0).applyQuaternion(q4(sh.quaternion)).normalize() : null;
 }
 
 const idxCatalog = (parts: CatalogPart[]) => Object.fromEntries(parts.map((p) => [p.sku, p]));
@@ -154,6 +188,7 @@ export const useCadStore = create<CadState>()(
       chainSku: CHAIN_KINDS[0].sku,
       chainFirst: null,
       tubingTarget: null,
+      shaftPick: null,
       tubingSpec: (() => {
         try {
           const t = JSON.parse(localStorage.getItem('ignite3d-tubing') ?? 'null');
@@ -209,14 +244,90 @@ export const useCadStore = create<CadState>()(
       },
       addInstances: (list) => set((st) => ({ instances: [...st.instances, ...list] })),
       setInstances: (list) => set({ instances: list, selection: [] }),
-      updateTransforms: (map) =>
-        set((st) => ({
-          instances: st.instances.map((i) => (map[i.instanceId] ? carrySnapFrame(i, map[i.instanceId]) : i)),
-        })),
+      updateTransforms: (map0) =>
+        set((st) => {
+          const map = st.instances.some((i) => i.bound) ? constrainMoves(st.instances, st.catalog, map0) : map0;
+          const moved = st.instances.map((i) => (map[i.instanceId] ? carrySnapFrame(i, map[i.instanceId]) : i));
+          return { instances: refreshBindings(moved, new Set(Object.keys(map))) };
+        }),
       removeSelected: () => {
         const sel = new Set(get().selection);
         if (!sel.size) return;
-        set((st) => ({ instances: st.instances.filter((i) => !sel.has(i.instanceId)), selection: [] }));
+        set((st) => ({ instances: pruneBindings(st.instances.filter((i) => !sel.has(i.instanceId))), selection: [] }));
+      },
+      shaftClick: (instanceId) => {
+        const st = get();
+        const inst = instanceId ? st.instances.find((i) => i.instanceId === instanceId) : undefined;
+        const part = inst && st.catalog[inst.sku];
+        if (!inst || !part) return st.toast('Shaft tool: click a shaft, then the parts to put on it (or select parts first, then click the shaft).', 'info');
+        const byId = new Map(st.instances.map((i) => [i.instanceId, i]));
+        const bindAll = (shaft: PlacedInstance, ids: string[]) => {
+          const items = ids.filter((id) => id !== shaft.instanceId && byId.get(id) && byId.get(id)!.bound?.shaft !== shaft.instanceId && byId.get(shaft.instanceId)?.bound?.shaft !== id);
+          if (!items.length) return 0;
+          const set2 = new Set(items);
+          set((s2) => ({ instances: s2.instances.map((i) => (set2.has(i.instanceId) ? bindToShaft(i, s2.catalog[i.sku], shaft, s2.catalog[shaft.sku]) : i)) }));
+          return items.length;
+        };
+        if (isShaft(part)) {
+          // parts already selected go straight onto it; otherwise it waits for clicks on parts
+          const sel = st.selection.filter((id) => id !== inst.instanceId && !isShaft(st.catalog[byId.get(id)?.sku ?? ''] ?? part));
+          const n = bindAll(inst, sel);
+          set({ shaftPick: inst.instanceId, selection: [inst.instanceId] });
+          return st.toast(n ? `Put ${n} part${n > 1 ? 's' : ''} on ${shortName(part)} — they ride with it; drag or [ ] to slide them along it` : `${shortName(part)} picked — now click the parts to put on it`, 'ok');
+        }
+        if (inst.bound) {
+          // clicking a bound part again takes it off
+          set((s2) => ({ instances: s2.instances.map((i) => (i.instanceId === inst.instanceId ? { ...i, bound: undefined } : i)) }));
+          return st.toast(`${shortName(part)} is free of its shaft again`, 'info');
+        }
+        const shaft = st.shaftPick ? byId.get(st.shaftPick) : undefined;
+        if (!shaft) {
+          set({ selection: [...new Set([...st.selection, inst.instanceId])] });
+          return st.toast(`${shortName(part)} selected — now click the shaft to put it on`, 'info');
+        }
+        bindAll(shaft, [inst.instanceId]);
+        set({ selection: [inst.instanceId] });
+        st.toast(`${shortName(part)} is on ${shortName(st.catalog[shaft.sku])} at ${boundAlong(get().instances.find((i) => i.instanceId === inst.instanceId)!).toFixed(1)} mm — it rides with the shaft; drag or [ ] to slide it`, 'ok');
+      },
+      patternSelected: (count, spacing, axis) => {
+        const st = get();
+        const src = st.instances.filter((i) => st.selection.includes(i.instanceId));
+        const n = Math.max(2, Math.min(40, Math.round(count)));
+        if (!src.length) return 0;
+        const dir = patternDir(st.instances, src, axis);
+        if (!dir) return 0;
+        const added: PlacedInstance[] = [];
+        for (let k = 1; k < n; k++) {
+          const groupMap = new Map<string, string>();
+          const idMap = new Map<string, string>();
+          const copies = src.map((i) => {
+            let groupId = i.groupId;
+            if (groupId) {
+              if (!groupMap.has(groupId)) groupMap.set(groupId, uid());
+              groupId = groupMap.get(groupId);
+            }
+            const c: PlacedInstance = { ...i, instanceId: uid(), groupId, groupName: i.groupName ? `${i.groupName} ${k + 1}` : undefined, position: toVec3(v3(i.position).addScaledVector(dir, spacing * k)) };
+            idMap.set(i.instanceId, c.instanceId);
+            return c;
+          });
+          freshInnerIds(copies);
+          // on a shaft: copies stay on that shaft (or on the copy of it)
+          for (const c of copies) if (c.bound) c.bound = { ...c.bound, shaft: idMap.get(c.bound.shaft) ?? c.bound.shaft };
+          added.push(...copies);
+        }
+        const all = refreshBindings([...st.instances, ...added], new Set(added.filter((c) => c.bound).map((c) => c.instanceId)));
+        set({ instances: all, selection: [...st.selection, ...added.map((a) => a.instanceId)] });
+        st.toast(`Patterned ${src.length} part${src.length > 1 ? 's' : ''} × ${n}, ${spacing} mm apart`, 'ok');
+        return added.length;
+      },
+      unbindSelected: () => {
+        const sel = new Set(get().selection);
+        set((st) => ({ instances: st.instances.map((i) => (sel.has(i.instanceId) && i.bound ? { ...i, bound: undefined } : i)) }));
+      },
+      slideBound: (id, along) => {
+        const st = get();
+        const m = slideTo(st.instances, st.catalog, id, along);
+        if (m) st.updateTransforms(m);
       },
       duplicateSelected: () => {
         const sel = new Set(get().selection);
@@ -232,6 +343,11 @@ export const useCadStore = create<CadState>()(
             }
             return { ...i, instanceId: uid(), groupId, groupName: i.groupName ? `${i.groupName} copy` : undefined, position: [i.position[0] + 48, i.position[1], i.position[2]] as Vec3 };
           });
+        freshInnerIds(copies);
+        // copies of parts on a shaft stay on the copy of that shaft (or come off, when the shaft wasn't copied)
+        const srcIds = get().instances.filter((i) => sel.has(i.instanceId)).map((i) => i.instanceId);
+        const idMap = new Map(srcIds.map((id, k) => [id, copies[k].instanceId]));
+        for (const c of copies) if (c.bound) c.bound = idMap.has(c.bound.shaft) ? { ...c.bound, shaft: idMap.get(c.bound.shaft)! } : undefined;
         set((st) => ({ instances: [...st.instances, ...copies], selection: copies.map((c) => c.instanceId) }));
       },
       select: (ids, additive) => {
@@ -266,12 +382,40 @@ export const useCadStore = create<CadState>()(
         const label = (name ?? '').trim() || nextGroupName(st.instances);
         // a part is in one group at a time: say which groups gave parts up
         const from = [...new Set(st.instances.filter((i) => sel.has(i.instanceId) && i.groupId).map((i) => i.groupName || 'Group'))];
-        set((s2) => ({ instances: s2.instances.map((i) => (sel.has(i.instanceId) ? { ...i, groupId: g, groupName: label } : i)), lastSnapInfo: null }));
+        set((s2) => ({ instances: s2.instances.map((i) => (sel.has(i.instanceId) ? { ...i, groupId: g, groupName: label, innerGroups: undefined } : i)), lastSnapInfo: null }));
         st.toast(`Grouped ${sel.size} parts as “${label}” — they move together${from.length ? ` (taken from ${from.map((f) => `“${f}”`).join(', ')})` : ''}`, 'ok');
       },
       ungroupSelected: () => {
-        const sel = new Set(get().selection);
-        set((st) => ({ instances: st.instances.map((i) => (sel.has(i.instanceId) ? { ...i, groupId: undefined, groupName: undefined } : i)) }));
+        // one level: a merged group falls back into the groups it was made of
+        set((st) => ({ instances: ungroupOneLevel(st.instances, st.selection) }));
+      },
+      addSelectionToGroup: (groupId) => {
+        const st = get();
+        const g = st.instances.find((i) => i.groupId === groupId);
+        if (!g) return;
+        const n = st.selection.filter((id) => st.instances.find((i) => i.instanceId === id)?.groupId !== groupId).length;
+        set({ instances: addToGroup(st.instances, st.selection, groupId), lastSnapInfo: null });
+        st.toast(`Added ${n} part${n === 1 ? '' : 's'} to “${g.groupName || 'Group'}”`, 'ok');
+      },
+      mergeSelectedGroups: (name) => {
+        const st = get();
+        const { whole } = selectionGroups(st.instances, st.selection);
+        const label = (name ?? '').trim() || whole.map((g) => g.name).join(' + ') || nextGroupName(st.instances);
+        const r = mergeGroups(st.instances, st.selection, label);
+        set({ instances: r.instances, lastSnapInfo: null });
+        st.toast(`Merged ${whole.length} groups into “${label}” — each one is kept inside it (take one out from the Groups list)`, 'ok');
+      },
+      removeSelectedFromGroup: () => {
+        const st = get();
+        const n = st.instances.filter((i) => st.selection.includes(i.instanceId) && i.groupId).length;
+        set({ instances: removeFromGroup(st.instances, st.selection) });
+        st.toast(`Took ${n} part${n === 1 ? '' : 's'} out of the group — the rest stays grouped`, 'ok');
+      },
+      takeOutSubgroup: (groupId, subId) => {
+        const st = get();
+        const g = st.instances.find((i) => i.groupId === groupId && i.innerGroups?.some((x) => x.id === subId))?.innerGroups?.find((x) => x.id === subId);
+        set({ instances: takeOutSubgroup(st.instances, groupId, subId) });
+        if (g) st.toast(`“${g.name}” is its own group again`, 'ok');
       },
       renameGroup: (groupId, name) => {
         const label = name.trim();
@@ -320,11 +464,13 @@ export const useCadStore = create<CadState>()(
             snapPivot: toVec3(pos),
             groupId,
             groupName: groupId ? nextGroupName(st.instances, 'Tubing roller') : undefined,
+            // the rollers ride on their shaft (Shaft tool binding)
+            bound: { shaft: shaft.instanceId, p: [0, 0, 0], q: [0, 0, 0, 1] },
           });
         }
         set((s2) => ({
           catalog: s2.catalog[sku] ? s2.catalog : { ...s2.catalog, [sku]: part },
-          instances: [...s2.instances, ...added],
+          instances: refreshBindings([...s2.instances, ...added], new Set(added.map((a) => a.instanceId))),
           selection: added.map((a) => a.instanceId),
           tubingTarget: null,
           tubingSpec: spec,
@@ -368,18 +514,27 @@ export const useCadStore = create<CadState>()(
               snapPivot: undefined,
             };
           });
-        set({ instances: [...st.instances, ...copies], selection: copies.map((c) => c.instanceId) });
+        freshInnerIds(copies);
+        // a mirrored part stays on the mirror of its shaft
+        const srcSel = st.instances.filter((i) => sel.has(i.instanceId));
+        const idMap = new Map(srcSel.map((i, k) => [i.instanceId, copies[k].instanceId]));
+        for (const c of copies) if (c.bound) c.bound = idMap.has(c.bound.shaft) ? { ...c.bound, shaft: idMap.get(c.bound.shaft)! } : undefined;
+        const all = refreshBindings([...st.instances, ...copies], new Set(copies.filter((c) => c.bound).map((c) => c.instanceId)));
+        set({ instances: all, selection: copies.map((c) => c.instanceId) });
         st.toast(`Mirrored ${copies.length} part${copies.length > 1 ? 's' : ''} across the ${axis === 'x' ? 'YZ (left/right)' : 'XY (front/back)'} plane`, 'ok');
       },
       nudgeSelected: (mm) => {
         const st = get();
         const sel = st.instances.filter((i) => st.selection.includes(i.instanceId));
         if (!sel.length) return;
-        const axis = v3(sel[0].snapAxis ?? [0, 1, 0]).normalize();
+        // a part on a shaft slides along the shaft
+        const sh = sel[0].bound && st.instances.find((i) => i.instanceId === sel[0].bound!.shaft);
+        const axis = sh ? new Vector3(0, 1, 0).applyQuaternion(q4(sh.quaternion)).normalize() : v3(sel[0].snapAxis ?? [0, 1, 0]).normalize();
         const map: Record<string, { position: Vec3; quaternion: Quat }> = {};
         for (const i of sel) map[i.instanceId] = { position: toVec3(v3(i.position).addScaledVector(axis, mm)), quaternion: i.quaternion };
         st.updateTransforms(map);
-        st.set({ lastSnapInfo: `Slid ${mm > 0 ? '+' : ''}${mm} mm along ${sel[0].snapAxis ? 'mated hole axis' : 'world Y'}` });
+        const after = sh && get().instances.find((i) => i.instanceId === sel[0].instanceId);
+        st.set({ lastSnapInfo: after?.bound ? `Slid to ${boundAlong(after).toFixed(1)} mm along the shaft` : `Slid ${mm > 0 ? '+' : ''}${mm} mm along ${sel[0].snapAxis ? 'mated hole axis' : 'world Y'}` });
       },
       rotateSelected: (deg) => {
         const st = get();
@@ -484,6 +639,7 @@ useCadStore.subscribe((s, p) => {
   if (s.tool !== p.tool) {
     if (p.tool === 'measure' && (s.measure.a || s.measure.b)) useCadStore.setState({ measure: { a: null, b: null, active: null } });
     if (p.tool === 'tubing' && s.tubingTarget && s.modal !== 'tubing') useCadStore.setState({ tubingTarget: null });
+    if (p.tool === 'shaft' && s.shaftPick) useCadStore.setState({ shaftPick: null });
   }
   if (s.instances === p.instances && s.catalog === p.catalog) return;
   const missing = missingTubingParts(

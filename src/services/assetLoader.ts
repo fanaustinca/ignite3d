@@ -12,7 +12,7 @@ import { triangulateRecipe } from '../geometry/recipe';
 import { chainKind, isChainSku, linkGeometry } from '../lib/chain';
 import { gameElement } from '../lib/gameElements';
 import { BUILTIN_CATALOG, BUILTIN_CATALOG_VERSION } from '../data/catalog';
-import { pieceFilter, splitGeometry } from '../lib/drive/turret';
+import { pieceLabels, pieceOf, splitGeometry, type PieceLabels } from '../lib/drive/turret';
 
 export type AssetSource = 'procedural' | 'cached' | 'remote' | 'local' | 'custom' | 'loading';
 
@@ -489,6 +489,7 @@ export function fetchPartSnaps(part: CatalogPart, cfg: AssetConfig): Promise<Sna
 
 /** Visual of a Live Test rig part: a piece of a split part (turret ring / pinion / base) keeps its share of the mesh. */
 const pieceCache = new Map<string, { from: PartVisual; stamp: string; v: PartVisual }>();
+const labelCache = new WeakMap<BufferGeometry, PieceLabels>();
 export function rigVisual(part: CatalogPart): PartVisual {
   if (!part.splitOf) return peekVisual(part.sku) ?? visualFor(part);
   const orig = BUILTIN_CATALOG.find((p) => p.sku === part.splitOf!.sku) ?? { ...part, sku: part.splitOf.sku, splitOf: undefined };
@@ -498,14 +499,19 @@ export function rigVisual(part: CatalogPart): PartVisual {
   const stamp = from.meshes.map((m) => `${m.lite ? 1 : 0}${m.shadow ? 1 : 0}`).join();
   const hit = pieceCache.get(key);
   if (hit && hit.from === from && hit.stamp === stamp) return hit.v;
-  const keep = pieceFilter(orig, part.splitOf.piece);
+  const at = pieceOf(orig);
+  const piece = part.splitOf.piece;
   const meshes = from.meshes
-    .map((m) => ({
-      geometry: splitGeometry(m.geometry, keep),
-      material: m.material,
-      lite: m.lite && splitGeometry(m.lite, keep),
-      shadow: m.shadow && splitGeometry(m.shadow, keep),
-    }))
+    .map((m) => {
+      // (pieces decided once on the full mesh: its simplified copies follow it)
+      const labels = labelCache.get(m.geometry) ?? labelCache.set(m.geometry, pieceLabels(m.geometry, at)).get(m.geometry)!;
+      return {
+        geometry: splitGeometry(m.geometry, at, piece, labels),
+        material: m.material,
+        lite: m.lite && splitGeometry(m.lite, at, piece, labels),
+        shadow: m.shadow && splitGeometry(m.shadow, at, piece, labels),
+      };
+    })
     .filter((m) => m.geometry.attributes.position.count > 0);
   const bounds = new Box3();
   for (const m of meshes) bounds.union(m.geometry.boundingBox!);
