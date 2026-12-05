@@ -14,12 +14,17 @@
   aligned, and the default orientation is the quarter-turn that presses the most hole faces together
   (never one that puts material inside material); faces already covered by another part are not offered. `R` rotates 90°,
   `Tab` mates with a different hole on the new part, `S` turns snapping off for free placement with a gizmo.
+  Parts with up to 64 holes (brackets, custom printed parts) try every one of their holes against the hole you point at
+  and open on the hole + turn that lines up the most holes on every nearby part (ties: the way the part was drawn);
+  `Tab` then steps to the next best fit.
 - **Smart Fasten.** `F` + click a hole in a joint, or `J` to fasten every aligned joint at once (up to 4
   well-spread screws per joint). Ignite3D walks the stack of plates on that hole axis, adds up the thickness,
   picks the right M4 SHCS length, puts the head on the outside and a nyloc nut on the far face — or threads it
   straight into tapped holes (motor faces, goBILDA hubs, standoffs, blocks) with no nut.
   Dropping a screw from the catalogue onto a hole does the same thing: the length is corrected to fit the
   joint, the head always lands on the exposed outer face (never inside a wall), and the locknut is added.
+  A face pressed flat against another part (a motor standing on pattern spacers) gets no head or nut — that hole is
+  left for the screws that go right through.
 - **Move arrows + rotation rings** on the selection: drag a ring to turn the part about X / Y / Z, snapping
   in 45° steps (15° / 90° / free in the toolbar). `R` turns 90° about the mated hole axis.
 - **1,180 real goBILDA parts** (plus the REV Control Hub and Expansion Hub) converted from goBILDA's own STEP files — everything in goBILDA's kits and bundles
@@ -67,7 +72,7 @@
 - **Autosave** to IndexedDB + localStorage on every change and on reload/close, with a "Saved" indicator; if a
   big build is cleared, the empty scene offers to restore it.
 - **BOM** with CSV download, **share links** (`#build=…`, compressed in the URL), undo/redo, grouping,
-  mirroring (mecanum L↔R swap), hide / x-ray, autosave, light & dark themes.
+  mirroring (mecanum L↔R swap), hide / x-ray (clicks go through X-rayed parts to what's behind), autosave, light & dark themes.
 - **Kit picker:** choose a goBILDA kit under the search box to see exactly its parts with quantities (from the kit's
   bill of materials); electronics, wiring, belts and chain are listed as non-CAD items.
 - **Custom parts:** upload `.glb`/`.stl`, click to tag holes (auto-centres on round holes, detects

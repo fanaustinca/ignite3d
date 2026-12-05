@@ -49,6 +49,8 @@ export interface FastenOptions {
   nutHeight?: number;
   /** Screws already in the build (under-head point, shank direction, length) — new screws must not hit them. */
   screws?: ScrewSeg[];
+  /** Part name for messages. */
+  nameOf?: (sku: string) => string | undefined;
 }
 export interface ScrewSeg {
   o: Vector3;
@@ -178,6 +180,11 @@ function threadedPair(a: WorldSnap, b: WorldSnap, onAxis: WorldSnap[], opts: Fas
   };
 }
 
+/** goBILDA screws, nuts, washers (28xx): never "cover" a face. */
+const HARDWARE = /^28\d\d-/;
+/** A part's hole face this close to a screw axis, on the plane where the head / nut would sit, means it covers it. */
+const COVER_R = 12;
+
 export function planFasten(clicked: WorldSnap, all: WorldSnap[], opts: FastenOptions = {}, _depth = 0): FastenPlan | FastenFail {
   if (_depth > 3) return { ok: false, reason: 'Could not resolve the joint direction.' };
   if (!FASTENABLE.has(clicked.snap.type) || clicked.snap.male) return { ok: false, reason: 'Pick an M4 hole to fasten.' };
@@ -267,6 +274,24 @@ export function planFasten(clicked: WorldSnap, all: WorldSnap[], opts: FastenOpt
     const farCovered = tl.depth > 0 && entries.some((s) => s.instanceId !== tl.instanceId && Math.abs(tOf(s) - (tl.start + tl.depth)) < FACE_TOL);
     maxEngage = engagementLimit(entryPt, dir, tl, all, opts.screws, farCovered).limit;
     if (maxEngage < 2) return { ok: false, reason: 'A crossing hole or screw blocks this threaded hole — fasten from another face.' };
+  }
+  // the head / nut sit on the stack's outer faces: a part pressed flat against one of them (its own hole faces lie on
+  // that plane, right beside the axis, but none on it — e.g. a motor face over a pattern spacer) leaves no room
+  const coveredBy = (t: number, sign: number) =>
+    all.find(
+      (s) =>
+        !partsInJoint.has(s.instanceId) &&
+        !s.snap.male &&
+        !HARDWARE.test(s.sku) &&
+        s.normal.dot(dir) * sign > 0.99 &&
+        Math.abs(tOf(s) - t) < FACE_TOL &&
+        distToLine(s.pos, origin, dir) < COVER_R,
+    );
+  const headBlock = coveredBy(start, 1);
+  if (headBlock) return { ok: false, reason: `No room for the screw head: ${opts.nameOf?.(headBlock.sku) ?? 'another part'} is pressed against that face.` };
+  if (!threadedEnd) {
+    const nutBlock = coveredBy((tappedLayerStart(layers) ?? lastClear.start + lastClear.depth), -1);
+    if (nutBlock) return { ok: false, reason: `No room for the nut: ${opts.nameOf?.(nutBlock.sku) ?? 'another part'} is pressed against the far face.` };
   }
   const pick = chooseScrew(grip, threadedEnd, tappedDepth, opts, maxEngage);
   if (!pick) return { ok: false, reason: maxEngage < Infinity ? 'No M4 screw length fits without hitting the crossing screw.' : `Stack is ${grip.toFixed(1)} mm thick — too thick for the longest M4 screw.` };

@@ -557,7 +557,9 @@ export default function TestDrive() {
         // first frame: frame the robot
         const c0 = sim.com.clone().applyMatrix4(sim.chassisMatrix());
         orbit.target.copy(c0);
-        cam.position.copy(c0).add(new Vector3(0.0, 0.75, -1.1));
+        // behind the robot's front (W drives away from you), whichever CAD direction that is
+        const back = sim.frontAxes().fwd.clone().transformDirection(sim.chassisMatrix()).setY(0).normalize().multiplyScalar(-1.1);
+        cam.position.copy(c0).add(new Vector3(back.x, 0.75, back.z));
         prevChassis.copy(c0);
         raf = requestAnimationFrame(tick);
         setStatus({ phase: 'ready', msg: '' });

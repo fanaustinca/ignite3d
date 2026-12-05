@@ -31,7 +31,7 @@ import {
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import { isFastener, isScrewSku, lockNutSku, planFastenAt, tubingShaftOk, useCadStore } from '../store/useCadStore';
 import { shcsSku } from '../data/catalog';
-import { bestAlignment, occupiedFaces } from '../lib/placement';
+import { bestAlignment, occupiedFaces, rankAnchors } from '../lib/placement';
 import type { CatalogPart, PlacedInstance, Quat, SnapPoint, Vec3 } from '../types/cad';
 import { useVisual } from '../services/visuals';
 import { visualFor } from '../services/assetLoader';
@@ -357,7 +357,7 @@ function Interaction() {
     return anchorCache.current.list;
   };
   const snapCache = useRef(new Map<string, { key: PlacedInstance; part: CatalogPart; snaps: WorldSnap[] }>());
-  const bestRot = useRef<{ key: string; k: number }>({ key: '', k: 0 });
+  const bestRot = useRef<{ key: string; ranked: ReturnType<typeof rankAnchors> }>({ key: '', ranked: [] });
 
   useEffect(() => {
     const el = gl.domElement;
@@ -471,6 +471,9 @@ function Interaction() {
   function pick(): Hit | null {
     raycaster.setFromCamera(ndc.current, camera);
     const hits: Intersection[] = raycaster.intersectObjects([...pickables], false);
+    // X-rayed parts let clicks through to what's behind them (they're only picked if nothing solid is there)
+    const ghosted = new Set(useCadStore.getState().instances.filter((i) => i.ghosted).map((i) => i.instanceId));
+    let behind: Hit | null = null;
     for (const h of hits) {
       const o = h.object;
       if (!o.visible || !h.face) continue;
@@ -484,8 +487,13 @@ function Interaction() {
       } else id = o.userData.id ?? null;
       const n = h.face.normal.clone().transformDirection(nm);
       if (n.dot(raycaster.ray.direction) > 0) n.negate();
+      if (id && ghosted.has(id)) {
+        behind ??= { instanceId: id, point: h.point.clone(), normal: n };
+        continue;
+      }
       return { instanceId: id, point: h.point.clone(), normal: n };
     }
+    if (behind) return behind;
     const p = new Vector3();
     if (raycaster.ray.intersectPlane(GROUND, p)) return { instanceId: null, point: p, normal: new Vector3(0, 1, 0) };
     return null;
@@ -753,12 +761,26 @@ function Interaction() {
         }
       }
       if (best) {
-        const compat = anchors.filter((a) => compatible(a, best!.snap));
-        const anchor = compat[((st.ghostAnchor % compat.length) + compat.length) % compat.length];
-        // default rotation = the 90° step that lines up the most holes; R steps from there
-        const key = `${best.instanceId}|${best.snap.id}|${anchor.id}|${ghostPart.sku}`;
-        if (bestRot.current.key !== key) bestRot.current = { key, k: bestAlignment(anchor, best, ghostPart, worldSnapsCached(hovInst, hovPart!)) };
-        const m = mateTransform(anchor, best, bestRot.current.k * (Math.PI / 2) + (st.ghostRot * Math.PI) / 4);
+        // default = the ghost hole + 90° step that lines up the most holes; Tab steps to the next best, R from there
+        const key = `${best.instanceId}|${best.snap.id}|${ghostPart.sku}`;
+        if (bestRot.current.key !== key) {
+          // score against every part the ghost could reach from this hole (a bracket spanning two walls lines up
+          // with both), not just the one under the mouse
+          const reach = ghostPart.bounds ? new Vector3(...ghostPart.bounds[0]).distanceTo(new Vector3(...ghostPart.bounds[1])) : 200;
+          const nearSnaps: WorldSnap[] = [];
+          for (const i of st.instances) {
+            const p = st.catalog[i.sku];
+            if (!p || i.hidden || isFastener(i.sku)) continue;
+            if (i !== hovInst && instanceWorldBox(i, p).distanceToPoint(best.pos) > reach) continue;
+            nearSnaps.push(...worldSnapsCached(i, p));
+          }
+          bestRot.current = { key, ranked: rankAnchors(anchors.filter((a) => compatible(a, best!.snap)), best, ghostPart, nearSnaps) };
+        }
+        const ranked = bestRot.current.ranked;
+        const pick = ranked[((st.ghostAnchor % ranked.length) + ranked.length) % ranked.length];
+        const anchor = pick.anchor;
+        if (pick.k < 0) pick.k = bestAlignment(anchor, best, ghostPart, worldSnapsCached(hovInst, hovPart!));
+        const m = mateTransform(anchor, best, pick.k * (Math.PI / 2) + (st.ghostRot * Math.PI) / 4);
         gs.position.copy(m.position);
         gs.quaternion.copy(m.quaternion);
         gs.target = best;

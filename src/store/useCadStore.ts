@@ -670,5 +670,5 @@ export function fastenOptions(catalog: Record<string, CatalogPart>): FastenOptio
     .filter((L) => L >= 6)
     .sort((a, b) => a - b);
   const nut = catalog[lockNutSku(catalog)];
-  return { lengths: lengths.length ? lengths : undefined, nutHeight: nut?.dimensions ? nut.dimensions[1] : undefined };
+  return { lengths: lengths.length ? lengths : undefined, nutHeight: nut?.dimensions ? nut.dimensions[1] : undefined, nameOf: (sku) => catalog[sku]?.name };
 }

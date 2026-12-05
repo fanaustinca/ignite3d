@@ -933,6 +933,42 @@ await test('Chain tool: click two sprockets -> a chain loop with the right link 
   assert((await st(() => window.__ignite.store.getState().tool)) === 'select', 'Esc leaves the chain tool');
 });
 
+await test('Chain: two sprockets selected + N chains them; an X-rayed plate in front lets clicks through to the sprocket', async () => {
+  await st(() => {
+    const s = window.__ignite.store.getState();
+    s.clearScene();
+    s.addInstance({ instanceId: 'SA', sku: '3310-0014-0042', position: [0, 40, 0], quaternion: [0, 0, 0, 1] });
+    s.addInstance({ instanceId: 'SB', sku: '3310-0014-0014', position: [130, 40, 0], quaternion: [0, 0, 0, 1] });
+    s.select(['SA', 'SB']);
+    window.__ignite.setView([65, 420, 260], [65, 40, 0]);
+  });
+  await sleep(500);
+  await page.keyboard.press('n');
+  await sleep(200);
+  assert(await st(() => window.__ignite.store.getState().instances.some((i) => i.sku.startsWith('3309-'))), 'N with two sprockets selected adds the chain');
+  await page.keyboard.press('Escape');
+  await st(() => {
+    const s = window.__ignite.store.getState();
+    s.setInstances(s.instances.filter((i) => !i.sku.startsWith('3309-')));
+    // a plate right over the big sprocket, X-rayed
+    s.addInstance({ instanceId: 'PL', sku: '1116-0088-0232', position: [0, 70, 0], quaternion: [0, 0, 0, 1] });
+    s.select(['PL']);
+  });
+  await page.keyboard.press('g');
+  await st(() => window.__ignite.store.getState().select([]));
+  await sleep(300);
+  assert(await st(() => window.__ignite.store.getState().instances.find((i) => i.instanceId === 'PL').ghosted), 'G X-rays the plate');
+  await page.keyboard.press('n');
+  // (on the sprocket's solid rim, under the plate — the 42T has lightening holes the ray would fall through)
+  const xy = await st(() => window.__ignite.project([-47, 41.4, 0]));
+  await page.mouse.move(xy.x, xy.y);
+  await sleep(150);
+  await page.mouse.click(xy.x, xy.y);
+  await sleep(250);
+  assert((await st(() => window.__ignite.store.getState().chainFirst)) === 'SA', 'the click went through the X-rayed plate to the sprocket');
+  await page.keyboard.press('Escape');
+});
+
 await test('Tubing tool: click a shaft -> pick 6 tubes x 60 mm on 2 holders -> rollers on the shaft, in the BOM, survive a share link', async () => {
   await st(() => {
     const s = window.__ignite.store.getState();

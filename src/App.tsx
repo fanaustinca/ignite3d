@@ -29,6 +29,7 @@ import { completeOnshapeLogin, loadOnshapeSettings } from './services/onshape';
 import { APP_VERSION } from './version';
 import { loadBackup, loadBuild, loadBuildSync, saveBuild } from './services/autosave';
 import type { PlacedInstance } from './types/cad';
+import { sprocketOf } from './lib/chain';
 
 
 // read before useBoot strips the hash: a share link must not be replaced by the last cloud file
@@ -230,9 +231,18 @@ function useShortcuts() {
         case 'f':
           st.set({ tool: st.tool === 'fasten' ? 'select' : 'fasten', placingSku: null });
           return;
-        case 'n':
+        case 'n': {
+          // two sprockets already selected: chain them straight away
+          const sel = st.selection.map((id) => st.instances.find((i) => i.instanceId === id)).filter(Boolean) as PlacedInstance[];
+          if (st.tool !== 'chain' && sel.length === 2 && sel.every((i) => sprocketOf(i, st.catalog[i.sku]))) {
+            st.set({ tool: 'chain', chainFirst: null, placingSku: null });
+            st.chainClick(sel[0].instanceId);
+            useCadStore.getState().chainClick(sel[1].instanceId);
+            return;
+          }
           st.set({ tool: st.tool === 'chain' ? 'select' : 'chain', chainFirst: null, placingSku: null });
           return;
+        }
         case 't':
           st.set({ tool: st.tool === 'tubing' ? 'select' : 'tubing', tubingTarget: null, placingSku: null });
           return;

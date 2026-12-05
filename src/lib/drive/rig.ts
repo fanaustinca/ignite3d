@@ -31,6 +31,8 @@ export const isMotor = (p: CatalogPart) => p.category === 'Motors & Servos' && /
 export const isServo = (p: CatalogPart) => p.category === 'Motors & Servos' && /servo\b/i.test(p.name) && !/plate|frame|bracket|arm|hub|shaft|horn|spline|block|mount|extension|cable|programmer|tester/i.test(p.name);
 /** goBILDA ServoBlocks hold the servo (and carry its output on bearings): part of the frame, not the output */
 export const isServoBlock = (p: CatalogPart) => /servo\s*block/i.test(p.name);
+/** goBILDA 1504 pattern spacers: rings that lift a motor / plate off its mount (bolted, never turning on a shaft). */
+export const isPatternSpacer = (p: CatalogPart) => /pattern spacer/i.test(p.name);
 // "…For Standard Size H25T Spline Servo" names the servo a block / plate fits, not a spline part
 const isSpline = (p: CatalogPart) => /spline/i.test(p.name) && !isServoBlock(p) && !/for .*spline servo/i.test(p.name);
 const isSlide = (p: CatalogPart) => /viper|linear slide|slide kit|slide rail|drawer slide/i.test(p.name);
@@ -264,7 +266,10 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   const screwed = (p: Vector3) => screwBoxes.some((b) => b.containsPoint(p));
   // parts that sit on a shaft and can turn (wheels, gears, hubs, spacers, collars…)
   const ROUNDISH = /hub|spacer|collar|coupler|wheel|roller|gear|sprocket|pulley/i;
-  const roundish = (i: number) => !isShaft(nodes[i].rp.part) && !isMotor(nodes[i].rp.part) && (!!wheelInfo(nodes[i].rp.part) || !!toothInfo(nodes[i].rp.part) || ROUNDISH.test(nodes[i].rp.part.name));
+  // (a 1504 pattern spacer is a flat ring bolted between two faces — under a motor, between plates — not a shaft
+  // spacer: it has no bore that the shaft could turn)
+  const roundish = (i: number) =>
+    !isShaft(nodes[i].rp.part) && !isMotor(nodes[i].rp.part) && !isPatternSpacer(nodes[i].rp.part) && (!!wheelInfo(nodes[i].rp.part) || !!toothInfo(nodes[i].rp.part) || ROUNDISH.test(nodes[i].rp.part.name));
   const axisCache = new Map<number, { c: Vector3; d: Vector3 }>();
   const spinLine = (i: number) => {
     let a = axisCache.get(i);
@@ -1107,14 +1112,31 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   const robotBox = new Box3();
   for (const n of nodes) robotBox.union(n.box);
   const centre = robotBox.getCenter(new Vector3());
+  // forward (same rule as the sim's autoFront): along the drive wheels' rolling direction, toward the intake rollers
+  let fx = 0, fz = 0;
+  for (const w of driveWheels) {
+    fx += Math.abs(w.axle.z);
+    fz += Math.abs(w.axle.x);
+  }
+  const fwdX = fx > fz * 1.2;
+  const allRollers = bodies.flatMap((b) => b.rollers);
+  let fSign = 1;
+  if (allRollers.length) {
+    const rc = allRollers.reduce((s, r) => s.add(r.centre), new Vector3()).multiplyScalar(1 / allRollers.length).sub(centre);
+    const dd = fwdX ? rc.x : rc.z;
+    if (Math.abs(dd) > 10) fSign = Math.sign(dd);
+  }
+  const fwdV = fwdX ? new Vector3(fSign, 0, 0) : new Vector3(0, 0, fSign);
+  const rightV = new Vector3(0, 1, 0).cross(fwdV).negate(); // right = fwd × up
   let nSpin = 0, nArm = 0, nIdle = 0, nTurret = 0, nServo = 0;
   for (const a of actuators) {
     const short = a.kind === 'servo' ? 'Servo' : 'Motor';
     if (a.role === 'drive') {
       const ws = bodies.filter((b) => b.drive?.actuator === a.id).flatMap((b) => b.wheels);
       const c = ws.reduce((s, w) => s.add(w.centre), new Vector3()).multiplyScalar(1 / Math.max(1, ws.length));
-      const side = c.x > centre.x + 5 ? 'right' : c.x < centre.x - 5 ? 'left' : '';
-      const fb = c.z > centre.z + 5 ? 'front' : c.z < centre.z - 5 ? 'back' : '';
+      const rel = c.clone().sub(centre);
+      const side = rel.dot(rightV) > 5 ? 'right' : rel.dot(rightV) < -5 ? 'left' : '';
+      const fb = rel.dot(fwdV) > 5 ? 'front' : rel.dot(fwdV) < -5 ? 'back' : '';
       a.label = `Drive ${[fb, side].filter(Boolean).join('-') || ''}`.trim();
     } else if (a.role === 'spinner') {
       // the lowest set of rollers picks up from the floor (intake); rollers higher up move elements on (transfer)
@@ -1122,9 +1144,15 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       // motors name the intake / transfers; a CR servo spinning a roller is its own control
       const rollerSpinners = actuators.filter((x) => x.role === 'spinner' && x.kind === 'motor' && allDriven(x.id).some((b) => b.rollers.length)).sort((x, y) => lowest(x.id) - lowest(y.id));
       const k = rollerSpinners.indexOf(a);
+      // past the intake, a roller whose surface moves faster than ~3.5 m/s is a flywheel: it shoots (outtake), it
+      // doesn't feed
+      const surface = (x: Actuator) => Math.max(0, ...allDriven(x.id).flatMap((b) => b.rollers.map((r) => Math.abs(x.freeRadS * (b.drive?.ratio ?? 1)) * r.radius * 0.001)));
+      const shooters = rollerSpinners.filter((x, i) => i > 0 && surface(x) >= 3.5);
+      const feeders = rollerSpinners.filter((x, i) => i > 0 && !shooters.includes(x));
       if (a.kind === 'servo') a.label = `Servo roller ${++nServo}`;
       else if (k === 0) a.label = 'Intake';
-      else if (k > 0) a.label = rollerSpinners.length > 2 ? `Transfer ${k}` : 'Transfer';
+      else if (shooters.includes(a)) a.label = shooters.length > 1 ? `Shooter ${shooters.indexOf(a) + 1}` : 'Shooter';
+      else if (k > 0) a.label = feeders.length > 1 ? `Transfer ${feeders.indexOf(a) + 1}` : 'Transfer';
       else a.label = `Spinner ${++nSpin}`;
     } else if (a.role === 'arm' && allDriven(a.id).some(turretRing)) a.label = ++nTurret > 1 ? `Turret ${nTurret}` : 'Turret';
     else if (a.role === 'arm') a.label = `${a.kind === 'servo' ? 'Servo' : 'Arm'} ${++nArm}`;
