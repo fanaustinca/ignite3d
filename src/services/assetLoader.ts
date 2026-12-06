@@ -211,7 +211,7 @@ function loader(cfg: AssetConfig) {
 }
 
 /** Soft intake wheels (intake roller wheels, Vector intake mecanum, gecko / compliant) are black rubber / silicone:
- * goBILDA's STEP colours some of their treads light grey. 15A GripForce Gecko wheels are white silicone. */
+ * goBILDA's STEP colours some of their treads light grey. GripForce Gecko wheels: 15A grey, 30A black. */
 const SOFT_WHEEL = /intake|gecko|compliant|flex/i;
 let rubber: MeshStandardMaterial | null = null;
 let silicone: MeshStandardMaterial | null = null;
@@ -253,8 +253,12 @@ function blockGeometry(min: Vector3, max: Vector3) {
 export function rubberize(part: CatalogPart, v: PartVisual): PartVisual {
   if (part.category === 'Wheels' && SOFT_WHEEL.test(part.name)) {
     if (/gecko/i.test(part.name) && /\b15A\b/i.test(part.name)) {
-      silicone ??= new MeshStandardMaterial({ color: new Color(0.93, 0.93, 0.91), metalness: 0, roughness: 0.75 });
+      silicone ??= new MeshStandardMaterial({ color: new Color(0.42, 0.43, 0.45), metalness: 0, roughness: 0.75 });
       for (const m of v.meshes) m.material = silicone;
+    } else if (/gecko/i.test(part.name)) {
+      // 30A (and any other) Gecko: black all over
+      rubber ??= new MeshStandardMaterial({ color: new Color(0.06, 0.06, 0.065), metalness: 0, roughness: 0.9 });
+      for (const m of v.meshes) m.material = rubber;
     } else {
       rubber ??= new MeshStandardMaterial({ color: new Color(0.06, 0.06, 0.065), metalness: 0, roughness: 0.9 });
       for (const m of v.meshes) {
