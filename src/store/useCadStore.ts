@@ -10,6 +10,7 @@ import { q4, rotateAbout, toQuat, toVec3, v3, worldSnaps, type WorldSnap } from 
 import { CHAIN_KINDS, chainInstance, checkChain, isChainSku, isTreadSku, kindsFor, resolveChains, sprocketOf } from '../lib/chain';
 import { toothInfo } from '../lib/drive/partInfo';
 import { robotBounds } from '../lib/metrics';
+import { heldBy } from '../lib/locks';
 import { isShaft } from '../lib/drive/rig';
 import { addToGroup, freshInnerIds, mergeGroups, removeFromGroup, selectionGroups, takeOutSubgroup, ungroupOneLevel } from '../lib/groups';
 import { bindToShaft, boundAlong, constrainMoves, pruneBindings, refreshBindings, slideTo } from '../lib/shaftBind';
@@ -401,14 +402,20 @@ export const useCadStore = create<CadState>()(
         const st = get();
         // expand to whole groups
         const groups = new Set(st.instances.filter((i) => ids.includes(i.instanceId) && i.groupId).map((i) => i.groupId));
-        const expanded = st.instances.filter((i) => ids.includes(i.instanceId) || (i.groupId && groups.has(i.groupId))).map((i) => i.instanceId);
+        let expanded = st.instances.filter((i) => ids.includes(i.instanceId) || (i.groupId && groups.has(i.groupId))).map((i) => i.instanceId);
+        // (live multiplayer: parts a teammate is holding stay theirs until they let go)
+        const held = expanded.map(heldBy).find(Boolean);
+        if (held) {
+          expanded = expanded.filter((id) => !heldBy(id));
+          st.toast(`${held.name} is working on ${expanded.length ? 'some of those parts' : 'that part'} right now`, 'info');
+        }
         if (!additive) return set({ selection: expanded });
         const cur = new Set(st.selection);
         const allIn = expanded.every((id) => cur.has(id));
         expanded.forEach((id) => (allIn ? cur.delete(id) : cur.add(id)));
         set({ selection: [...cur] });
       },
-      selectAll: () => set((st) => ({ selection: st.instances.filter((i) => !i.hidden).map((i) => i.instanceId) })),
+      selectAll: () => set((st) => ({ selection: st.instances.filter((i) => !i.hidden && !heldBy(i.instanceId)).map((i) => i.instanceId) })),
       toggleHidden: () => {
         const sel = new Set(get().selection);
         if (!sel.size) return;
@@ -517,7 +524,11 @@ export const useCadStore = create<CadState>()(
         set((st) => ({ instances: st.instances.map((i) => (i.groupId === groupId ? { ...i, groupName: label } : i)) }));
       },
       selectGroup: (groupId) => set((st) => ({ selection: st.instances.filter((i) => i.groupId === groupId && !i.hidden).map((i) => i.instanceId) })),
-      selectSingle: (id) => set({ selection: [id] }),
+      selectSingle: (id) => {
+        const h = heldBy(id);
+        if (h) return get().toast(`${h.name} is working on that part right now`, 'info');
+        set({ selection: [id] });
+      },
       addTubing: (spec, holders, spacing) => {
         const st = get();
         const t = st.tubingTarget;

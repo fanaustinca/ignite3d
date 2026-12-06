@@ -35,6 +35,7 @@ const SHORTCUTS: [string, string][] = [
   ['Shift+N', 'Tread tool: click two track sprockets (goBILDA 24 mm tracks) or two timing-belt pulleys — any direction, flat runs too'],
   ['/  or  Ctrl+K', 'All tools: search every tool (the toolbar shows the most used; your most used extras get pinned)'],
   ['I', 'Isolate: show only the selection (again: show everything)'],
+  ['Enter (Live Test)', 'Game field: start / stop a match (0:30 AUTO runs your autonomous, then 2:00 TELEOP)'],
   ['M / Shift+M', 'Mirror selection left/right / front/back (mirrored copy)'],
   ['Ctrl+G / Ctrl+Shift+G', 'Group (and name) / ungroup a sub-assembly — with a group in the selection: add to it or merge groups'],
   ['Q', 'Group tool: drag a box round parts, then Ctrl+G'],

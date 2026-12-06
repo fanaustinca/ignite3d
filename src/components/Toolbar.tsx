@@ -54,6 +54,7 @@ import { viewportBus } from '../viewport/Viewport';
 import { useCheckStore } from '../services/robotCheck';
 import { FEEDBACK_FORM, PART_REQUEST_FORM } from '../config/links';
 import { useCloudStore } from '../services/cloud';
+import { usePresence } from '../services/presence';
 import { useProjectStore } from '../services/projects';
 import { loadExample } from '../lib/loadExample';
 import { EXAMPLE_KINDS } from '../lib/example';
@@ -240,6 +241,7 @@ export function Toolbar() {
   const cloud = useCloudStore();
   const project = useProjectStore((p) => p.list.find((m) => m.id === p.activeId));
   const tools = useToolList();
+  const others = usePresence((p) => p.others);
   const byId = new Map(tools.map((t) => [t.id, t]));
   const [uses, setUses] = useState(loadUses);
   const run = (t: ToolEntry) => {
@@ -402,6 +404,17 @@ export function Toolbar() {
         </Tip>
       </span>
       <Divider />
+      {others.length > 0 && (
+        <span className="mr-1 flex -space-x-1.5" data-testid="toolbar-teammates">
+          {others.slice(0, 4).map((o) => (
+            <Tip key={o.sid} label={`${o.name} is in this file${o.sel.length ? ` · holding ${o.sel.length} part${o.sel.length > 1 ? 's' : ''}` : ''}`}>
+              <span className="grid h-6 w-6 place-items-center rounded-full border-2 border-panel text-[10px] font-bold text-white" style={{ background: o.color }}>
+                {o.name.slice(0, 1).toUpperCase()}
+              </span>
+            </Tip>
+          ))}
+        </span>
+      )}
       <Tip label={cloud.code ? `Cloud file ${cloud.code} — saves online` : 'Cloud files — save online with a 6-digit code'}>
         <Btn data-testid="open-cloud" active={!!cloud.code} onClick={() => s.set({ modal: 'cloud' })}>
           <Cloud size={16} className={cloud.status === 'error' ? 'text-red-500' : cloud.status === 'saving' || cloud.status === 'connecting' ? 'animate-pulse' : ''} />

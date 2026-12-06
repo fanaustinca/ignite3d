@@ -15,6 +15,16 @@ allow get: if validCode();
 allow list: if false;
 allow create, update: if validCode() && validDoc();
 allow delete: if false;
+// live multiplayer: who has the file open (name, colour, 3D cursor, selected part ids), one small doc per browser tab
+match /presence/{sid} {
+function validPresence() {
+let p = request.resource.data;
+return p.keys().hasOnly(['name', 'color', 'cursor', 'sel', 'at']) && p.name is string && p.name.size() <= 40 && p.color is string && p.color.size() <= 16 && (p.cursor == null || (p.cursor is list && p.cursor.size() == 3)) && p.sel is list && p.sel.size() <= 60 && p.at is int;
+}
+allow get, list: if validCode();
+allow create, update: if validCode() && sid.matches('^[a-z0-9]{4,16}$') && validPresence();
+allow delete: if validCode();
+}
 }
 match /customParts/{id} {
 function validId() { return id.matches('^[0-9a-f]{32}$'); }

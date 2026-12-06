@@ -7,6 +7,26 @@
 
 ---
 
+## New in v2.0
+
+- **Assembly library** (top of the parts list, or the tools search): ready-made goBILDA mechanisms that drop onto holes
+  like a single part — the four example drivetrains (mecanum, tank, X-drive, tank treads), an intake wheel (72 mm Gecko),
+  a flywheel shooter (60 mm steel flywheel on a 6000 RPM motor), a motor arm and the gear-driven turret with its motor.
+  Each comes fully screwed together (Smart Fasten), grouped, with a see-through preview while you aim it; Live Test
+  knows what each one is (intake, shooter, arm, turret).
+- **Match practice** (Live Test → Game field → Start match, or Enter): 0:30 AUTO, 0:08 transition, 2:00 TELEOP with the
+  BIOBUZZ manual's scoring (LEAVE 3, PARK 5, HIVE TIP 20, up CELL 2, owned FLOWER 2, bottom NECTAR 5, GARDEN 1), the human
+  player bringing NECTAR in after each TIP and in the last minute, an optional defence robot that drives in between you
+  and your HIVE, a match clock + live score over the field, a results table and your best score.
+- **Autonomous builder** (Live Test → Autonomous): build a routine from blocks — drive / strafe / turn by an amount,
+  drive to a point (click the field map), run a mechanism for a time, set the turret, wait — preview the path on the map,
+  run it on the robot's real physics (closed loop on its pose, mecanum or tank), have it run in a match's AUTO period,
+  and export it as a RoadRunner 1.0 OpMode (`.java`, also copied to the clipboard) to start the real code from.
+- **Live multiplayer CAD** (cloud files): edits now merge part by part (two people can build at the same moment and both
+  keep their changes), you can see who else has the file open (toolbar avatars, a name of your choice), their 3D cursors,
+  and the parts they're holding — outlined in their colour and locked for everyone else until they let go.
+  (Presence needs the `presence` rules in `firestore.rules` deployed; without them, edits still sync and merge.)
+
 ## What it does
 
 - **Hole-to-hole snapping on the goBILDA grid.** Every part's holes (8 mm grid, 14 mm bores, 16 mm square

@@ -42,6 +42,7 @@ import { instanceWorldBox, massProps, robotBounds, sizeCheck, SIZE_LIMIT_MM } fr
 import { useCheckStore } from '../services/robotCheck';
 import { chainKind, chainLinkMatrices, isChainSku, linkGeometry, resolveChains } from '../lib/chain';
 import { placeAssembly } from '../lib/assemblies';
+import { usePresence } from '../services/presence';
 
 // ------------------------------------------------------------------ shared registries
 
@@ -226,6 +227,7 @@ function PartsLayer() {
         <SelectedPart key={i.instanceId} inst={i} preview={preview?.[i.instanceId]} />
       ))}
       <ChainLayer />
+      <Teammates />
     </group>
   );
 }
@@ -989,6 +991,54 @@ function Interaction() {
   );
 }
 
+
+/** Live multiplayer: teammates' 3D cursors (with their names) and the parts they're holding, in their colour. */
+function Teammates() {
+  const others = usePresence((p) => p.others);
+  const instances = useCadStore((s) => s.instances);
+  const catalog = useCadStore((s) => s.catalog);
+  if (!others.length) return null;
+  return (
+    <>
+      {others.map((o) => {
+        const held = o.sel.length ? instances.filter((i) => o.sel.includes(i.instanceId)) : [];
+        const box = held.length ? robotBounds(held.map((i) => ({ ...i, hidden: false })), catalog) : null;
+        const size = box && !box.isEmpty() ? box.getSize(new Vector3()) : null;
+        const mid = box && size ? box.getCenter(new Vector3()) : null;
+        return (
+          <group key={o.sid}>
+            {o.cursor && (
+              <group position={o.cursor as [number, number, number]}>
+                <mesh raycast={() => null} renderOrder={20}>
+                  <sphereGeometry args={[5, 12, 8]} />
+                  <meshBasicMaterial color={o.color} depthTest={false} transparent opacity={0.9} />
+                </mesh>
+                <Html position={[0, 14, 0]} center zIndexRange={[20, 0]} style={{ pointerEvents: 'none' }}>
+                  <div data-testid="teammate-cursor" style={{ background: o.color }} className="whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium text-white shadow">
+                    {o.name}
+                  </div>
+                </Html>
+              </group>
+            )}
+            {size && mid && (
+              <group position={mid}>
+                <mesh raycast={() => null}>
+                  <boxGeometry args={[size.x + 6, size.y + 6, size.z + 6]} />
+                  <meshBasicMaterial color={o.color} wireframe transparent opacity={0.85} />
+                </mesh>
+                <Html position={[0, size.y / 2 + 18, 0]} center zIndexRange={[20, 0]} style={{ pointerEvents: 'none' }}>
+                  <div data-testid="teammate-holding" style={{ borderColor: o.color, color: o.color }} className="whitespace-nowrap rounded border bg-panel/90 px-1.5 py-0.5 text-[10.5px] font-medium shadow">
+                    🔒 {o.name}
+                  </div>
+                </Html>
+              </group>
+            )}
+          </group>
+        );
+      })}
+    </>
+  );
+}
 
 /** One part of an assembly being placed, drawn see-through where it will go relative to the base. */
 function AssemblyGhostPart({ inst }: { inst: PlacedInstance }) {

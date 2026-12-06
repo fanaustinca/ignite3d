@@ -236,7 +236,7 @@ function RobotSummary() {
         {instances.length < (st.backupBuild?.instances.length ?? 0) / 2 && st.backupBuild && (
           <Btn
             data-testid="restore-backup"
-            className="mt-2 w-full justify-center"
+            className="mt-2 w-full justify-center whitespace-normal text-center"
             onClick={() => {
               const b = st.backupBuild!;
               st.setInstances(b.instances);

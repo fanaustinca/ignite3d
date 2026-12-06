@@ -10,6 +10,7 @@ import { CheckPanel } from './components/CheckPanel';
 import { CloudModal } from './components/CloudModal';
 import { GroupNameModal, PatternModal, TubingModal } from './components/ToolModals';
 import { startCloud, useCloudStore } from './services/cloud';
+import { usePresence } from './services/presence';
 import { initProjects, saveProjectBuild, useProjectStore } from './services/projects';
 import { ProjectsModal } from './components/ProjectsModal';
 import { runRobotCheck, startRobotCheck, useCheckStore } from './services/robotCheck';
@@ -313,6 +314,7 @@ function useShortcuts() {
 // Small test/automation hook (used by the headless QA suite).
 (window as unknown as Record<string, unknown>).__ignite = {
   cloud: useCloudStore,
+  presence: usePresence,
   projects: useProjectStore,
   customParts: { save: saveCustomPart, remove: deleteCustomPart, list: listCustomParts },
   version: APP_VERSION,

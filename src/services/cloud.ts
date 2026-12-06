@@ -11,6 +11,7 @@ import { listCustomParts, customPartMesh, saveCustomPart } from './customParts';
 import { fetchGlbVisual, forgetVisual } from './assetLoader';
 import type { CatalogPart } from '../types/cad';
 import { APP_VERSION } from '../version';
+import { merge3, sameBuild } from '../lib/merge';
 
 export interface CloudDoc {
   data: string;
@@ -44,6 +45,21 @@ interface Backend {
   getChunk(id: string, i: number): Promise<string | null>;
   /** Write every chunk + the meta document in one atomic batch. */
   createPart(id: string, meta: CloudPartMeta, chunks: string[]): Promise<void>;
+  /** Read-modify-write the file atomically (a save merges into whatever is there now). */
+  transact(code: string, fn: (cur: CloudDoc | null) => CloudDoc | null): Promise<void>;
+  /** Live presence: who has the file open, where their cursor is, what they have selected. */
+  setPresence(code: string, sid: string, p: Presence | null): Promise<void>;
+  watchPresence(code: string, cb: (list: (Presence & { sid: string })[]) => void, onError: (e: unknown) => void): () => void;
+}
+
+export interface Presence {
+  name: string;
+  color: string;
+  /** 3D cursor (world mm) or null */
+  cursor: number[] | null;
+  /** selected instance ids (first 60) */
+  sel: string[];
+  at: number;
 }
 
 // ---------------------------------------------------------------- backends
@@ -87,6 +103,25 @@ function mockBackend(): Backend {
     async createPart(id, meta, chunks) {
       chunks.forEach((c, i) => localStorage.setItem(`ignite3d-mockpart:${id}:${i}`, c));
       localStorage.setItem(`ignite3d-mockpart:${id}`, JSON.stringify(meta));
+    },
+    async transact(code, fn) {
+      const next = fn(read(code));
+      if (next) localStorage.setItem(k(code), JSON.stringify(next));
+    },
+    async setPresence(code, sid, p) {
+      const key = `ignite3d-mockpres:${code}`;
+      const all = JSON.parse(localStorage.getItem(key) ?? '{}') as Record<string, Presence>;
+      if (p) all[sid] = p;
+      else delete all[sid];
+      localStorage.setItem(key, JSON.stringify(all));
+    },
+    watchPresence(code, cb) {
+      const key = `ignite3d-mockpres:${code}`;
+      const emit = () => cb(Object.entries(JSON.parse(localStorage.getItem(key) ?? '{}') as Record<string, Presence>).map(([sid, p]) => ({ ...p, sid })));
+      const on = (e: StorageEvent) => e.key === key && emit();
+      window.addEventListener('storage', on);
+      emit();
+      return () => window.removeEventListener('storage', on);
     },
   };
 }
@@ -155,6 +190,36 @@ function firestoreBackend(): Backend {
       chunks.forEach((data, i) => b.set(fs.doc(db, PARTS_COLLECTION, id, 'chunks', String(i)), { data }));
       b.set(fs.doc(db, PARTS_COLLECTION, id), meta);
       await b.commit();
+    },
+    async transact(code, fn) {
+      const { fs, db, r } = await ref(code);
+      await fs.runTransaction(db, async (tx) => {
+        const cur = await tx.get(r);
+        const next = fn(cur.exists() ? (cur.data() as CloudDoc) : null);
+        if (next) tx.set(r, next);
+      });
+    },
+    async setPresence(code, sid, p) {
+      const { fs, db } = await sdk;
+      const d = fs.doc(db, CAD_COLLECTION, code, 'presence', sid);
+      if (p) await fs.setDoc(d, p);
+      else await fs.deleteDoc(d);
+    },
+    watchPresence(code, cb, onError) {
+      let stop: (() => void) | null = null;
+      let dead = false;
+      sdk.then(({ fs, db }) => {
+        if (dead) return;
+        stop = fs.onSnapshot(
+          fs.collection(db, CAD_COLLECTION, code, 'presence'),
+          (q) => cb(q.docs.map((d) => ({ ...(d.data() as Presence), sid: d.id }))),
+          onError,
+        );
+      }, onError);
+      return () => {
+        dead = true;
+        stop?.();
+      };
     },
   };
 }
@@ -388,6 +453,9 @@ export function registerProjectHooks(h: ProjectHooks) {
 // ---------------------------------------------------------------- sync engine
 
 const session = Math.random().toString(36).slice(2, 12);
+/** this tab's id in a shared file (presence, "who saved") */
+export const cloudSession = session;
+export const cloudBackend = () => be();
 let unwatch: (() => void) | null = null;
 let unsubLocal: (() => void) | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -395,6 +463,8 @@ let pending = false;
 let applying = false;
 let rev = 0;
 let lastData = '';
+/** the build as last synced (both sides' common ancestor for a merge) */
+let base: PlacedInstance[] = [];
 let createdAt = 0;
 let binding = 0;
 
@@ -421,7 +491,7 @@ async function push() {
   if (!code || !pending) return;
   pending = false;
   const instances = useCadStore.getState().instances;
-  const data = encodeCad(instances);
+  let data = encodeCad(instances);
   if (data === lastData) return setC({ status: 'saved' });
   if (data.length > MAX_BYTES) {
     setC({ status: 'error', error: 'This build is too big to save online (over 1 MB). It is still saved in this browser.' });
@@ -430,10 +500,31 @@ async function push() {
   setC({ status: 'saving' });
   try {
     const custom = await uploadUsedCustomParts(instances);
-    const doc: CloudDoc = { data, name: useCloudStore.getState().name, parts: instances.length, rev: ++rev, by: session, updatedAt: Date.now(), createdAt, app: APP_VERSION, ...(Object.keys(custom).length ? { custom } : {}) };
-    await be().write(code, doc);
+    // merge into whatever is online now (a teammate may have saved since we last synced): part by part, atomically
+    let merged = instances;
+    let mergedCustom = custom;
+    await be().transact(code, (cur) => {
+      merged = instances;
+      mergedCustom = custom;
+      if (cur && cur.data !== lastData) {
+        const theirs = decodeCad(cur.data);
+        if (theirs) merged = merge3(base, instances, theirs);
+        mergedCustom = { ...(cur.custom ?? {}), ...custom };
+      }
+      data = encodeCad(merged);
+      rev = Math.max(rev, cur?.rev ?? 0) + 1;
+      return { data, name: useCloudStore.getState().name, parts: merged.length, rev, by: session, updatedAt: Date.now(), createdAt, app: APP_VERSION, ...(Object.keys(mergedCustom).length ? { custom: mergedCustom } : {}) };
+    });
     if (useCloudStore.getState().code !== code) return;
     lastData = data;
+    base = merged;
+    if (merged !== instances) {
+      // a teammate's changes came in with ours: show them (keeping any edit made while this save was in flight)
+      const now = useCadStore.getState().instances;
+      const view = now === instances ? merged : merge3(instances, now, merged);
+      if (!sameBuild(view, now)) applyRemote(view);
+      setC({ remoteAt: Date.now() });
+    }
     setC({ status: pending ? 'saving' : 'saved', savedAt: Date.now(), error: null });
   } catch (e) {
     pending = true; // retry on the next edit or the retry button
@@ -450,10 +541,22 @@ function onRemote(code: string, doc: CloudDoc | null) {
   }
   rev = Math.max(rev, doc.rev);
   if (doc.by === session || doc.data === lastData) return;
-  if (pending) return; // our unsaved edit is about to overwrite it (last write wins)
   const list = decodeCad(doc.data);
   if (!list) return;
+  if (pending) {
+    // we have an unsaved edit: merge their change in now (ours goes up with the next save)
+    const mine = useCadStore.getState().instances;
+    const view = merge3(base, mine, list);
+    lastData = doc.data;
+    base = list;
+    if (!sameBuild(view, mine)) applyRemote(view);
+    pending = true;
+    setC({ remoteAt: Date.now() });
+    void downloadCustomParts(doc.custom);
+    return;
+  }
   lastData = doc.data;
+  base = list;
   applyRemote(list);
   setC({ remoteAt: Date.now(), status: 'saved', savedAt: doc.updatedAt });
   void downloadCustomParts(doc.custom);
@@ -464,6 +567,7 @@ function bind(code: string, doc: CloudDoc) {
   const my = ++binding;
   rev = doc.rev;
   lastData = doc.data;
+  base = decodeCad(doc.data) ?? [];
   createdAt = doc.createdAt || Date.now();
   setC({ code, name: doc.name, status: 'saved', error: null, savedAt: doc.updatedAt, remoteAt: null });
   lsSet(LS_ACTIVE, code);
@@ -481,9 +585,17 @@ function bind(code: string, doc: CloudDoc) {
     (d) => onRemote(code, d),
     (e) => setC({ status: 'error', error: `Live sync stopped: ${errText(e)}` }),
   );
+  presenceHooks?.start(code);
+}
+
+/** presence (services/presence) starts / stops with the file (set there: avoids an import cycle) */
+let presenceHooks: { start: (code: string) => void; stop: () => void } | null = null;
+export function registerPresence(h: typeof presenceHooks) {
+  presenceHooks = h;
 }
 
 function unbind() {
+  presenceHooks?.stop();
   clearTimeout(timer);
   unwatch?.();
   unsubLocal?.();

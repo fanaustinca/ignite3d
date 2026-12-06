@@ -14,6 +14,7 @@ import {
   retryCloud,
   useCloudStore,
 } from '../services/cloud';
+import { displayName, setDisplayName, usePresence } from '../services/presence';
 import { Btn, Modal } from './ui';
 import { viewportBus } from '../viewport/Viewport';
 
@@ -45,6 +46,45 @@ export function CloudStatusText() {
   const t = { off: '', connecting: 'Connecting…', saving: 'Saving online…', saved: 'Saved online', error: 'Not saved online' }[c.status];
   const tone = c.status === 'error' ? 'text-red-600 dark:text-red-400' : c.status === 'saved' ? 'text-green-600 dark:text-green-400' : 'text-muted';
   return <span className={tone}>{t}</span>;
+}
+
+/** Who has this file open, and your own name / colour. */
+function Teammates() {
+  const p = usePresence();
+  const [name, setName] = useState(p.name);
+  return (
+    <div className="mt-3 rounded-md border border-line p-2" data-testid="cloud-presence">
+      <div className="flex items-center gap-2 text-[12px]">
+        <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: p.color }} />
+        <span className="text-muted">You are</span>
+        <input
+          data-testid="cloud-my-name"
+          className="field min-w-0 flex-1 px-1.5 py-0.5 text-[12.5px]"
+          placeholder={displayName()}
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          onBlur={() => setDisplayName(name)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+          }}
+        />
+      </div>
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px]" data-testid="cloud-others">
+        {p.others.length ? (
+          p.others.map((o) => (
+            <span key={o.sid} className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-white" style={{ background: o.color }}>
+              {o.name}
+              {o.sel.length ? <span className="opacity-80">· {o.sel.length} part{o.sel.length > 1 ? 's' : ''}</span> : null}
+            </span>
+          ))
+        ) : (
+          <span className="text-muted">No one else has this file open right now.</span>
+        )}
+      </div>
+      {p.error && <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">Live presence is off ({p.error.slice(0, 80)}): edits still sync and merge.</div>}
+    </div>
+  );
 }
 
 export function CloudModal() {
@@ -134,9 +174,10 @@ export function CloudModal() {
               <LogOut size={14} /> Stop syncing
             </Btn>
           </div>
+          <Teammates />
           <p className="mt-3 text-[12px] text-muted">
             Every change saves online automatically and shows up live for anyone else who has this file open. Share the code (or the link) with teammates — anyone with the
-            code can view and edit. If two people move the same thing at the same moment, the last change wins.
+            code can view and edit. Edits merge part by part, so two people can build at once; a part someone has selected is theirs (shown in their colour) until they let go.
           </p>
           {custom && (
             <div className="mt-2 rounded-md bg-panel-2 px-2 py-1.5 text-[12px] text-muted" data-testid="cloud-custom-note">

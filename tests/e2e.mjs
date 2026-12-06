@@ -834,6 +834,59 @@ await test('cloud files: 6-digit code, autosave online, live sync between comput
   await page.evaluate(() => window.__ignite.customParts.remove('9000-7777-0001'));
 });
 
+await test('live multiplayer: two people editing at the same moment both keep their changes; teammates, cursors and part locks', async () => {
+  const gs = (p, fn, ...a) => p.evaluate(fn, ...a);
+  const until = async (fn, ms = 8000) => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      if (await fn()) return true;
+      await sleep(150);
+    }
+    return false;
+  };
+  const seed = await st(() => window.__ignite.buildExampleRobot('tank').slice(0, 6));
+  const pA = await newPage({ fresh: false });
+  await pA.goto(URL0, { waitUntil: 'load' });
+  await pA.evaluate(() => localStorage.setItem('ignite3d-cloud-mock', '1'));
+  await pA.reload({ waitUntil: 'load' });
+  await sleep(500);
+  await pA.evaluate((list) => window.__ignite.store.getState().setInstances(list), seed);
+  await pA.click('[data-testid="open-cloud"]');
+  await pA.waitForSelector('[data-testid="cloud-new-name"]');
+  await pA.type('[data-testid="cloud-new-name"]', 'Team bot');
+  await pA.click('[data-testid="cloud-create"]');
+  await pA.waitForSelector('[data-testid="cloud-code"]');
+  const c = await pA.$eval('[data-testid="cloud-code"]', (e) => e.textContent.trim());
+  await pA.$eval('[data-testid="cloud-my-name"]', (e) => e.focus());
+  await pA.keyboard.type('Alex');
+  await pA.keyboard.press('Enter');
+  await pA.keyboard.press('Escape');
+  const pB = await newPage({ fresh: false });
+  await pB.goto(`${URL0}?cad=${c}`, { waitUntil: 'load' });
+  assert(await until(async () => (await gs(pB, () => window.__ignite.cloud.getState().code)) === c), 'B joined');
+  // both move a different part within the same moment (both have unsaved edits when the other's save lands)
+  const ids = seed.map((i) => i.instanceId);
+  await Promise.all([
+    pA.evaluate((id) => { const s = window.__ignite.store.getState(); const i = s.instances.find((q) => q.instanceId === id); s.updateTransforms({ [id]: { position: [i.position[0] + 40, i.position[1], i.position[2]], quaternion: i.quaternion } }); }, ids[0]),
+    pB.evaluate((id) => { const s = window.__ignite.store.getState(); const i = s.instances.find((q) => q.instanceId === id); s.updateTransforms({ [id]: { position: [i.position[0], i.position[1] + 40, i.position[2]], quaternion: i.quaternion } }); }, ids[1]),
+  ]);
+  const pos = (p, id) => gs(p, (id) => window.__ignite.store.getState().instances.find((q) => q.instanceId === id)?.position, id);
+  const want0 = seed[0].position[0] + 40, want1 = seed[1].position[1] + 40;
+  const both = async (p) => Math.abs((await pos(p, ids[0]))[0] - want0) < 1e-6 && Math.abs((await pos(p, ids[1]))[1] - want1) < 1e-6;
+  assert(await until(() => both(pA)), 'A has both moves');
+  assert(await until(() => both(pB)), 'B has both moves');
+  // presence: B sees Alex; Alex holds a part -> B can't pick it up and sees it marked
+  assert(await until(async () => (await gs(pB, () => window.__ignite.presence?.getState().others.map((o) => o.name))).includes('Alex')), 'B sees Alex');
+  await pA.evaluate((id) => window.__ignite.store.getState().select([id]), ids[2]);
+  assert(await until(async () => (await gs(pB, () => window.__ignite.presence.getState().locks.size)) > 0), 'B sees the lock');
+  await pB.evaluate((id) => window.__ignite.store.getState().select([id]), ids[2]);
+  assert((await gs(pB, () => window.__ignite.store.getState().selection.length)) === 0, 'B could not grab the held part');
+  assert(await until(async () => !!(await pB.$('[data-testid="teammate-holding"]'))), 'held part labelled in the view');
+  await pB.screenshot({ path: join(SHOTS, '31-multiplayer.png') });
+  await pA.close();
+  await pB.close();
+});
+
 await test('REV hubs in the catalog; collision + stability checks can be turned off; projects keep separate robots', async () => {
   const hub = await st(() => window.__ignite.store.getState().catalog['REV-31-1595']);
   assert(hub && hub.category === 'Electronics' && hub.priceUsd === 375, `control hub ${hub && hub.category}`);
