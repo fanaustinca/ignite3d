@@ -41,6 +41,7 @@ import { compatible, instanceMatrix, mateTransform, q4, SNAP_COLORS, toQuat, toV
 import { instanceWorldBox, massProps, robotBounds, sizeCheck, SIZE_LIMIT_MM } from '../lib/metrics';
 import { useCheckStore } from '../services/robotCheck';
 import { chainKind, chainLinkMatrices, isChainSku, linkGeometry, resolveChains } from '../lib/chain';
+import { placeAssembly } from '../lib/assemblies';
 
 // ------------------------------------------------------------------ shared registries
 
@@ -355,6 +356,7 @@ function Interaction() {
   const occCache = useRef<{ instances: PlacedInstance[] | null; set: Set<WorldSnap> }>({ instances: null, set: new Set() });
   const fastenTarget = useRef<WorldSnap | null>(null);
   const placingSku = useCadStore((s) => s.placingSku);
+  const placingAssembly = useCadStore((s) => s.placingAssembly);
   const ghostVisual = useVisual(placingSku ?? '');
   const ghostMats = useMemo(() => ghostVisual?.meshes.map((m) => ghostMaterial(m.material)) ?? [], [ghostVisual]);
   const anchorCache = useRef<{ part: CatalogPart | null; list: SnapPoint[] }>({ part: null, list: [] });
@@ -914,6 +916,15 @@ function Interaction() {
         st.fastenAt(gs.fasten.instanceId, gs.fasten.snapId);
         return;
       }
+      if (st.placingAssembly) {
+        // an assembly: the base went where the ghost is, the rest follows (one group, every screw included)
+        const asm = st.placingAssembly;
+        const placed = placeAssembly(asm.parts, toVec3(gs.position), toQuat(gs.quaternion), asm.name);
+        st.addInstances(placed);
+        st.set({ placingSku: null, placingAssembly: null, selection: placed.map((i) => i.instanceId), lastSnapInfo: `Placed ${asm.name} (${placed.length} parts)` });
+        st.toast(`Placed ${asm.name}: ${placed.length} parts, grouped — move it as one, Ctrl+Shift+G to ungroup`, 'ok');
+        return;
+      }
       const id = st.addInstance({
         sku: st.placingSku,
         position: toVec3(gs.position),
@@ -960,6 +971,7 @@ function Interaction() {
     <>
       <group ref={ghostRef} visible={false}>
         {ghostVisual?.meshes.map((m, k) => <mesh key={k} geometry={drawGeometry(m)} material={ghostMats[k]} raycast={() => null} />)}
+        {placingAssembly?.parts.slice(1).map((i) => (isFastener(i.sku) || isChainSku(i.sku) ? null : <AssemblyGhostPart key={i.instanceId} inst={i} />))}
       </group>
       <group ref={fastenGhostRef} visible={false}>
         {fastenVisual?.meshes.map((m, k) => <mesh key={k} geometry={drawGeometry(m)} material={fastenMats[k]} raycast={() => null} />)}
@@ -977,6 +989,20 @@ function Interaction() {
   );
 }
 
+
+/** One part of an assembly being placed, drawn see-through where it will go relative to the base. */
+function AssemblyGhostPart({ inst }: { inst: PlacedInstance }) {
+  const visual = useVisual(inst.sku);
+  const mats = useMemo(() => visual?.meshes.map((m) => ghostMaterial(m.material)) ?? [], [visual]);
+  if (!visual) return null;
+  return (
+    <group position={inst.position} quaternion={new Quaternion(...inst.quaternion)}>
+      {visual.meshes.map((m, k) => (
+        <mesh key={k} geometry={drawGeometry(m)} material={mats[k]} raycast={() => null} />
+      ))}
+    </group>
+  );
+}
 
 // ------------------------------------------------------------------ rotation rings (shown with the move arrows)
 

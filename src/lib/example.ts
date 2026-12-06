@@ -3,7 +3,7 @@
 // the STEP files, so everything is chosen by geometry) and with the procedural fallback catalogue.
 import { Quaternion, Vector3 } from 'three';
 import type { CatalogPart, PlacedInstance, SnapPoint } from '../types/cad';
-import { anyPerp, compatible, mateTransform, toQuat, toVec3, v3, worldSnaps, type WorldSnap } from './snap';
+import { anyPerp, compatible, instanceMatrix, mateTransform, toQuat, toVec3, v3, worldSnaps, type WorldSnap } from './snap';
 import { chainInstance, checkChain, sprocketOf, TREAD_KINDS, treadOut } from './chain';
 import { planJointFasteners, uid } from '../store/useCadStore';
 
@@ -38,7 +38,7 @@ export function exampleSkus(cat: Cat) {
   };
 }
 
-const mk = (sku: string, p: Vector3, q: Quaternion, extra: Partial<PlacedInstance> = {}): PlacedInstance => ({
+export const mk = (sku: string, p: Vector3, q: Quaternion, extra: Partial<PlacedInstance> = {}): PlacedInstance => ({
   instanceId: uid(),
   sku,
   position: toVec3(p),
@@ -51,7 +51,7 @@ const mk = (sku: string, p: Vector3, q: Quaternion, extra: Partial<PlacedInstanc
 const key = (p: Vector3) => `${Math.round(p.x * 20)},${Math.round(p.y * 20)},${Math.round(p.z * 20)}`;
 
 /** Count ghost hole faces that land exactly on (opposed) hole faces of the target parts. */
-function coincident(cand: PlacedInstance, part: CatalogPart, against: WorldSnap[]) {
+export function coincident(cand: PlacedInstance, part: CatalogPart, against: WorldSnap[]) {
   const set = new Map<string, WorldSnap[]>();
   for (const t of against) (set.get(key(t.pos)) ?? set.set(key(t.pos), []).get(key(t.pos))!).push(t);
   let n = 0;
@@ -60,7 +60,7 @@ function coincident(cand: PlacedInstance, part: CatalogPart, against: WorldSnap[
 }
 
 /** Try every (ghost snap × target snap × quarter turn) and keep the highest-scoring placement. */
-function bestMate(cat: Cat, sku: string, ghostFilter: (s: SnapPoint) => boolean, targets: WorldSnap[], against: WorldSnap[], score: (c: PlacedInstance) => number = () => 0, turns = 4) {
+export function bestMate(cat: Cat, sku: string, ghostFilter: (s: SnapPoint) => boolean, targets: WorldSnap[], against: WorldSnap[], score: (c: PlacedInstance) => number = () => 0, turns = 4) {
   const part = cat[sku];
   let best: PlacedInstance | null = null;
   let bestScore = -Infinity;
@@ -79,7 +79,7 @@ function bestMate(cat: Cat, sku: string, ghostFilter: (s: SnapPoint) => boolean,
 }
 
 /** Where a wheel's motor goes: a bore in a channel web, the face the motor sits on (pointing into the channel). */
-interface MotorSpot {
+export interface MotorSpot {
   bore: WorldSnap;
   face: WorldSnap[];
   /** all snaps of that channel (screw holes the motor face may cover) */
@@ -89,7 +89,10 @@ interface MotorSpot {
 }
 
 /** Motor on the face (shaft out through the bore), hub on the shaft, wheel / sprocket bolted to the hub. */
-function mountWheel(cat: Cat, S: ReturnType<typeof exampleSkus>, spot: MotorSpot, out: PlacedInstance[], hubOut = 0) {
+/** `opts.centre`: the point of the part (its frame) that goes on the axle (default: its bore, else its origin);
+ * `opts.prefer` adds to the score of each way it could go on the hub. Returns the motor, hub and part placed. */
+export function mountWheel(cat: Cat, S: ReturnType<typeof exampleSkus>, spot: MotorSpot, out: PlacedInstance[], hubOut = 0, opts: { centre?: Vector3; prefer?: (c: PlacedInstance) => number } = {}) {
+  const prefer = opts.prefer ?? (() => 0);
   const shaftThroughBore = (c: PlacedInstance) => {
     const sh = worldSnaps(c, cat[S.MOTOR]).find((s) => s.snap.male && (s.snap.type === 'rex_8mm' || s.snap.type === 'd_6mm'));
     return sh && sh.pos.distanceTo(spot.bore.pos) < 1e-3 && sh.normal.dot(spot.inward) < -0.99 ? 1000 : 0;
@@ -132,10 +135,28 @@ function mountWheel(cat: Cat, S: ReturnType<typeof exampleSkus>, spot: MotorSpot
   };
   // any hub orientation: each (hub hole, wheel hole) pair, turned about the hole so the wheel's centre lands on the axle
   const wp = cat[wheelSku];
-  const centreLocal = (() => {
+  const centreLocal = opts.centre?.clone() ?? (() => {
     const b = wp.snapPoints.find((x) => x.type === 'bearing_14mm' || x.type === 'rex_8mm');
     return b ? v3(b.position) : new Vector3();
   })();
+  /** corners of a part's bounds box, placed */
+  const corners = (part: CatalogPart, inst: PlacedInstance) => {
+    const b = part.bounds!;
+    const M = instanceMatrix(inst);
+    const out: Vector3[] = [];
+    for (const x of [b[0][0], b[1][0]]) for (const y of [b[0][1], b[1][1]]) for (const z of [b[0][2], b[1][2]]) out.push(new Vector3(x, y, z).applyMatrix4(M));
+    return out;
+  };
+  // the hub's outer face, along the axle from where it sits
+  const hubFace = hub.bounds ? Math.max(...corners(hub, bestHub).map((p) => p.sub(hubTarget.pos).dot(d))) : 0;
+  /** how deep the part's box runs back into the hub along the axle (penalty) */
+  const hasBore = wp.snapPoints.some((x) => x.type === 'bearing_14mm' || x.type === 'rex_8mm');
+  const hubOverlap = (c: PlacedInstance) => {
+    // (a wheel with a bore wraps round its hub; only a bore-less part like a flywheel disc must sit clear of it)
+    if (!wp.bounds || hasBore) return 0;
+    const lo = Math.min(...corners(wp, c).map((p) => p.sub(hubTarget.pos).dot(d)));
+    return lo < hubFace - 0.5 ? (hubFace - lo) * 20 : 0;
+  };
   let wheel: PlacedInstance | null = null;
   let wScore = -Infinity;
   for (const t of face)
@@ -150,7 +171,8 @@ function mountWheel(cat: Cat, S: ReturnType<typeof exampleSkus>, spot: MotorSpot
       const R = new Quaternion().setFromAxisAngle(d, th);
       const pos = m.position.clone().sub(t.pos).applyQuaternion(R).add(t.pos);
       const cand = mk(wheelSku, pos, R.multiply(m.quaternion), { snapAxis: toVec3(d), snapPivot: toVec3(t.pos) });
-      const sc = coincident(cand, wp, hubSnaps) + axisLine(cand);
+      // (outside the hub, not through it: a part bolted by holes on one face sits on that face)
+      const sc = coincident(cand, wp, hubSnaps) + axisLine(cand) + prefer(cand) - hubOverlap(cand);
       if (sc > wScore) {
         wScore = sc;
         wheel = cand;

@@ -1,6 +1,6 @@
 import { PART_REQUEST_FORM } from '../config/links';
 import { useMemo, useState } from 'react';
-import { ChevronRight, Cloud, HardDrive, Package, Plus, Search, Shapes, Sparkles, Trash2, X } from 'lucide-react';
+import { Boxes, ChevronRight, Cloud, HardDrive, Package, Plus, Search, Shapes, Sparkles, Trash2, X } from 'lucide-react';
 import { useCadStore } from '../store/useCadStore';
 import { CATEGORIES, type CatalogPart, type Category } from '../types/cad';
 import { requestUpgrade } from '../services/visuals';
@@ -10,6 +10,8 @@ import { Tip } from './ui';
 import { familyOf, familyTitle, shortNames } from '../lib/partNames';
 import { useThumb } from '../services/thumbs';
 import kitsData from '../data/kits.json';
+import { ASSEMBLIES } from '../lib/assemblies';
+import { startAssembly } from '../lib/loadAssembly';
 
 /** goBILDA kits / bundles and the catalogue parts they contain (qty = pieces), from the kit pages' bills of materials. */
 export interface Kit {
@@ -147,6 +149,7 @@ export function Sidebar() {
   const order = useCadStore((s) => s.catalogOrder);
   const status = useCadStore((s) => s.assetStatus);
   const set = useCadStore((s) => s.set);
+  const placingAsm = useCadStore((s) => s.placingAssembly?.name);
   const [q, setQ] = useState('');
   const [kitSku, setKitSku] = useState('');
   const kit = KITS.find((k) => k.sku === kitSku);
@@ -247,6 +250,49 @@ export function Sidebar() {
         </button>
       </div>
       <div className="flex-1 overflow-y-auto px-2 py-2">
+        {(() => {
+          // ready-made mechanisms (shown at the top; searchable like parts)
+          const t = q.trim().toLowerCase();
+          const list = ASSEMBLIES.filter((a) => !kit && (!t || t.split(/\s+/).every((w) => `${a.name} ${a.blurb} ${a.group} assembly`.toLowerCase().includes(w))));
+          if (!list.length) return null;
+          const isOpen = t ? true : !!open['__assemblies'];
+          return (
+            <div className="mb-1" data-testid="assemblies">
+              <button type="button" className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1.5 text-[12.5px] font-semibold hover:bg-panel-2" onClick={() => setOpen({ ...open, __assemblies: !isOpen })}>
+                <ChevronRight size={14} className={`text-muted transition-transform ${isOpen ? 'rotate-90' : ''}`} />
+                <Boxes size={13} className="text-sky-500" />
+                <span className="flex-1 text-left">Assemblies</span>
+                <span className="rounded bg-panel-2 px-1.5 text-[10.5px] font-normal text-muted num">{list.length}</span>
+              </button>
+              {isOpen && (
+                <div className="ml-3 border-l border-line pl-1.5">
+                  {(['Drivetrains', 'Mechanisms'] as const).map((g) =>
+                    list.some((a) => a.group === g) ? (
+                      <div key={g}>
+                        <div className="px-1.5 pt-1 text-[10.5px] font-semibold uppercase tracking-wider text-muted">{g}</div>
+                        {list
+                          .filter((a) => a.group === g)
+                          .map((a) => (
+                            <button
+                              key={a.id}
+                              type="button"
+                              data-testid={`assembly-${a.id}`}
+                              title={a.blurb}
+                              className={`flex w-full flex-col rounded px-1.5 py-1 text-left hover:bg-panel-2 ${placingAsm === a.name ? 'text-accent' : ''}`}
+                              onClick={() => void startAssembly(a.id)}
+                            >
+                              <span className="truncate text-[12.5px]">{a.name}</span>
+                              <span className="truncate text-[10.5px] text-muted">{a.blurb}</span>
+                            </button>
+                          ))}
+                      </div>
+                    ) : null,
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
         {CATEGORIES.filter((c) => byCat.m.has(c)).map((cat) => {
           const series = byCat.m.get(cat)!;
           const n = [...series.values()].reduce((a, l) => a + l.length, 0);

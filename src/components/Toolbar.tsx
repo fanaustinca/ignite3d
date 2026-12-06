@@ -40,6 +40,7 @@ import {
   Columns3,
   Layers2,
   Tractor,
+  Boxes,
   Car,
   type LucideIcon,
 } from 'lucide-react';
@@ -56,6 +57,8 @@ import { useCloudStore } from '../services/cloud';
 import { useProjectStore } from '../services/projects';
 import { loadExample } from '../lib/loadExample';
 import { EXAMPLE_KINDS } from '../lib/example';
+import { ASSEMBLIES } from '../lib/assemblies';
+import { startAssembly } from '../lib/loadAssembly';
 
 /** Save what the 3D view shows as a PNG (engineering notebook, sharing a design). */
 export function saveScreenshot() {
@@ -130,6 +133,7 @@ function useToolList(): ToolEntry[] {
     { id: 'screenshot', label: 'Screenshot of the 3D view (PNG)', icon: Camera, words: 'image picture notebook export png', run: saveScreenshot },
     { id: 'check', label: 'Robot Check — collisions, joints, stability', icon: ShieldCheck, keys: 'K', words: 'collision interference', run: () => check.set({ open: !check.open, focus: null }), active: check.open },
     { id: 'test', label: 'Live Test — drive the robot', icon: Gamepad2, keys: 'L', words: 'simulate sim drive physics', run: () => s.set({ modal: 'test' }) },
+    ...ASSEMBLIES.map((a) => ({ id: `assembly-${a.id}`, label: `Assembly: ${a.name}`, icon: Boxes, words: `${a.blurb} assembly module mechanism insert`, run: () => void startAssembly(a.id) })),
     ...EXAMPLE_KINDS.map((k) => ({ id: `example-${k.kind}`, label: `Example drivetrain: ${k.name}`, icon: Car, words: `${k.blurb} template starter`, run: () => void loadExample(k.kind) })),
     { id: 'projects', label: 'Projects — your saved robots', icon: FolderOpen, run: () => s.set({ modal: 'projects' }) },
     { id: 'bom', label: 'Bill of materials', icon: ClipboardList, words: 'bom parts list cost price', run: () => s.set({ modal: 'bom' }) },

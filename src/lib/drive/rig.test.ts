@@ -1427,3 +1427,35 @@ describe.skipIf(!real)('Live Test swerve', () => {
     expect(Math.hypot(t.along, t.side)).toBeLessThan(0.15);
   });
 });
+
+describe.skipIf(!real)('assembly library', () => {
+  it('every assembly builds from real parts, fully fastened, relative to its base', async () => {
+    const { ASSEMBLIES, assemblyParts, placeAssembly } = await import('../assemblies');
+    for (const a of ASSEMBLIES) {
+      const parts = assemblyParts(a, cat);
+      expect(parts.length, a.id).toBeGreaterThan(3);
+      expect(parts[0].position.every((v) => Math.abs(v) < 1e-6), `${a.id}: base at the origin`).toBe(true);
+      expect(new Set(parts.map((p) => p.groupId)).size).toBe(1);
+      expect(parts.some((p) => p.sku.startsWith('2800-')), `${a.id}: screwed together`).toBe(true);
+      // placed somewhere else, turned: same shape
+      const placed = placeAssembly(parts, [100, 50, -30], [0, Math.SQRT1_2, 0, Math.SQRT1_2], a.name);
+      expect(placed[0].position).toEqual([100, 50, -30]);
+      expect(new Set(placed.map((p) => p.instanceId)).size).toBe(parts.length);
+    }
+  });
+  it('Live Test reads each mechanism: intake spins, flywheel shoots, the arm is an arm, the turret is a turret', async () => {
+    const { ASSEMBLIES, assemblyParts, placeAssembly } = await import('../assemblies');
+    const robot = buildExampleRobot(cat);
+    const role = (id: string) => {
+      const a = ASSEMBLIES.find((x) => x.id === id)!;
+      // on top of the tank example's cross member (in the air beside it is fine: keepDetached)
+      const list = [...robot, ...placeAssembly(assemblyParts(a, cat), [0, 300, 0], [0, 0, 0, 1], a.name)];
+      const rig = buildRig(list, cat);
+      return rig.actuators.filter((x) => x.role !== 'drive').map((x) => x.role);
+    };
+    expect(role('intake-gecko')).toEqual(['spinner']);
+    expect(role('flywheel')).toEqual(['spinner']);
+    expect(role('arm')).toEqual(['arm']);
+    expect(role('turret')).toEqual(['turret']);
+  });
+});

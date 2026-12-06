@@ -345,6 +345,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   };
   /** a: the round part, b: the plate its axle passes through, k: the motor whose shaft that is (or −1) */
   const deferred: { a: number; b: number; k: number }[] = [];
+  /** a round part and the plate its axle passes through, with screws through both (an arm bolted to a motor hub) */
+  const screwedAxle: [number, number][] = [];
   const axleContact = (i: number, j: number) => {
     if (!roundish(i) || isShaft(nodes[j].rp.part)) return false;
     const { c, d } = spinLine(i);
@@ -451,7 +453,10 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       for (let a = 0; a < through.length; a++)
         for (let b = a + 1; b < through.length; b++) {
           if (onServoHub(through[a].j, through[b].j, ax.o)) hubbed = true;
-          else if (axlePair(through[a].j, through[b].j)) skipped = true;
+          else if (axlePair(through[a].j, through[b].j)) {
+            skipped = true;
+            screwedAxle.push([through[a].j, through[b].j]);
+          }
           else rigid.union(through[a].j, through[b].j, 'screw');
         }
     // the screw rides with the part its head sits on (with the frame when that's a part that may turn past it)
@@ -598,6 +603,9 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     else if (k >= 0 && !bearingLike(a) && onMotorShaft(a, k)) rigid.union(a, motorAx[k].out, 'on motor shaft');
     else if (!weldsJoint(a, b)) rigid.union(a, b, 'contact (axle)');
   }
+  // screws through the round part and the plate its axle runs through: bolted together (an arm on a motor hub), as
+  // long as that doesn't lock a motor's output to its own mount or a shaft to its bearing plate
+  for (const [a, b] of screwedAxle) if (rigid.find(a) !== rigid.find(b) && !weldsJoint(a, b) && !weldsJoint(b, a)) rigid.union(a, b, 'screwed to hub');
 
   // ---- 3a. Shaft tool: a part bound to a shaft turns with it (a bearing on a shaft still lets it turn: skip those)
   {

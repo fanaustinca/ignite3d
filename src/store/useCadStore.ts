@@ -49,6 +49,8 @@ interface CadState {
   selection: string[];
   hovered: string | null;
   placingSku: string | null;
+  /** Placing an assembly: its parts relative to its base (parts[0], which is `placingSku` and snaps like a part). */
+  placingAssembly: { name: string; parts: PlacedInstance[] } | null;
   ghostRot: number; // steps of 45° about the mating axis
   ghostAnchor: number;
   snapEnabled: boolean;
@@ -201,6 +203,7 @@ export const useCadStore = create<CadState>()(
       selection: [],
       hovered: null,
       placingSku: null,
+      placingAssembly: null,
       ghostRot: 0,
       ghostAnchor: 0,
       snapEnabled: true,
@@ -259,7 +262,7 @@ export const useCadStore = create<CadState>()(
           ? set({ placingSku: null, tool: 'tread', treadSku: sku, chainFirst: null, selection: [] })
           : sku && isChainSku(sku)
           ? set({ placingSku: null, tool: 'chain', chainSku: sku, chainFirst: null, selection: [] })
-          : set({ placingSku: sku, ghostRot: 0, ghostAnchor: 0, tool: 'select', selection: sku ? [] : get().selection }),
+          : set({ placingSku: sku, placingAssembly: null, ghostRot: 0, ghostAnchor: 0, tool: 'select', selection: sku ? [] : get().selection }),
 
       addInstance: (i) => {
         const inst: PlacedInstance = { hidden: false, ghosted: false, ...i, instanceId: i.instanceId ?? uid() };
