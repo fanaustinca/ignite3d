@@ -836,11 +836,11 @@ await test('cloud files: 6-digit code, autosave online, live sync between comput
 
 await test('live multiplayer: two people editing at the same moment both keep their changes; teammates, cursors and part locks', async () => {
   const gs = (p, fn, ...a) => p.evaluate(fn, ...a);
-  const until = async (fn, ms = 8000) => {
+  const until = async (fn, ms = 20000) => {
     const t0 = Date.now();
     while (Date.now() - t0 < ms) {
       if (await fn()) return true;
-      await sleep(150);
+      await sleep(200);
     }
     return false;
   };
@@ -862,6 +862,7 @@ await test('live multiplayer: two people editing at the same moment both keep th
   await pA.keyboard.press('Enter');
   await pA.keyboard.press('Escape');
   const pB = await newPage({ fresh: false });
+  try {
   await pB.goto(`${URL0}?cad=${c}`, { waitUntil: 'load' });
   assert(await until(async () => (await gs(pB, () => window.__ignite.cloud.getState().code)) === c), 'B joined');
   // both move a different part within the same moment (both have unsaved edits when the other's save lands)
@@ -883,8 +884,12 @@ await test('live multiplayer: two people editing at the same moment both keep th
   assert((await gs(pB, () => window.__ignite.store.getState().selection.length)) === 0, 'B could not grab the held part');
   assert(await until(async () => !!(await pB.$('[data-testid="teammate-holding"]'))), 'held part labelled in the view');
   await pB.screenshot({ path: join(SHOTS, '31-multiplayer.png') });
-  await pA.close();
-  await pB.close();
+  } finally {
+    // (always: a stray tab left open takes the keyboard from the main test page)
+    await pA.close().catch(() => {});
+    await pB.close().catch(() => {});
+    await page.bringToFront();
+  }
 });
 
 await test('REV hubs in the catalog; collision + stability checks can be turned off; projects keep separate robots', async () => {

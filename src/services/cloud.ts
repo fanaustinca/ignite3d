@@ -105,8 +105,14 @@ function mockBackend(): Backend {
       localStorage.setItem(`ignite3d-mockpart:${id}`, JSON.stringify(meta));
     },
     async transact(code, fn) {
-      const next = fn(read(code));
-      if (next) localStorage.setItem(k(code), JSON.stringify(next));
+      // (a lock shared by every tab, so two "computers" saving at once read-merge-write one after the other, like a
+      // Firestore transaction)
+      const run = () => {
+        const next = fn(read(code));
+        if (next) localStorage.setItem(k(code), JSON.stringify(next));
+      };
+      if (navigator.locks) await navigator.locks.request(`ignite3d-mockcad:${code}`, async () => run());
+      else run();
     },
     async setPresence(code, sid, p) {
       const key = `ignite3d-mockpres:${code}`;
@@ -460,6 +466,8 @@ let unwatch: (() => void) | null = null;
 let unsubLocal: (() => void) | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let pending = false;
+/** a save is on its way up */
+let inflight = false;
 let applying = false;
 let rev = 0;
 let lastData = '';
@@ -499,6 +507,9 @@ async function push() {
   }
   setC({ status: 'saving' });
   try {
+    inflight = true;
+    // (what this save starts from: a teammate's save can land while it's on its way)
+    const startData = lastData, startBase = base;
     const custom = await uploadUsedCustomParts(instances);
     // merge into whatever is online now (a teammate may have saved since we last synced): part by part, atomically
     let merged = instances;
@@ -506,15 +517,16 @@ async function push() {
     await be().transact(code, (cur) => {
       merged = instances;
       mergedCustom = custom;
-      if (cur && cur.data !== lastData) {
+      if (cur && cur.data !== startData) {
         const theirs = decodeCad(cur.data);
-        if (theirs) merged = merge3(base, instances, theirs);
+        if (theirs) merged = merge3(startBase, instances, theirs);
         mergedCustom = { ...(cur.custom ?? {}), ...custom };
       }
       data = encodeCad(merged);
       rev = Math.max(rev, cur?.rev ?? 0) + 1;
       return { data, name: useCloudStore.getState().name, parts: merged.length, rev, by: session, updatedAt: Date.now(), createdAt, app: APP_VERSION, ...(Object.keys(mergedCustom).length ? { custom: mergedCustom } : {}) };
     });
+    inflight = false;
     if (useCloudStore.getState().code !== code) return;
     lastData = data;
     base = merged;
@@ -527,6 +539,7 @@ async function push() {
     }
     setC({ status: pending ? 'saving' : 'saved', savedAt: Date.now(), error: null });
   } catch (e) {
+    inflight = false;
     pending = true; // retry on the next edit or the retry button
     setC({ status: 'error', error: `Could not save online: ${errText(e)}` });
   }
@@ -543,8 +556,8 @@ function onRemote(code: string, doc: CloudDoc | null) {
   if (doc.by === session || doc.data === lastData) return;
   const list = decodeCad(doc.data);
   if (!list) return;
-  if (pending) {
-    // we have an unsaved edit: merge their change in now (ours goes up with the next save)
+  if (pending || inflight) {
+    // we have an unsaved (or still uploading) edit: merge their change in now (ours goes up with the next save)
     const mine = useCadStore.getState().instances;
     const view = merge3(base, mine, list);
     lastData = doc.data;
