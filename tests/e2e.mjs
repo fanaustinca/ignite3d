@@ -1180,18 +1180,94 @@ await test('Group tool: drag a box round parts, name the group, it moves as one;
   await page.keyboard.press('Backspace');
 });
 
-await test('toolbar fits from 1440 to 2100 px wide', async () => {
-  for (const w of [1440, 1600, 1700, 1800, 2000, 2100]) {
+await test('toolbar fits from 1180 (small laptop) to 2100 px wide; every tool is in the search', async () => {
+  for (const w of [1180, 1280, 1366, 1440, 1600, 1700, 1800, 2000, 2100]) {
     await page.setViewport({ width: w, height: 950 });
     await sleep(250);
     const over = await page.$eval('header', (h) => h.scrollWidth - h.clientWidth);
     assert(over <= 0, `${w}px: header overflows by ${over}px`);
   }
+  await page.setViewport({ width: 1280, height: 800 });
+  await sleep(250);
+  // the 18" cube is on the bar at laptop width, and the search finds any tool (/ opens it)
+  assert(await page.$eval('[data-testid="sizing-toggle"]', (e) => e.getBoundingClientRect().width > 0), '18" button visible at 1280');
+  await st(() => {
+    window.__ignite.store.getState().set({ modal: null, tool: 'select' });
+    document.activeElement?.blur?.();
+  });
+  await page.keyboard.press('/');
+  await page.waitForSelector('[data-testid="tools-search"]', { timeout: 5000 });
+  await page.type('[data-testid="tools-search"]', 'tread');
+  await sleep(150);
+  const items = await page.$$eval('[data-testid^="tools-item-"]', (els) => els.map((e) => e.dataset.testid));
+  assert(items[0] === 'tools-item-tread', items.join(','));
+  await page.keyboard.press('Enter');
+  await sleep(150);
+  assert((await st(() => window.__ignite.store.getState().tool)) === 'tread', 'Enter picks the Tread tool');
+  await page.keyboard.press('Escape');
+  await shot('24b-toolbar-1280');
   await page.setViewport({ width: 1600, height: 950 });
 });
 
+await test('example drivetrains: mecanum (104 mm), X-drive, tank treads — no collisions; Tread tool lays a track; relative move', async () => {
+  for (const [k, kind, min] of [['mecanum', 'Mecanum', 4], ['xdrive', 'X-drive', 4], ['tread', 'Tank treads', 4]]) {
+    await st((k) => window.__ignite.loadExample(k), k);
+    await sleep(300);
+    const r = await st(async () => {
+      const x = await window.__ignite.check.run();
+      return { col: x.collisions.length, loose: x.report.score.loose };
+    });
+    assert(r.col === 0 && r.loose === 0, `${k}: ${JSON.stringify(r)}`);
+    await page.click('[data-testid="open-test"]');
+    await page.waitForFunction(() => !!window.__igniteSim, { timeout: 90000 });
+    const label = await page.$eval('[data-testid="sim-drive-kind"]', (e) => e.textContent);
+    assert(label.includes(kind) && label.includes(`${min} motors`), `${k}: ${label}`);
+    if (k === 'tread') await shot('26b-live-test-treads');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !window.__igniteSim, { timeout: 8000 });
+  }
+  // Tread tool: take one track off and lay it again round its two sprockets
+  const ids = await st(() => {
+    const s = window.__ignite.store.getState();
+    const t = s.instances.find((i) => i.sku === '2400-0048-0001');
+    const sp = s.instances.filter((i) => i.sku === '2401-0014-0012' && Math.sign(i.position[2]) === Math.sign(t.position[2])).map((i) => i.instanceId);
+    s.select([t.instanceId]);
+    s.removeSelected();
+    return sp;
+  });
+  assert((await count('2400-0048-0001')) === 1, 'one track left');
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('n');
+  await page.keyboard.up('Shift');
+  assert((await st(() => window.__ignite.store.getState().tool)) === 'tread', 'Shift+N = Tread tool');
+  await st((ids) => {
+    const s = window.__ignite.store.getState();
+    s.set({ treadSku: '2400-0048-0002' });
+    window.__ignite.store.getState().chainClick(ids[0]);
+    window.__ignite.store.getState().chainClick(ids[1]);
+  }, ids);
+  assert((await count('2400-0048-0002')) === 1, 'Grid-Track laid round the two sprockets');
+  const bom = await st(() => window.__ignite.exports.bom().map((r) => r.sku));
+  assert(bom.includes('2400-0048-0002'), 'track in the BOM');
+  // relative move: select a part, move it by +16 mm X and turn it back by the same
+  const one = await st(() => {
+    const s = window.__ignite.store.getState();
+    const i = s.instances.find((q) => q.sku === '1120-0013-0336');
+    s.select([i.instanceId]);
+    return { id: i.instanceId, x: i.position[0] };
+  });
+  await sleep(200);
+  await page.click('[data-testid="move-X"]', { clickCount: 3 });
+  await page.keyboard.type('16');
+  await page.click('[data-testid="move-by"]');
+  await sleep(150);
+  const x1 = await st((id) => window.__ignite.store.getState().instances.find((q) => q.instanceId === id).position[0], one.id);
+  assert(Math.abs(x1 - one.x - 16) < 1e-6, `moved by 16: ${x1 - one.x}`);
+  await shot('26c-relative-move');
+});
+
 await test('Live Test (beta): finds the drivetrain, drives with the keyboard mapping, adds game elements, Esc returns to CAD', async () => {
-  await st(() => window.__ignite.loadExample());
+  await st(() => window.__ignite.loadExample('tank'));
   await page.click('[data-testid="open-test"]');
   await page.waitForFunction(() => !!window.__igniteSim, { timeout: 90000 });
   const kind = await page.$eval('[data-testid="sim-drive-kind"]', (e) => e.textContent);

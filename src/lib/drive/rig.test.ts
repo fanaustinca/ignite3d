@@ -45,6 +45,61 @@ async function drive(list: PlacedInstance[], cmd: { fwd?: number; strafe?: numbe
   return out;
 }
 
+describe.skipIf(!real)('example drivetrains (mecanum, X-drive, tank treads)', () => {
+  const size = async (list: PlacedInstance[]) => {
+    const { robotBounds, sizeCheck } = await import('../metrics');
+    return sizeCheck(robotBounds(list, cat));
+  };
+  it('mecanum: 104 mm GripForce wheels in an X, 4 drive motors, inside 18", strafes and turns', async () => {
+    const list = buildExampleRobot(cat, 'mecanum');
+    expect(list.filter((i) => i.sku.startsWith('3625-0202-0104')).length).toBe(4);
+    const rig = buildRig(list, cat);
+    expect(rig.drive.kind, rig.notes.join(' | ')).toBe('mecanum');
+    expect(rig.drive.motors).toBe(4);
+    expect(rig.notes.join(' ')).not.toMatch(/swapped|same hand/);
+    expect((await size(list)).over).toBe(false);
+    const s = await drive(list, { strafe: 1 });
+    expect(Math.abs(s.side)).toBeGreaterThan(0.4);
+    expect(Math.abs(s.yawDeg)).toBeLessThan(8);
+    const t = await drive(list, { turn: 1 }, 0.5);
+    expect(Math.abs(t.yawDeg)).toBeGreaterThan(30);
+  });
+  it('X-drive: omni wheels on 45° corner channels bolted on the goBILDA pattern; drives, strafes and turns', async () => {
+    const list = buildExampleRobot(cat, 'xdrive');
+    expect(list.filter((i) => i.sku === '3624-0014-0096').length).toBe(4);
+    expect(list.filter((i) => i.sku === '1120-0005-0144').length).toBe(4);
+    const rig = buildRig(list, cat);
+    expect(rig.drive.kind, rig.notes.join(' | ')).toBe('x-drive');
+    expect(rig.drive.motors).toBe(4);
+    expect((await size(list)).over).toBe(false);
+    // each corner channel is screwed to its rail (4 screws through the 45° pattern)
+    const screws = list.filter((i) => i.sku.startsWith('2800-'));
+    expect(screws.length).toBeGreaterThanOrEqual(48);
+    const f = await drive(list, { fwd: 1 });
+    expect(Math.abs(f.along)).toBeGreaterThan(0.5);
+    const s = await drive(list, { strafe: 1 });
+    expect(Math.abs(s.side)).toBeGreaterThan(0.5);
+    const t = await drive(list, { turn: 1 }, 0.5);
+    expect(Math.abs(t.yawDeg)).toBeGreaterThan(30);
+  });
+  it('tank treads: a Badlands track round two track sprockets each side drives and skid-steers, but cannot strafe', async () => {
+    const list = buildExampleRobot(cat, 'tread');
+    expect(list.filter((i) => i.sku === '2400-0048-0001').length).toBe(2);
+    const rig = buildRig(list, cat);
+    expect(rig.drive.kind, rig.notes.join(' | ')).toBe('tread');
+    expect(rig.drive.motors).toBe(4);
+    expect(rig.chains.length).toBe(2);
+    expect((await size(list)).over).toBe(false);
+    const f = await drive(list, { fwd: 1 });
+    expect(Math.abs(f.along)).toBeGreaterThan(0.5);
+    expect(Math.abs(f.yawDeg)).toBeLessThan(5);
+    const s = await drive(list, { strafe: 1 });
+    expect(Math.abs(s.side)).toBeLessThan(0.05);
+    const t = await drive(list, { turn: 1 }, 0.8);
+    expect(Math.abs(t.yawDeg)).toBeGreaterThan(20);
+  });
+});
+
 describe.skipIf(!real)('Live Test rig + physics', () => {
   it('example drivetrain: 4 motors each drive a floor wheel; tank drive goes straight and cannot strafe', async () => {
     const list = buildExampleRobot(cat);
@@ -458,7 +513,7 @@ describe.skipIf(!real)('Live Test turret', () => {
     const bodyOf = (id: string) => rig.bodies.find((b) => b.parts.some((p) => p.instanceId === id))!;
     const motor = rig.actuators.find((a) => a.instanceId === 'TMOTOR')!;
     expect(motor.label, rig.notes.join(' | ')).toBe('Turret');
-    expect(motor.role).toBe('arm');
+    expect(motor.role).toBe('turret');
     const ring = bodyOf('TURRET#ring');
     expect(bodyOf('TOPCHANNEL').id, 'the channel rides on the turntable').toBe(ring.id);
     expect(bodyOf('TURRET#base').id).not.toBe(ring.id);
@@ -470,6 +525,16 @@ describe.skipIf(!real)('Live Test turret', () => {
     for (let i = 0; i < 60; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: { [motor.id]: 1 } }, 1 / 120);
     const a = sim.moving.get(ring.id)!.angle;
     expect(Math.abs(a), 'the turntable turned').toBeGreaterThan(0.5);
+    // turret role: turned to any angle asked for (the 360° dial), and held there
+    const deg = () => {
+      const x = (sim.moving.get(ring.id)!.angle * 180) / Math.PI;
+      return ((((x + 180) % 360) + 360) % 360) - 180;
+    };
+    for (const want of [90, -150, 170]) {
+      for (let i = 0; i < 360; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {}, target: { [motor.id]: want } }, 1 / 120);
+      expect(Math.abs(deg() - want), `turret to ${want}°`).toBeLessThan(1.5);
+    }
+    // -150 -> 170 is 40° the short way round, not 320°
     sim.dispose();
   });
 });
@@ -800,8 +865,10 @@ describe.skipIf(!real)('Live Test miter gears', () => {
     expect(c, rig.notes.join(' | ')).toBeTruthy();
     const bodyA = rig.bodies.find((x) => x.parts.some((p) => p.instanceId === 'MAG'))!;
     const bodyB = rig.bodies.find((x) => x.parts.some((p) => p.instanceId === 'MBG'))!;
-    const wA = bodyA.axis!.clone().multiplyScalar(bodyA.drive!.ratio);
-    const wB = bodyB.axis!.clone().multiplyScalar(bodyB.drive!.ratio * (bodyB.drive!.actuator === bodyA.drive!.actuator ? 1 : NaN));
+    // (each motor drives its own gear; the miter coupling says how the two turn together: ω_b = ratio · ω_a)
+    expect([c!.a, c!.b].sort()).toEqual([bodyA.id, bodyB.id].sort());
+    const wA = bodyA.axis!.clone();
+    const wB = bodyB.axis!.clone().multiplyScalar(c!.a === bodyA.id ? c!.ratio : 1 / c!.ratio);
     // outward axes: A's gear is at +Z of the apex, B's at +X
     expect(wB.dot(new Vector3(1, 0, 0))).toBeCloseTo(-wA.dot(new Vector3(0, 0, 1)), 3);
   });
@@ -1311,5 +1378,52 @@ describe.skipIf(!real)('Live Test custom parts', () => {
     }
     expect(deepest, 'the ball stops on the plate (it doesn’t sink 2 cm in, or through)').toBeGreaterThan(0.0356 * 0.95 - 0.006);
     sim.dispose();
+  });
+});
+
+describe.skipIf(!real)('Live Test swerve', () => {
+  it('4 swerve modules (a servo steers each, a motor rolls each wheel): drives, strafes without turning, and turns on the spot', async () => {
+    const frame = buildExampleRobot(cat).filter((i) => i.sku.startsWith('1120-'));
+    const parts = frame.map((inst) => ({ instanceId: inst.instanceId, sku: inst.sku, part: cat[inst.sku], inst }));
+    type B = ReturnType<typeof buildRig>['bodies'][number];
+    type A = ReturnType<typeof buildRig>['actuators'][number];
+    const bodies: B[] = [{ id: 0, parts, mass: parts.reduce((s, p) => s + p.part.massGrams, 0), parent: null, round: false, wheels: [], rollers: [], label: 'Chassis' }];
+    const actuators: A[] = [];
+    const corners = [[-144, -200], [144, -200], [-144, 200], [144, 200]];
+    corners.forEach(([x, z], k) => {
+      const c = new Vector3(x, 48, z);
+      const sid = bodies.length;
+      actuators.push({ id: actuators.length, kind: 'servo', instanceId: `S${k}`, name: 'servo', body: sid, role: 'steer', label: `Steer ${k + 1}`, freeRadS: 6, stallNm: 2.5 });
+      bodies.push({ id: sid, parts: [], mass: 0, parent: 0, axis: new Vector3(0, 1, 0), pivot: c.clone(), drive: { actuator: actuators.length - 1, ratio: 1 }, round: false, wheels: [], rollers: [], label: 'Steer' });
+      actuators.push({ id: actuators.length, kind: 'motor', instanceId: `M${k}`, name: 'motor', body: sid + 1, role: 'drive', label: `Drive ${k + 1}`, freeRadS: 32.7, stallNm: 2.4 });
+      bodies.push({
+        id: sid + 1, parts: [], mass: 0, parent: sid, axis: new Vector3(1, 0, 0), pivot: c.clone(), drive: { actuator: actuators.length - 1, ratio: 1 }, round: true, rollers: [], label: 'Drive',
+        wheels: [{ instanceId: `W${k}`, info: { radius: 48, width: 30, mecanum: 0, omni: false, squish: 1, grip: 1 }, centre: c.clone(), axle: new Vector3(1, 0, 0), steer: sid }],
+      });
+    });
+    const rig = { bodies, actuators, couplings: [], groundY: 0, mass: 6000, cog: new Vector3(0, 70, 0), drive: { kind: 'swerve' as const, wheels: 4, motors: 4 }, chains: [], notes: [], detached: [] };
+    const R = await loadRapier();
+    const run = (cmd: { fwd?: number; strafe?: number; turn?: number }, sec: number) => {
+      const sim = new Sim(R, rig, cat, () => null);
+      for (let i = 0; i < 60; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+      const p0 = sim.chassis.translation();
+      const s0 = { x: p0.x, z: p0.z };
+      for (let i = 0; i < sec * 120; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {}, ...cmd }, 1 / 120);
+      const p = sim.chassis.translation(), q = sim.chassis.rotation();
+      const { fwd, right } = sim.frontAxes();
+      const d = { x: p.x - s0.x, z: p.z - s0.z };
+      const out = { along: d.x * fwd.x + d.z * fwd.z, side: d.x * right.x + d.z * right.z, yaw: (2 * Math.atan2(q.y, q.w) * 180) / Math.PI };
+      sim.dispose();
+      return out;
+    };
+    const f = run({ fwd: 1 }, 1);
+    expect(f.along).toBeGreaterThan(0.6);
+    expect(Math.abs(f.yaw)).toBeLessThan(5);
+    const s = run({ strafe: 1 }, 1.2);
+    expect(Math.abs(s.side), JSON.stringify(s)).toBeGreaterThan(0.5);
+    expect(Math.abs(s.yaw)).toBeLessThan(8);
+    const t = run({ turn: 1 }, 0.8);
+    expect(Math.abs(t.yaw), JSON.stringify(t)).toBeGreaterThan(30);
+    expect(Math.hypot(t.along, t.side)).toBeLessThan(0.15);
   });
 });

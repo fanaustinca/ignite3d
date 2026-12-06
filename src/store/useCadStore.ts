@@ -3,11 +3,13 @@ import { temporal } from 'zundo';
 import { Quaternion, Vector3 } from 'three';
 import type { CatalogPart, PlacedInstance, Quat, Vec3 } from '../types/cad';
 import { BUILTIN_CATALOG, LOCKNUT_SKU, shcsSku } from '../data/catalog';
-import { type AssetSource } from '../services/assetLoader';
+import { peekVisual, tintVisual, type AssetSource } from '../services/assetLoader';
+import { customPartMesh, saveCustomPart } from '../services/customParts';
 import { type AssetConfig, loadAssetConfig } from '../config/assets';
 import { q4, rotateAbout, toQuat, toVec3, v3, worldSnaps, type WorldSnap } from '../lib/snap';
-import { CHAIN_KINDS, CHAIN_PITCH, chainInstance, chainKind, checkChain, isChainSku, resolveChains, sprocketOf } from '../lib/chain';
+import { CHAIN_KINDS, chainInstance, checkChain, isChainSku, isTreadSku, kindsFor, resolveChains, sprocketOf } from '../lib/chain';
 import { toothInfo } from '../lib/drive/partInfo';
+import { robotBounds } from '../lib/metrics';
 import { isShaft } from '../lib/drive/rig';
 import { addToGroup, freshInnerIds, mergeGroups, removeFromGroup, selectionGroups, takeOutSubgroup, ungroupOneLevel } from '../lib/groups';
 import { bindToShaft, boundAlong, constrainMoves, pruneBindings, refreshBindings, slideTo } from '../lib/shaftBind';
@@ -17,7 +19,7 @@ import { DEFAULT_TUBING, holderDims, missingTubingParts, tubingPart, tubingSku, 
 import { axisKey, planFasten, spreadPick, type FastenOptions, type FastenPlan, type ScrewSeg } from '../lib/fasten';
 
 export type Theme = 'dark' | 'light';
-export type Tool = 'select' | 'fasten' | 'chain' | 'tubing' | 'measure' | 'group' | 'shaft' | 'mate';
+export type Tool = 'select' | 'fasten' | 'chain' | 'tread' | 'tubing' | 'measure' | 'group' | 'shaft' | 'mate';
 export type Modal = null | 'pattern' | 'help' | 'settings' | 'bom' | 'export' | 'upload' | 'share' | 'cloud' | 'projects' | 'test' | 'tubing' | 'group';
 
 export interface Toast {
@@ -53,6 +55,8 @@ interface CadState {
   tool: Tool;
   /** Chain tool: which chain to draw, and the first sprocket picked. */
   chainSku: string;
+  /** Tread tool: which tread to lay (null: the first that fits the sprockets / pulleys clicked). */
+  treadSku: string | null;
   chainFirst: string | null;
   /** Tubing tool: the shaft clicked (and where), waiting for the tubing dialog. */
   tubingTarget: { instanceId: string; point: Vec3 } | null;
@@ -106,6 +110,12 @@ interface CadState {
   selectAll: () => void;
   toggleHidden: () => void;
   unhideAll: () => void;
+  /** Hide everything but the selection (again: show everything). */
+  isolateSelected: () => void;
+  /** Move the selection straight down / up so its lowest point is on the floor (Y = 0). */
+  dropSelectedToFloor: () => void;
+  /** Line the selection up with the first part picked: its min / centre / max along an axis (groups move whole). */
+  alignSelected: (axis: 0 | 1 | 2, mode: 'min' | 'mid' | 'max') => void;
   toggleGhost: () => void;
   /** Group the selection (2+ parts) under a name; their relative positions stay locked. */
   groupSelected: (name?: string) => void;
@@ -128,6 +138,10 @@ interface CadState {
   mirrorSelected: (axis: 'x' | 'z') => void;
   nudgeSelected: (mm: number) => void;
   rotateSelected: (deg: number) => void;
+  /** Relative move (mm, world) and turn (deg about world X, Y, Z through the selection's centre), in that order. */
+  transformSelectedBy: (move: Vec3, turnDeg: Vec3) => void;
+  /** Colour a custom part (every copy of it; null = its own colours). Saved with the part (and its cloud copy). */
+  setPartTint: (sku: string, tint: string | null) => Promise<void>;
   fastenAt: (instanceId: string, snapId: string) => FastenPlan | null;
   fastenJoint: () => number;
   /** Chain tool click on a part: first sprocket, then the second (adds the chain). */
@@ -190,6 +204,7 @@ export const useCadStore = create<CadState>()(
       snapEnabled: true,
       tool: 'select',
       chainSku: CHAIN_KINDS[0].sku,
+      treadSku: null,
       chainFirst: null,
       tubingTarget: null,
       shaftPick: null,
@@ -238,7 +253,9 @@ export const useCadStore = create<CadState>()(
       setAssetConfig: (c) => set({ assetConfig: c }),
 
       startPlacing: (sku) =>
-        sku && isChainSku(sku)
+        sku && isTreadSku(sku)
+          ? set({ placingSku: null, tool: 'tread', treadSku: sku, chainFirst: null, selection: [] })
+          : sku && isChainSku(sku)
           ? set({ placingSku: null, tool: 'chain', chainSku: sku, chainFirst: null, selection: [] })
           : set({ placingSku: sku, ghostRot: 0, ghostAnchor: 0, tool: 'select', selection: sku ? [] : get().selection }),
 
@@ -393,6 +410,53 @@ export const useCadStore = create<CadState>()(
         set((st) => ({ instances: st.instances.map((i) => (sel.has(i.instanceId) ? { ...i, hidden: !i.hidden } : i)), selection: [] }));
       },
       unhideAll: () => set((st) => ({ instances: st.instances.map((i) => (i.hidden ? { ...i, hidden: false } : i)) })),
+      isolateSelected: () => {
+        const st = get();
+        const sel = new Set(st.selection);
+        const isolated = st.instances.some((i) => i.hidden) && st.instances.every((i) => i.hidden === !sel.has(i.instanceId));
+        if (!sel.size || isolated) {
+          set({ instances: st.instances.map((i) => (i.hidden ? { ...i, hidden: false } : i)) });
+          return;
+        }
+        set({ instances: st.instances.map((i) => (sel.has(i.instanceId) === !i.hidden ? i : { ...i, hidden: !sel.has(i.instanceId) })) });
+        st.toast('Showing only the selection — Isolate again (I) shows everything', 'info');
+      },
+      dropSelectedToFloor: () => {
+        const st = get();
+        const sel = st.instances.filter((i) => st.selection.includes(i.instanceId));
+        if (!sel.length) return st.toast('Select the parts to drop to the floor first', 'info');
+        const box = robotBounds(sel.map((i) => ({ ...i, hidden: false })), st.catalog);
+        if (box.isEmpty() || Math.abs(box.min.y) < 1e-6) return;
+        st.transformSelectedBy([0, -box.min.y, 0], [0, 0, 0]);
+      },
+      alignSelected: (axis, mode) => {
+        const st = get();
+        const order = st.selection.map((id) => st.instances.find((i) => i.instanceId === id)).filter(Boolean) as PlacedInstance[];
+        if (order.length < 2) return st.toast('Align: select 2+ parts — the first one picked stays put', 'info');
+        // units that move as one: the outermost group, else the part itself
+        const unitOf = (i: PlacedInstance) => i.groupId ?? i.instanceId;
+        const units = new Map<string, PlacedInstance[]>();
+        for (const i of order) (units.get(unitOf(i)) ?? units.set(unitOf(i), []).get(unitOf(i))!).push(i);
+        const ids = [...units.keys()];
+        const val = (list: PlacedInstance[]) => {
+          const b = robotBounds(list.map((i) => ({ ...i, hidden: false })), st.catalog);
+          return mode === 'min' ? b.min.getComponent(axis) : mode === 'max' ? b.max.getComponent(axis) : (b.min.getComponent(axis) + b.max.getComponent(axis)) / 2;
+        };
+        const ref = val(units.get(ids[0])!);
+        const map: Record<string, { position: Vec3; quaternion: Quat }> = {};
+        for (const id of ids.slice(1)) {
+          const list = units.get(id)!;
+          const d = ref - val(list);
+          // (a whole group moves, even the parts of it that aren't selected)
+          const members = list[0].groupId ? st.instances.filter((i) => i.groupId === list[0].groupId) : list;
+          for (const i of members) {
+            const p = [...i.position] as Vec3;
+            p[axis] += d;
+            map[i.instanceId] = { position: p, quaternion: i.quaternion };
+          }
+        }
+        st.updateTransforms(map);
+      },
       toggleGhost: () => {
         const sel = new Set(get().selection);
         if (!sel.size) return;
@@ -574,6 +638,33 @@ export const useCadStore = create<CadState>()(
         st.updateTransforms(map);
       },
 
+      setPartTint: async (sku, tint) => {
+        const st = get();
+        const part = st.catalog[sku];
+        if (!part?.isCustom) return;
+        const next: CatalogPart = { ...part, tint: tint ?? undefined };
+        set((s2) => ({ catalog: { ...s2.catalog, [sku]: next } }));
+        const v = peekVisual(sku);
+        if (v) tintVisual(v, tint);
+        get().bumpVisuals();
+        const glb = await customPartMesh(sku);
+        if (glb) await saveCustomPart(next, glb);
+      },
+
+      transformSelectedBy: (move, turnDeg) => {
+        const st = get();
+        const sel = st.instances.filter((i) => st.selection.includes(i.instanceId));
+        if (!sel.length) return;
+        const map: Record<string, { position: Vec3; quaternion: Quat }> = {};
+        for (const i of sel) map[i.instanceId] = { position: [i.position[0] + move[0], i.position[1] + move[1], i.position[2] + move[2]], quaternion: i.quaternion };
+        const pivot = sel.reduce((a, i) => a.add(v3(map[i.instanceId].position)), new Vector3()).multiplyScalar(1 / sel.length);
+        ([[1, 0, 0], [0, 1, 0], [0, 0, 1]] as Vec3[]).forEach((ax, k) => {
+          if (!turnDeg[k]) return;
+          for (const i of sel) map[i.instanceId] = rotateAbout({ ...i, ...map[i.instanceId] }, v3(ax), pivot, (turnDeg[k] * Math.PI) / 180);
+        });
+        st.updateTransforms(map);
+      },
+
       fastenAt: (instanceId, snapId) => {
         const st = get();
         const res = planFastenAt(st.instances, st.catalog, instanceId, snapId);
@@ -607,10 +698,20 @@ export const useCadStore = create<CadState>()(
 
       chainClick: (instanceId) => {
         const st = get();
+        const treads = st.tool === 'tread';
+        const what = treads ? 'tread' : 'chain';
         const inst = instanceId ? st.instances.find((i) => i.instanceId === instanceId) : undefined;
         const sp = inst ? sprocketOf(inst, st.catalog[inst.sku]) : null;
-        if (!sp) {
-          st.toast(toothInfo(st.catalog[inst?.sku ?? ''] ?? ({ name: '' } as CatalogPart)) ? 'Chain goes on sprockets — that’s a gear or pulley.' : 'Click a sprocket (8 mm pitch).', 'info');
+        const fits = sp ? kindsFor(sp, treads) : [];
+        if (!sp || !fits.length) {
+          st.toast(
+            treads
+              ? 'Treads go on 24 mm track sprockets (goBILDA 2400 Series tracks) or timing-belt pulleys (HTD / GT2 belts).'
+              : toothInfo(st.catalog[inst?.sku ?? ''] ?? ({ name: '' } as CatalogPart))
+                ? 'Chain goes on 8 mm pitch sprockets — for track sprockets / pulleys use the Tread tool.'
+                : 'Click a sprocket (8 mm pitch).',
+            'info',
+          );
           return;
         }
         if (!st.chainFirst || st.chainFirst === instanceId) {
@@ -630,17 +731,23 @@ export const useCadStore = create<CadState>()(
         }
         const dup = resolveChains(st.instances, st.catalog).some((r) => r.resolved && new Set([r.resolved.a.inst.instanceId, r.resolved.b.inst.instanceId, a.inst.instanceId, sp.inst.instanceId]).size === 2);
         if (dup) {
-          st.toast('Those sprockets already have a chain.', 'info');
+          st.toast(`Those already have a chain or tread.`, 'info');
           set({ chainFirst: null, selection: [] });
           return;
         }
-        const c = chainInstance(a, sp, st.chainSku, uid());
+        // the chosen kind if it fits, else the first that does
+        const want = treads ? st.treadSku : st.chainSku;
+        const kind = fits.find((k) => k.sku === want) ?? fits[0];
+        const c = chainInstance(a, sp, kind.sku, uid());
         set((s2) => ({ instances: [...s2.instances, c], chainFirst: null, selection: [c.instanceId] }));
         const slack = chk.slack!;
+        const loose = slack > kind.pitch * 0.6;
+        const unit = kind.on === 'pulley' ? 'teeth' : 'links';
         st.toast(
-          `${chainKind(st.chainSku).name.includes('Steel') ? 'Steel' : 'Plastic'} chain: ${chk.links} links (${chk.links! * CHAIN_PITCH} mm)${slack > CHAIN_PITCH * 0.6 ? ` · ${slack.toFixed(1)} mm slack — add a tensioner or move a sprocket` : ' · good tension'}`,
-          slack > CHAIN_PITCH * 0.6 ? 'warn' : 'ok',
+          `${treads ? kind.name.replace(/ - \d+ Pack|, per meter|\(.*?\)/g, '').trim() : kind.name.includes('Steel') ? 'Steel chain' : 'Plastic chain'}: ${chk.links} ${unit} (${chk.links! * kind.pitch} mm)${loose ? ` · ${slack.toFixed(1)} mm slack — add a tensioner or move a ${a.kind === 'pulley' ? 'pulley' : 'sprocket'}` : ' · good tension'}`,
+          loose ? 'warn' : 'ok',
         );
+        void what;
       },
 
       clearScene: () => set({ instances: [], selection: [] }),

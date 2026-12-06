@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useCadStore } from '../store/useCadStore';
 import { massProps } from '../lib/metrics';
-import { CHAIN_KINDS } from '../lib/chain';
+import { CHAIN_KINDS, TREAD_KINDS } from '../lib/chain';
 import { APP_VERSION, TEAM_CREDIT } from '../version';
 import { useCheckStore } from '../services/robotCheck';
 import { useCloudStore } from '../services/cloud';
@@ -20,6 +20,27 @@ export function StatusBar() {
       <>
         Placing <b className="text-accent">{placing.name}</b> — click to place · <kbd>R</kbd> rotate 90° · <kbd>Shift+R</kbd> 45° · <kbd>Tab</kbd> next hole · <kbd>S</kbd> snap {st.snapEnabled ? 'on' : 'off'} ·{' '}
         <kbd>Esc</kbd> done
+      </>
+    );
+  else if (st.tool === 'tread')
+    hint = (
+      <>
+        <b className="text-accent">Tread</b> — {st.chainFirst ? 'now click the second one' : 'click a track sprocket (24 mm pitch) or a timing-belt pulley'} (in line, same pitch; any direction — flat runs work too).{' '}
+        <select
+          data-testid="tread-kind"
+          aria-label="Tread type"
+          className="field py-0 text-[11.5px]"
+          value={st.treadSku ?? ''}
+          onChange={(e) => st.set({ treadSku: e.target.value || null })}
+        >
+          <option value="">Auto (first that fits)</option>
+          {TREAD_KINDS.map((k) => (
+            <option key={k.sku} value={k.sku}>
+              {k.name.replace(/ - \d+ Pack/, '')}
+            </option>
+          ))}
+        </select>{' '}
+        <kbd>Esc</kbd> exit
       </>
     );
   else if (st.tool === 'chain')

@@ -231,7 +231,8 @@ function PartsLayer() {
 
 // ------------------------------------------------------------------ chains (drawn around their two sprockets)
 
-const linkGeo = linkGeometry();
+const linkGeos = new Map<string, ReturnType<typeof linkGeometry>>();
+const linkGeoOf = (sku: string) => linkGeos.get(sku) ?? linkGeos.set(sku, linkGeometry(chainKind(sku))).get(sku)!;
 const chainMats = new Map<string, MeshStandardMaterial>();
 const chainMat = (color: string) => chainMats.get(color) ?? chainMats.set(color, new MeshStandardMaterial({ color, metalness: 0.35, roughness: 0.5 })).get(color)!;
 
@@ -249,6 +250,7 @@ function ChainLayer() {
         <ChainMesh
           key={chain.instanceId}
           id={chain.instanceId}
+          sku={chain.sku}
           mats={resolved ? chainLinkMatrices(resolved) : danglingLinks(chain)}
           color={!resolved ? '#e5484d' : sel.has(chain.instanceId) ? '#ff6a13' : chainKind(chain.sku).color}
           ghost={chain.ghosted}
@@ -261,10 +263,11 @@ function ChainLayer() {
 /** A chain whose sprockets moved away: a short red run where it was, so it can be found and deleted. */
 function danglingLinks(chain: PlacedInstance) {
   const m = instanceMatrix(chain);
-  return Array.from({ length: 8 }, (_, k) => m.clone().multiply(new Matrix4().makeTranslation((k - 4) * 8, 0, 0)));
+  const p = chainKind(chain.sku).pitch;
+  return Array.from({ length: 8 }, (_, k) => m.clone().multiply(new Matrix4().makeTranslation((k - 4) * p, 0, 0)));
 }
 
-function ChainMesh({ id, mats, color, ghost }: { id: string; mats: Matrix4[]; color: string; ghost: boolean }) {
+function ChainMesh({ id, sku, mats, color, ghost }: { id: string; sku: string; mats: Matrix4[]; color: string; ghost: boolean }) {
   const ref = useRef<InstancedMesh>(null);
   const material = useMemo(() => (ghost ? xrayMaterial(chainMat(color)) : chainMat(color)), [color, ghost]);
   useLayoutEffect(() => {
@@ -280,7 +283,7 @@ function ChainMesh({ id, mats, color, ghost }: { id: string; mats: Matrix4[]; co
       pickables.delete(mesh);
     };
   }, [mats, id]);
-  return <instancedMesh key={mats.length} ref={ref} args={[linkGeo, material, Math.max(1, mats.length)]} frustumCulled={false} />;
+  return <instancedMesh key={mats.length} ref={ref} args={[linkGeoOf(sku), material, Math.max(1, mats.length)]} frustumCulled={false} />;
 }
 
 // ------------------------------------------------------------------ interaction (ghost, snapping, fasten, selection)
@@ -834,7 +837,7 @@ function Interaction() {
       else st.toast('Hover an M4 hole on a joint (orange rings) and click it.', 'info');
       return;
     }
-    if (st.tool === 'chain' && !st.placingSku) {
+    if ((st.tool === 'chain' || st.tool === 'tread') && !st.placingSku) {
       raycaster.setFromCamera(ndc.current, camera);
       st.chainClick(pick()?.instanceId ?? null);
       return;

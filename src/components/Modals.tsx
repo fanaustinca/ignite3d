@@ -14,6 +14,7 @@ import { clearGlbIndex, clearMissingCache, fetchStepFragments, loadFullCatalog }
 import { listCustomParts } from '../services/customParts';
 import { resetUpgradeAttempts } from '../services/visuals';
 import { loadExample } from '../lib/loadExample';
+import { EXAMPLE_KINDS } from '../lib/example';
 import { viewportBus } from '../viewport/Viewport';
 import { loadOnshapeSettings, onshapeToken, pushToOnshape, saveOnshapeSettings, startOnshapeLogin } from '../services/onshape';
 
@@ -31,6 +32,9 @@ const SHORTCUTS: [string, string][] = [
   ['F', 'Smart Fasten tool (click a hole in a joint)'],
   ['J', 'Fasten Joint: auto-screw all aligned joints of the selection'],
   ['N', 'Chain tool: click two sprockets to run a chain between them (or select two sprockets, then N)'],
+  ['Shift+N', 'Tread tool: click two track sprockets (goBILDA 24 mm tracks) or two timing-belt pulleys — any direction, flat runs too'],
+  ['/  or  Ctrl+K', 'All tools: search every tool (the toolbar shows the most used; your most used extras get pinned)'],
+  ['I', 'Isolate: show only the selection (again: show everything)'],
   ['M / Shift+M', 'Mirror selection left/right / front/back (mirrored copy)'],
   ['Ctrl+G / Ctrl+Shift+G', 'Group (and name) / ungroup a sub-assembly — with a group in the selection: add to it or merge groups'],
   ['Q', 'Group tool: drag a box round parts, then Ctrl+G'],
@@ -140,18 +144,22 @@ export function HelpModal() {
               Send feedback →
             </a>
           </div>
-          <div className="flex gap-2">
-            <Btn
-              tone="accent"
-              data-testid="help-example"
-              onClick={() => {
-                void loadExample();
-                st.set({ modal: null });
-                setTimeout(() => viewportBus.fit(), 50);
-              }}
-            >
-              Load example drivetrain
-            </Btn>
+          <div className="flex flex-wrap gap-2">
+            {EXAMPLE_KINDS.map((k, i) => (
+              <Btn
+                key={k.kind}
+                tone={i === 0 ? 'accent' : 'default'}
+                data-testid={i === 0 ? 'help-example' : `help-example-${k.kind}`}
+                title={k.blurb}
+                onClick={() => {
+                  void loadExample(k.kind);
+                  st.set({ modal: null });
+                  setTimeout(() => viewportBus.fit(), 50);
+                }}
+              >
+                {i === 0 ? `Example: ${k.name}` : k.name}
+              </Btn>
+            ))}
             <Btn onClick={() => st.set({ modal: null })}>Start building</Btn>
           </div>
         </div>

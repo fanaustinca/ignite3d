@@ -43,7 +43,7 @@ import { ensureMeshes, meshOf, withMeshBounds } from '../services/robotCheck';
 import { rigVisual } from '../services/assetLoader';
 import { drawGeometry, liteSettled } from '../services/liteMesh';
 import { instanceMatrix } from '../lib/snap';
-import { buildRig, type Actuator, type Rig, type RoleOverride, type ServoMode } from '../lib/drive/rig';
+import { armLike, buildRig, DRIVE_LABEL, type Actuator, type Rig, type RoleOverride, type ServoMode } from '../lib/drive/rig';
 import { chainKind, chainLinkMatrices, linkGeometry } from '../lib/chain';
 import { ELEMENTS, loadRapier, MM, Sim, TILE, type Commands, type ElementKind, type FieldMode, type Telemetry } from './engine';
 import { gameLayout } from './field';
@@ -114,7 +114,8 @@ function saveServoModes(r: Record<string, ServoMode>) {
 /** Speed-controlled (slider): motors spinning things, and continuous-rotation servos. */
 const speedCtl = (a: Actuator) => a.role === 'spinner' || (a.kind === 'servo' && !!a.continuous && a.role === 'arm');
 /** Angle-controlled (dial): position servos. */
-const angleCtl = (a: Actuator) => a.kind === 'servo' && !a.continuous && a.role === 'arm';
+const angleCtl = (a: Actuator) => (a.kind === 'servo' && !a.continuous && a.role === 'arm') || a.role === 'turret';
+const wrap180 = (d: number) => ((((d + 180) % 360) + 360) % 360) - 180;
 
 export default function TestDrive() {
   const close = () => useCadStore.getState().set({ modal: null });
@@ -192,7 +193,7 @@ export default function TestDrive() {
   const rolesKey = JSON.stringify([roles, servoModes]);
 
   // mechanisms the user controls (not the drivetrain)
-  const controls = useMemo(() => (rig ? rig.actuators.filter((a) => a.role === 'spinner' || a.role === 'arm') : []), [rig]);
+  const controls = useMemo(() => (rig ? rig.actuators.filter((a) => a.role === 'spinner' || a.role === 'arm' || a.role === 'turret') : []), [rig]);
   const controlsRef = useRef<Actuator[]>([]);
   controlsRef.current = controls;
 
@@ -288,7 +289,8 @@ export default function TestDrive() {
         if (gameVis) cleanup.push(() => gameVis.dispose());
         // the turret (gear-driven turret, or any motor turning something about a vertical axis): which way its shooter
         // points, so it can aim itself on the game field
-        const tAct = r.actuators.find((a) => a.role === 'arm' && r.bodies.some((b) => b.drive?.actuator === a.id && b.parts.some((p) => p.part.splitOf?.piece === 'ring')))
+        const tAct = r.actuators.find((a) => a.role === 'turret' && r.bodies.some((b) => b.drive?.actuator === a.id && b.axis && Math.abs(b.axis.y) > 0.9))
+          ?? r.actuators.find((a) => a.role === 'turret')
           ?? r.actuators.find((a) => a.role === 'arm' && r.bodies.some((b) => b.drive?.actuator === a.id && b.axis && Math.abs(b.axis.y) > 0.9));
         const tBody = tAct ? (r.bodies.filter((b) => b.drive?.actuator === tAct.id && b.axis && Math.abs(b.axis.y) > 0.9).sort((a, b) => b.parts.length - a.parts.length)[0] ?? null) : null;
         if (tAct && tBody && sim.moving.get(tBody.id)) {
@@ -397,9 +399,9 @@ export default function TestDrive() {
         }
         const S = new Matrix4().makeScale(MM, MM, MM);
         // chains: links ride round the sprockets as they turn
-        const linkGeo = linkGeometry();
         const chainMeshes = r.chains.map((c) => {
-          const mesh = new InstancedMesh(linkGeo, new MeshStandardMaterial({ color: chainKind(c.rc.chain.sku).color, metalness: 0.35, roughness: 0.5 }), c.rc.links);
+          const k = chainKind(c.rc.chain.sku);
+          const mesh = new InstancedMesh(linkGeometry(k), new MeshStandardMaterial({ color: k.tread?.pad ?? k.color, metalness: k.tread ? 0.05 : 0.35, roughness: k.tread ? 0.85 : 0.5 }), c.rc.links);
           mesh.frustumCulled = false;
           mesh.castShadow = true;
           scene.add(mesh);
@@ -584,16 +586,16 @@ export default function TestDrive() {
               // position servo: keys / pad nudge the angle it holds, at the servo's own speed
               if (Math.abs(u) > 0.1) {
                 const half = (a.rangeDeg ?? 300) / 2;
-                const step = ((a.degPerS ?? 290) / 60) * u * slow;
+                const step = ((a.role === 'turret' ? 120 : a.degPerS ?? 290) / 60) * u * slow;
                 const cur = targetsRef.current[a.id] ?? 0;
-                const next = Math.max(-half, Math.min(half, cur + step));
+                const next = a.role === 'turret' ? wrap180(cur + step) : Math.max(-half, Math.min(half, cur + step));
                 targetsRef.current = { ...targetsRef.current, [a.id]: next };
                 setTargets(targetsRef.current);
               }
               target[a.id] = targetsRef.current[a.id] ?? 0;
               return;
             }
-            act[a.id] = Math.max(-1, Math.min(1, u)) * (a.role === 'arm' && !speedCtl(a) ? 0.6 * slow : 1);
+            act[a.id] = Math.max(-1, Math.min(1, u)) * (armLike(a) && !speedCtl(a) ? 0.6 * slow : 1);
           });
           const t = turretRef.current;
           if (t && aimRef.current.on && sim.game) {
@@ -603,12 +605,22 @@ export default function TestDrive() {
             const g = aimGeom();
             if (g && !manual) {
               const a = r.actuators[t.act];
-              const d = r.bodies[t.body].drive!;
-              const wmax = Math.abs(a.freeRadS * d.ratio) || 1;
-              // power → turn rate about world up; full speed until ~0.12 s from the target, then ease in
-              const k = Math.sign(a.freeRadS * d.ratio * g.axisY) || 1;
-              const u = Math.max(-1, Math.min(1, g.err / (wmax * 0.12)));
-              act[t.act] = Math.abs(g.err) < 0.004 ? 0 : u * k;
+              if (a.role === 'turret') {
+                // the turntable angle that points the front at the target (the dial follows it)
+                const want = wrap180(((g.m.angle + g.err * (Math.sign(g.axisY) || 1)) * 180) / Math.PI);
+                target[t.act] = want;
+                if (Math.abs((targetsRef.current[t.act] ?? 0) - want) > 0.5) {
+                  targetsRef.current = { ...targetsRef.current, [t.act]: want };
+                  setTargets(targetsRef.current);
+                }
+              } else {
+                const d = r.bodies[t.body].drive!;
+                const wmax = Math.abs(a.freeRadS * d.ratio) || 1;
+                // power → turn rate about world up; full speed until ~0.12 s from the target, then ease in
+                const k = Math.sign(a.freeRadS * d.ratio * g.axisY) || 1;
+                const u = Math.max(-1, Math.min(1, g.err / (wmax * 0.12)));
+                act[t.act] = Math.abs(g.err) < 0.004 ? 0 : u * k;
+              }
             }
           }
           const c = (x: number) => Math.max(-1, Math.min(1, x)) * slow;
@@ -632,6 +644,7 @@ export default function TestDrive() {
         let teleT = 0;
         const prevChassis = new Vector3();
         const cm = new Matrix4();
+        let stepMs = 0;
         const tick = () => {
           raf = requestAnimationFrame(tick);
           const now = performance.now();
@@ -645,12 +658,17 @@ export default function TestDrive() {
           let steps = 0;
           // at most 4 physics steps a frame: if the computer can't keep up, the sim slows down a little instead of
           // the frame rate collapsing (catching up costs more steps, which makes the next frame later still)
-          while (acc >= 1 / 120 && steps < 4) {
+          // (when a step is expensive — a robot shoving a pile of balls — at most 2 a frame: the frame rate stays up and
+          // the sim runs a touch slower than real time for those moments, instead of everything stuttering)
+          const maxSteps = stepMs > 5 ? 2 : 4;
+          while (acc >= 1 / 120 && steps < maxSteps) {
+            const t0 = performance.now();
             sim.step(cmd, 1 / 120);
+            stepMs = stepMs * 0.9 + (performance.now() - t0) * 0.1;
             acc -= 1 / 120;
             steps++;
           }
-          if (steps === 4) acc = Math.min(acc, 1 / 120);
+          if (steps === maxSteps) acc = Math.min(acc, 1 / 120);
           setPad(!!navigator.getGamepads?.().some((g) => g && g.connected));
           if (balls.size !== sim.elements.length) syncBalls();
           // poses
@@ -737,8 +755,8 @@ export default function TestDrive() {
     };
   }, [rolesKey, fieldMode]);
 
-  const driveLabel = rig ? { mecanum: 'Mecanum', tank: 'Tank / differential', omni: 'Omni', 'x-drive': 'X-drive', 'swerve?': 'Swerve', none: 'No drivetrain found' }[rig.drive.kind] : '';
-  const canStrafe = rig && ['mecanum', 'omni', 'x-drive'].includes(rig.drive.kind);
+  const driveLabel = rig ? DRIVE_LABEL[rig.drive.kind] : '';
+  const canStrafe = rig && ['mecanum', 'omni', 'x-drive', 'swerve'].includes(rig.drive.kind);
 
   return (
     <div data-testid="sim" className="dark fixed inset-0 z-50 flex bg-[#1b1d22] text-[13px] text-white">
@@ -909,17 +927,18 @@ export default function TestDrive() {
                             )}
                           </div>
                           <div className="truncate text-[11px] text-white/45" title={a.name}>
-                            {a.kind === 'servo' ? (a.continuous ? 'CR servo · on / off' : `servo ${a.rangeDeg ?? 300}° · turn`) : a.role === 'spinner' ? 'on / off' : 'hold'} {pair ? <><Kbd>{pair[0].toUpperCase()}</Kbd><Kbd>{pair[1].toUpperCase()}</Kbd></> : null}
+                            {a.role === 'turret' ? 'turret · 360° · turn' : a.kind === 'servo' ? (a.continuous ? 'CR servo · on / off' : `servo ${a.rangeDeg ?? 300}° · turn`) : a.role === 'spinner' ? 'on / off' : 'hold'} {pair ? <><Kbd>{pair[0].toUpperCase()}</Kbd><Kbd>{pair[1].toUpperCase()}</Kbd></> : null}
                             {pad && PAD_LABELS[i] ? ` · pad ${PAD_LABELS[i]}` : ''}
-                            {a.role === 'arm' && !speedCtl(a) && tele?.angles[a.id] !== undefined ? ` · at ${tele.angles[a.id].toFixed(0)}°` : ''}
+                            {armLike(a) && !speedCtl(a) && tele?.angles[a.id] !== undefined ? ` · at ${(a.role === 'turret' ? wrap180(tele.angles[a.id]) : tele.angles[a.id]).toFixed(0)}°` : ''}
                             {tele?.stopped[a.id] ? <span className="text-amber-300" data-testid="sim-stop"> · hard stop</span> : ''}
                           </div>
                         </div>
                         {angleCtl(a) && (
                           <ServoDial
-                            range={a.rangeDeg ?? 300}
+                            range={a.role === 'turret' ? 360 : a.rangeDeg ?? 300}
+                            turret={a.role === 'turret'}
                             value={targets[a.id] ?? 0}
-                            actual={tele?.angles[a.id]}
+                            actual={tele?.angles[a.id] === undefined ? undefined : a.role === 'turret' ? wrap180(tele.angles[a.id]) : tele.angles[a.id]}
                             label={a.label}
                             onChange={(v) => setTargets((t) => ({ ...t, [a.id]: v }))}
                           />
@@ -992,10 +1011,11 @@ export default function TestDrive() {
                           value={own ?? 'auto'}
                           onChange={(e) => setRole(a.instanceId, e.target.value === 'auto' ? null : (e.target.value as RoleOverride))}
                         >
-                          <option value="auto">Auto ({a.role === 'spinner' ? 'intake' : a.role === 'idle' ? 'nothing' : a.role})</option>
+                          <option value="auto">Auto ({a.role === 'spinner' ? 'intake' : a.role === 'idle' ? 'nothing' : a.role === 'steer' ? 'swerve steering' : a.role})</option>
                           <option value="drive">Drive wheel</option>
                           <option value="spinner">Intake / spinner</option>
                           <option value="arm">Arm / pivot</option>
+                          <option value="turret">Turret (360°)</option>
                         </select>
                         {a.kind === 'servo' && (
                           <select
@@ -1107,8 +1127,8 @@ function tileTexture() {
 }
 
 /** A position servo's angle: drag round the dial (or type it). The arc is the servo's range; the faint hand is where it is now. */
-function ServoDial({ range, value, actual, label, onChange }: { range: number; value: number; actual?: number; label: string; onChange: (v: number) => void }) {
-  const half = Math.min(range, 359) / 2;
+function ServoDial({ range, value, actual, label, onChange, turret }: { range: number; value: number; actual?: number; label: string; onChange: (v: number) => void; turret?: boolean }) {
+  const half = turret ? 180 : Math.min(range, 359) / 2;
   const R = 26, C = 32;
   // 0° points up; positive turns clockwise on the dial
   const pt = (deg: number, r = R) => {
@@ -1125,7 +1145,7 @@ function ServoDial({ range, value, actual, label, onChange }: { range: number; v
     onChange(Math.round(Math.max(-half, Math.min(half, deg))));
   };
   const [hx, hy] = pt(value, R - 4);
-  const show = range > 359 ? `${range}° (multi-turn: drag sets −180…180)` : `${range}° range`;
+  const show = turret ? 'turret: any angle · drag the dial' : range > 359 ? `${range}° (multi-turn: drag sets −180…180)` : `${range}° range`;
   return (
     <div className="mt-1 flex items-center gap-3">
       <svg
@@ -1148,7 +1168,11 @@ function ServoDial({ range, value, actual, label, onChange }: { range: number; v
         }}
       >
         <circle cx={C} cy={C} r={R + 4} fill="rgba(255,255,255,0.05)" />
-        <path d={`M ${x0} ${y0} A ${R} ${R} 0 ${big} 1 ${x1} ${y1}`} fill="none" stroke="rgba(255,255,255,0.25)" strokeWidth={4} strokeLinecap="round" />
+        {turret ? (
+          <circle cx={C} cy={C} r={R} fill="none" stroke="rgba(255,255,255,0.25)" strokeWidth={4} />
+        ) : (
+          <path d={`M ${x0} ${y0} A ${R} ${R} 0 ${big} 1 ${x1} ${y1}`} fill="none" stroke="rgba(255,255,255,0.25)" strokeWidth={4} strokeLinecap="round" />
+        )}
         {actual !== undefined && (
           <line x1={C} y1={C} x2={pt(actual, R - 8)[0]} y2={pt(actual, R - 8)[1]} stroke="rgba(125,211,252,0.6)" strokeWidth={2} strokeLinecap="round" />
         )}

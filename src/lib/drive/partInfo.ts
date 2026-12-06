@@ -4,7 +4,7 @@ import { Vector3 } from 'three';
 import type { CatalogPart } from '../../types/cad';
 import { v3 } from '../snap';
 
-export type ToothKind = 'gear' | 'sprocket' | 'pulley' | 'miter' | 'rack';
+export type ToothKind = 'gear' | 'sprocket' | 'track' | 'pulley' | 'miter' | 'rack';
 export interface ToothInfo {
   kind: ToothKind;
   teeth: number;
@@ -21,7 +21,13 @@ const num = (re: RegExp, s: string) => {
 
 export function toothInfo(p: CatalogPart): ToothInfo | null {
   const n = p.name;
-  if (/motor|servo\b(?! gear)|bracket|turret|idler pulley|track sprocket|chain|belt(?! pulley)/i.test(n) && !/servo gear/i.test(n)) return null;
+  // 24 mm pitch track sprockets (goBILDA 2400 Series tracks)
+  if (/track sprocket/i.test(n)) {
+    const t = num(/(\d+)\s*Tooth/i, n);
+    const pitch = num(/([\d.]+)\s*mm Pitch/i, n) || 24;
+    return t > 3 ? { kind: 'track', teeth: t, r: pitch / (2 * Math.sin(Math.PI / t)), pitch } : null;
+  }
+  if (/motor|servo\b(?! gear)|bracket|turret|idler pulley|chain|belt(?! pulley)/i.test(n) && !/servo gear/i.test(n)) return null;
   const teeth = num(/(\d+)\s*(?:Tooth|T\b)/i, n.replace(/\d+\s*Tooth Spline/i, ''));
   if (!(teeth > 3)) return null;
   if (/rack/i.test(n)) return { kind: 'rack', teeth, r: Infinity, pitch: num(/MOD\s*([\d.]+)/i, n) || 0.8 };

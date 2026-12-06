@@ -22,7 +22,7 @@ import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { deleteCustomPart, listCustomParts, saveCustomPart } from './services/customParts';
 import { readHashBuild, toBuildFile } from './lib/share';
 import { download, buildStep, bomRows, buildStl, buildManifest } from './export/files';
-import { buildExampleRobot } from './lib/example';
+import { buildExampleRobot, type ExampleKind } from './lib/example';
 import { loadExample } from './lib/loadExample';
 import { ensureAllSnaps } from './services/visuals';
 import { completeOnshapeLogin, loadOnshapeSettings } from './services/onshape';
@@ -155,6 +155,7 @@ function useShortcuts() {
       if ((mod && k === 'y') || (mod && k === 'z' && e.shiftKey)) return handled(), redo();
       if (mod && k === 'g') return handled(), e.shiftKey ? st.ungroupSelected() : st.selection.length >= 2 ? st.set({ modal: 'group' }) : st.groupSelected();
       if (mod && k === 'd') return handled(), st.duplicateSelected();
+      if (mod && k === 'k') return handled(), window.dispatchEvent(new Event('ignite:tools'));
       if (mod && k === 'a') return handled(), st.selectAll();
       if (mod && k === 's') return handled(), download('ignite3d-build.json', JSON.stringify(toBuildFile(st.instances), null, 1), 'application/json');
       if (mod) return;
@@ -208,6 +209,10 @@ function useShortcuts() {
         case '?':
           st.set({ modal: 'help' });
           return;
+        case '/':
+          handled();
+          window.dispatchEvent(new Event('ignite:tools'));
+          return;
         case '.':
         case 'Home':
           viewportBus.fit();
@@ -232,6 +237,11 @@ function useShortcuts() {
           st.set({ tool: st.tool === 'fasten' ? 'select' : 'fasten', placingSku: null });
           return;
         case 'n': {
+          if (e.shiftKey) {
+            st.set({ tool: st.tool === 'tread' ? 'select' : 'tread', chainFirst: null, placingSku: null });
+            if (useCadStore.getState().tool === 'tread') st.toast('Tread: click two track sprockets (24 mm pitch) or two timing-belt pulleys', 'info');
+            return;
+          }
           // two sprockets already selected: chain them straight away
           const sel = st.selection.map((id) => st.instances.find((i) => i.instanceId === id)).filter(Boolean) as PlacedInstance[];
           if (st.tool !== 'chain' && sel.length === 2 && sel.every((i) => sprocketOf(i, st.catalog[i.sku]))) {
@@ -268,6 +278,9 @@ function useShortcuts() {
           return;
         case 'm':
           st.mirrorSelected(e.shiftKey ? 'z' : 'x');
+          return;
+        case 'i':
+          st.isolateSelected();
           return;
         case 'h':
           if (e.altKey) st.unhideAll();
@@ -306,8 +319,8 @@ function useShortcuts() {
   store: useCadStore,
   undo,
   redo,
-  buildExampleRobot: () => buildExampleRobot(useCadStore.getState().catalog),
-  loadExample: () => loadExample(),
+  buildExampleRobot: (kind?: ExampleKind) => buildExampleRobot(useCadStore.getState().catalog, kind),
+  loadExample: (kind?: ExampleKind) => loadExample(kind),
   check: {
     run: () => runRobotCheck(),
     state: () => {

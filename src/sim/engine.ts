@@ -13,7 +13,7 @@ import type RAPIER_NS from '@dimforge/rapier3d-compat';
 import { Box3, Matrix4, Quaternion, Vector3 } from 'three';
 import type { CatalogPart } from '../types/cad';
 import { instanceMatrix, q4, v3 } from '../lib/snap';
-import { isHardware, isMotor, wheelInfo, type Rig, type RigBody } from '../lib/drive/rig';
+import { armLike, isHardware, isMotor, wheelInfo, type Rig, type RigBody } from '../lib/drive/rig';
 import { spinAxisLocal, spinCentreLocal, toothInfo } from '../lib/drive/partInfo';
 import { solidBoxes } from './solid';
 import { BUILTIN_CATALOG } from '../data/catalog';
@@ -66,6 +66,10 @@ interface SimWheel {
   driven: boolean;
   /** +1 when the wheel's own axle points along its joint axis, −1 when opposite. */
   sgn: number;
+  /** swerve: the rig body that steers it (its c / a are then in the CAD frame at rest, moved by that body) */
+  steer?: number;
+  /** free wheel: rolls along f only (constrains `lat`) */
+  free?: boolean;
 }
 interface SimRoller {
   body: number;
@@ -423,7 +427,7 @@ export class Sim {
         // free mecanum / omni wheels constrain nothing)
         const e = w.info.mecanum && w.roller ? (driven ? [w.roller.clone()] : []) : w.info.omni ? (driven ? [f.clone()] : []) : driven ? [f.clone(), lat] : [lat];
         const sgn = b.axis ? Math.sign(b.axis.dot(w.axle)) || 1 : 1;
-        this.wheels.push({ c, a: w.axle.clone(), e, r, body: driven ? b.id : -1, driven, sgn });
+        this.wheels.push({ c, a: w.axle.clone(), e, r, body: driven ? b.id : -1, driven, sgn, steer: w.steer, free: !driven });
       }
     // free pivots: everything that swings with each one (its parts + whatever rides on it)
     for (const [id, m] of this.moving) {
@@ -440,7 +444,7 @@ export class Sim {
     }
     for (const [id] of this.moving)
       for (const [o, pts] of this.floorPts)
-        if (o !== id && !this.moving.get(id)!.passive && this.rig.bodies[id].drive && this.rig.actuators[this.rig.bodies[id].drive!.actuator].role === 'arm' && this.chainOf(o).has(id) && this.rig.bodies[o].round)
+        if (o !== id && !this.moving.get(id)!.passive && this.rig.bodies[id].drive && armLike(this.rig.actuators[this.rig.bodies[id].drive!.actuator]) && this.chainOf(o).has(id) && this.rig.bodies[o].round)
           this.floorPts.get(id)?.push(...pts);
     for (const b of rig.bodies) if (b.drive && b.parts.some((p) => p.part.splitOf?.piece === 'ring')) this.turretAct.add(b.drive.actuator);
     // gears / sprockets in mesh overlap by design: those bodies never stop each other
@@ -477,7 +481,7 @@ export class Sim {
     for (const [id, list] of this.armShapes) {
       const act = this.rig.actuators[this.rig.bodies[id].drive?.actuator ?? -1];
       const m = this.moving.get(id);
-      if (!m || (!m.passive && (!act || act.role !== 'arm'))) {
+      if (!m || (!m.passive && (!act || (act.role !== 'arm' && act.role !== 'turret')))) {
         this.armShapes.delete(id);
         continue;
       }
@@ -1108,6 +1112,26 @@ export class Sim {
       const rel = w.c.clone().sub(this.com);
       const V = v.clone().add(new Vector3(0, wy, 0).cross(rel));
       V.y = 0;
+      const sm = w.steer !== undefined ? this.moving.get(w.steer) : undefined;
+      if (sm) {
+        // swerve: point the wheel along V (or the opposite way, rolling backward — whichever is nearer), roll at |V|
+        const n = sm.axis.clone().normalize();
+        const f0 = w.a.clone().cross(new Vector3(0, -1, 0)).normalize();
+        const steerAct = this.rig.bodies[w.steer!].drive?.actuator;
+        if (V.length() > 1e-3 && steerAct !== undefined) {
+          const th = Math.atan2(f0.clone().cross(V).dot(n), f0.dot(V));
+          const near = (x: number) => Math.abs(Math.atan2(Math.sin(x - sm.angle), Math.cos(x - sm.angle)));
+          const want = near(th) <= near(th + Math.PI) ? th : th + Math.PI;
+          this.steerWant.set(steerAct, Math.atan2(Math.sin(want), Math.cos(want)));
+        }
+        const fNow = f0.clone().applyAxisAngle(n, sm.angle);
+        // (rolls only as fast as it points the right way: no fighting the other modules while they turn)
+        const s = -V.dot(fNow);
+        const u = s / (act.freeRadS * b.drive!.ratio * w.r * w.sgn);
+        sum[act.id] = (sum[act.id] ?? 0) + u;
+        cnt[act.id] = (cnt[act.id] ?? 0) + 1;
+        continue;
+      }
       const f = w.a.clone().cross(new Vector3(0, -1, 0)).normalize();
       const e = w.e[0];
       const fe = f.dot(e);
@@ -1186,6 +1210,40 @@ export class Sim {
     return this.parentWorld(id, cm);
   }
 
+  /** the turntable a turret actuator turns (the biggest vertical-axis body it drives) */
+  turretBody(act: number) {
+    let best: MovingBody | null = null;
+    for (const m of this.moving.values())
+      if (!m.passive && m.rig.drive?.actuator === act && (!best || Math.abs(m.axis.y) > Math.abs(best.axis.y) + 0.1 || (Math.abs(m.axis.y) > Math.abs(best.axis.y) - 0.1 && m.rig.parts.length > best.rig.parts.length))) best = m;
+    return best;
+  }
+  /** the module body a swerve steering actuator turns */
+  steerBody(act: number) {
+    for (const m of this.moving.values()) if (!m.passive && m.rig.drive?.actuator === act && Math.abs(m.axis.y) > 0.9) return m;
+    return null;
+  }
+  /** Power [-1, 1] that turns body `m` (driven by `act`) to `want` rad (eases in, no overshoot). */
+  private powerToward(act: number, m: MovingBody, want: number, wrap: boolean) {
+    const a = this.rig.actuators[act];
+    const ratio = m.rig.drive!.ratio || 1;
+    let err = want - m.angle;
+    if (wrap) err = Math.atan2(Math.sin(err), Math.cos(err));
+    const wmax = Math.abs(a.freeRadS * ratio) || 1;
+    // full speed until ~0.1 s out, then in proportion
+    const w = Math.max(-wmax, Math.min(wmax, err / 0.1));
+    return Math.abs(err) < 0.002 ? 0 : w / (a.freeRadS * ratio || 1);
+  }
+  /** swerve steering targets (rad, module body angle), set by driveIK */
+  private steerWant = new Map<number, number>();
+  /** world position / axle of a wheel now (a swerve wheel turns with its module) */
+  private wheelNow(wh: SimWheel, q: Quaternion, T: Vector3) {
+    if (wh.steer !== undefined) {
+      const m = this.moving.get(wh.steer);
+      if (m) return { c: wh.c.clone().applyMatrix4(m.world), a: wh.a.clone().transformDirection(m.world) };
+    }
+    return { c: wh.c.clone().applyQuaternion(q).add(T), a: wh.a.clone().applyQuaternion(q) };
+  }
+
   // ------------------------------------------------------------------ step
   step(cmd: Commands, dt: number) {
     // 1. actuator commands -> joint speeds
@@ -1194,6 +1252,18 @@ export class Sim {
     for (const a of this.rig.actuators) {
       if (a.role === 'drive') continue;
       power[a.id] = cmd.act[a.id] ?? 0;
+    }
+    // turret: turned to the angle asked for (deg, its turntable, 0 = as built; the short way round: it turns 360°)
+    for (const a of this.rig.actuators) {
+      if (a.role !== 'turret' || cmd.target?.[a.id] === undefined) continue;
+      const m = this.turretBody(a.id);
+      if (!m) continue;
+      power[a.id] = this.powerToward(a.id, m, (cmd.target[a.id] * Math.PI) / 180, true);
+    }
+    // swerve: each module turned to where its wheel must roll
+    for (const [act, want] of this.steerWant) {
+      const m = this.steerBody(act);
+      if (m) power[act] = this.powerToward(act, m, want, true);
     }
     this.motorPower = power;
     // chassis acceleration (free pivots feel it: an intake swings when the robot brakes)
@@ -1207,7 +1277,7 @@ export class Sim {
       const a = this.rig.actuators[d.actuator];
       let w = (power[a.id] ?? 0) * a.freeRadS * d.ratio;
       const tgt = cmd.target?.[a.id];
-      if (a.kind === 'servo' && !a.continuous && tgt !== undefined && dt > 0) {
+      if (a.kind === 'servo' && !a.continuous && tgt !== undefined && dt > 0 && a.role !== 'turret') {
         // position servo: turn toward the set angle at the servo's speed (and stop on it)
         const lim = a.rangeDeg ? ((a.rangeDeg / 2) * Math.PI) / 180 : Infinity;
         const want = Math.max(-lim, Math.min(lim, (tgt * Math.PI) / 180));
@@ -1224,7 +1294,7 @@ export class Sim {
     // hard stops: an arm that would run into the frame / a stopper / the floor stays where it is
     this.stopped = {};
     for (const a of this.rig.actuators) {
-      if (a.role !== 'arm') continue;
+      if (a.role !== 'arm' && a.role !== 'turret') continue;
       const bodies = [...this.moving.values()].filter((m) => m.rig.drive?.actuator === a.id && m.speed !== 0);
       if (!bodies.length) continue;
       // the arm moves up to where it meets the stop (not a whole step short of it)
@@ -1317,6 +1387,11 @@ export class Sim {
 
     // safety net: anything that escapes the field comes back
     for (const e of this.elements) {
+      // full CCD only while a ball is fast (a shot, a fling): a pile of slow balls doesn't pay for it every step
+      // (slow ones still have soft CCD: contacts found 3 cm ahead)
+      const v = e.body.linvel();
+      const fast = v.x * v.x + v.y * v.y + v.z * v.z > 2.25;
+      if (fast !== e.body.isCcdEnabled()) e.body.enableCcd(fast);
       const p = e.body.translation();
       if (p.y < -0.5 || Math.abs(p.x) > this.half + 0.4 || Math.abs(p.z) > this.half + 0.4) {
         e.body.setTranslation({ x: (Math.random() - 0.5) * this.half, y: 0.3, z: (Math.random() - 0.5) * this.half }, true);
@@ -1586,6 +1661,11 @@ export class Sim {
     const cap = 1.1 * this.surfaceSpeed() + 1.5; // m/s: a ball can be flicked a bit faster than the surface, not wildly so
     const ROLL = 0.6; // m/s²: Crr ≈ 0.06, foam on EVA foam tiles
     for (const e of this.elements) {
+      // a ball at rest sleeps: the physics skips it until something touches it (a field of resting balls costs nothing)
+      if (e.body.isSleeping()) {
+        this.elPrevV.set(e.id, 0);
+        continue;
+      }
       const lv = e.body.linvel(), av = e.body.angvel();
       const prev = this.elPrevV.get(e.id) ?? 0;
       // a ball caught in a gap (a spinning intake against the frame) gets kicked a new way every step: its average
@@ -1607,6 +1687,14 @@ export class Sim {
       if (p.y < e.r * 1.05 && !driven) {
         // on the floor: rolling resistance slows the roll; a ball spinning on the spot stops quickly
         const h = Math.hypot(lv.x, lv.z) * kc;
+        if (h < 0.01 && Math.abs(lv.y) < 0.02 && Math.hypot(av.x, av.y, av.z) < 0.5) {
+          // stopped: put it to sleep (setting its speed every step would keep it, and the solver, awake for ever)
+          e.body.setLinvel({ x: 0, y: 0, z: 0 }, false);
+          e.body.setAngvel({ x: 0, y: 0, z: 0 }, false);
+          e.body.sleep();
+          this.elPrevV.set(e.id, 0);
+          continue;
+        }
         const kr = h > 1e-4 ? Math.max(0, 1 - (ROLL * dt) / h) : 0;
         kh *= kr;
         kw = kr;
@@ -1643,8 +1731,7 @@ export class Sim {
     const contacts: { P: Vector3; rel: Vector3; e: Vector3; f: Vector3; s: number; driven: boolean; cap: number }[] = [];
     const onFloor: { wheel: SimWheel; c: Vector3; a: Vector3 }[] = [];
     for (const wh of this.wheels) {
-      const c = wh.c.clone().applyQuaternion(q).add(T);
-      const a = wh.a.clone().applyQuaternion(q);
+      const { c, a } = this.wheelNow(wh, q, T);
       const reach = wh.r * Math.sqrt(Math.max(0, 1 - a.y * a.y));
       if (c.y - reach > 0.004 || Math.abs(a.y) > 0.6) continue;
       onFloor.push({ wheel: wh, c, a });
@@ -1662,8 +1749,9 @@ export class Sim {
         s = (power[act.id] ?? 0) * act.freeRadS * b.drive!.ratio * wh.r * wh.sgn; // wheel surface speed (m/s), about its own axle
         cap = act.stallNm / Math.max(1e-3, Math.abs(b.drive!.ratio)) / wh.r; // stall force at the tread
       }
-      for (const eL of wh.e) {
-        const e = eL.clone().applyQuaternion(q);
+      // (a swerve wheel's directions turn with it: rolling f, gripping sideways)
+      const es = wh.steer !== undefined ? (wh.free ? [new Vector3(0, 1, 0).cross(f)] : [f.clone(), new Vector3(0, 1, 0).cross(f)]) : wh.e.map((eL) => eL.clone().applyQuaternion(q));
+      for (const e of es) {
         e.y = 0;
         if (e.lengthSq() < 1e-6) continue;
         e.normalize();
@@ -1795,7 +1883,7 @@ export class Sim {
       const a = this.rig.actuators[d.actuator];
       // a turret shows where its turntable points; other arms the angle at the motor / servo
       const table = m.rig.parts.some((p) => p.part.splitOf?.piece === 'ring');
-      if (a.role === 'arm' && (table || !this.turretAct.has(a.id))) angles[a.id] = ((table ? m.angle : m.angle / (d.ratio || 1)) * 180) / Math.PI;
+      if (armLike(a) && (table || !this.turretAct.has(a.id))) angles[a.id] = ((table ? m.angle : m.angle / (d.ratio || 1)) * 180) / Math.PI;
     }
     return { speed: Math.hypot(lv.x, lv.z), heading: (Math.atan2(f.x, f.z) * 180) / Math.PI, motors: this.motorPower, angles, pivots, tipped: up.y < 0.5, held: this.held(), stopped: { ...this.stopped } };
   }
@@ -1927,14 +2015,60 @@ function meshColliders(R: R, part: CatalogPart, inst: { position: [number, numbe
     else for (const x of piece.tris) rest.push(x);
   }
   if (rest.length) {
-    const rv = new Float32Array(rest);
-    const idx = new Uint32Array(rv.length / 3);
-    for (let i = 0; i < idx.length; i++) idx[i] = i;
+    // welded (shared corners: internal edges can be fixed) and, for a detailed print, simplified: a ball meets a few
+    // thousand triangles as well as 100 000, at a fraction of the cost
+    const { verts, idx } = collisionMesh(rest, 4000);
     // (fix internal edges: no bumps where two triangles of a flat face meet)
-    const mesh = R.ColliderDesc.trimesh(rv, idx, R.TriMeshFlags.FIX_INTERNAL_EDGES);
+    const mesh = R.ColliderDesc.trimesh(verts, idx, R.TriMeshFlags.FIX_INTERNAL_EDGES);
     if (mesh) out.push(mesh);
   }
   return out.length ? out : null;
+}
+
+/**
+ * A triangle soup (m) as an indexed mesh: corners at the same spot welded, and when it has more than `maxTris`
+ * triangles, corners within a growing grid cell (1.5 mm … 8 mm) merged (vertex clustering) until it fits.
+ */
+export function collisionMesh(soup: ArrayLike<number>, maxTris = 4000) {
+  const nT = soup.length / 9;
+  const build = (cell: number) => {
+    const key = new Map<string, number>();
+    const sum: number[] = [], cnt: number[] = [];
+    const vi = new Uint32Array(nT * 3);
+    for (let k = 0; k < nT * 3; k++) {
+      const x = soup[k * 3], y = soup[k * 3 + 1], z = soup[k * 3 + 2];
+      const q = cell > 0 ? cell : 1e-5;
+      const h = `${Math.round(x / q)},${Math.round(y / q)},${Math.round(z / q)}`;
+      let id = key.get(h);
+      if (id === undefined) {
+        id = cnt.length;
+        key.set(h, id);
+        sum.push(0, 0, 0);
+        cnt.push(0);
+      }
+      sum[id * 3] += x;
+      sum[id * 3 + 1] += y;
+      sum[id * 3 + 2] += z;
+      cnt[id]++;
+      vi[k] = id;
+    }
+    const tris: number[] = [];
+    const seen = new Set<string>();
+    for (let t = 0; t < nT; t++) {
+      const a = vi[t * 3], b = vi[t * 3 + 1], c = vi[t * 3 + 2];
+      if (a === b || b === c || a === c) continue;
+      const s = [a, b, c].sort((x, y) => x - y).join(',');
+      if (seen.has(s)) continue;
+      seen.add(s);
+      tris.push(a, b, c);
+    }
+    const verts = new Float32Array(cnt.length * 3);
+    for (let i = 0; i < cnt.length; i++) for (let j = 0; j < 3; j++) verts[i * 3 + j] = sum[i * 3 + j] / cnt[i];
+    return { verts, idx: new Uint32Array(tris) };
+  };
+  let out = build(0);
+  for (let cell = 0.0015; out.idx.length / 3 > maxTris && cell <= 0.008; cell *= 1.4) out = build(cell);
+  return out;
 }
 
 /**

@@ -113,6 +113,8 @@ export interface CatalogPart {
   priceUsd: number;
   snapPoints: SnapPoint[];
   isCustom?: boolean;
+  /** A colour picked for a custom part (overrides its mesh colours). */
+  tint?: string;
   /** Optional sub-family label used for grouping in the sidebar. */
   series?: string;
   /** Chiral partner (e.g. mecanum Left <-> Right) used by Mirror. */

@@ -37,6 +37,24 @@
 - **Turret pose:** select a gear-driven turret — the Inspector turns everything on its turntable about the turret axis,
   or "Fit in 18″" finds the angle that gets the robot inside the starting cube. Robot size treats wheels / gears as
   discs (a wheel turned on its axle no longer counts as 12 mm bigger).
+- **Tread tool (`Shift+N`):** click two compatible sprockets / pulleys and a tread runs round them — goBILDA 2400 Series
+  tracks (48 / 112 mm Grid-Track and Badlands rubber track, 24 mm pitch, on the track sprockets) or HTD / GT2 timing
+  belts on pulleys. Any configuration in line with the same pitch works, including flat (vertical-axle) runs like a
+  conveyor. A tread on the floor is a drivetrain in Live Test (tank treads, skid steer); it is in the BOM by the pack.
+- **All tools search (`/` or `Ctrl+K`):** the toolbar keeps the most used tools (and pins your own most used extras);
+  every tool — 18″ cube, mirror, isolate (`I`), drop to floor, align, screenshot (PNG of the 3D view), the example
+  drivetrains — is one search away, so nothing falls off a small laptop screen.
+- **Move / turn by (relative):** the Inspector moves the selection by X / Y / Z mm and turns it by degrees about its
+  centre (one part or many; "move back" / "turn back" undo just that step), as well as typing absolute positions.
+- **Example drivetrains (goBILDA parts only, every screw placed by Smart Fasten):** mecanum (104 mm GripForce, 40A
+  rollers), tank (96 mm Rhino), X-drive (omni wheels on corner channels turned 45° — the goBILDA hole pattern repeats every
+  45° round a bore) and tank treads (12T track sprockets + 48 mm Badlands track). All fit 18″ and have no collisions.
+- **Live Test drivetrains:** mecanum, tank, 6WD, tank treads, omni (H / +), X-drive and swerve (a motor / servo turning a
+  module about a vertical axis with a drive wheel under it: each module points where its wheel must roll).
+- **Turret motor role:** a turntable motor is "Turret" (auto for the goBILDA gear-driven turret, or pick it under Motor
+  roles): a 360° dial turns it to any angle the short way round, keys nudge it, and on the game field auto-align drives it.
+- **Colours:** REV hubs are black, 15A GripForce Gecko wheels white, the goBILDA battery mount (1209-0001-0001) comes with
+  its 12V NiMH battery in it, and any custom part can be given a colour (every copy; saved with the part and its cloud copy).
 - **Pattern (`P`):** repeat the selection N times a set distance apart along X / Y / Z, the mated hole axis, or the
   shaft the parts are on.
 - **Move arrows + rotation rings** on the selection: drag a ring to turn the part about X / Y / Z, snapping

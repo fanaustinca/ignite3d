@@ -12,7 +12,7 @@ import { Box3, Matrix4, Quaternion, Vector3 } from 'three';
 import type { CatalogPart, PlacedInstance } from '../../types/cad';
 import { distToLine, instanceMatrix, q4, v3, worldSnaps, type WorldSnap } from '../snap';
 import { plausibleMesh, spinAxisLocal, spinCentreLocal, toothCentreLocal, toothInfo, type ToothInfo } from './partInfo';
-import { isChainSku, resolveChains, type ResolvedChain } from '../chain';
+import { chainKind, isChainSku, isTreadSku, resolveChains, treadOut, type ResolvedChain } from '../chain';
 import { isGameElement } from '../gameElements';
 import { holderDims } from '../tubing';
 import { isTurret, splitTurret, turretGeom } from './turret';
@@ -119,6 +119,10 @@ export interface RigWheel {
   axle: Vector3;
   /** Roller direction at the floor for mecanum (world, at rest), unit, in the ground plane. */
   roller?: Vector3;
+  /** a contact patch of a tread (track / belt) drawn with the Tread tool: that tread's instance id */
+  tread?: string;
+  /** swerve: the body that steers this wheel (turned about a vertical axis by its own motor / servo) */
+  steer?: number;
 }
 export interface RigRoller {
   instanceId: string;
@@ -136,7 +140,8 @@ export interface Actuator {
   name: string;
   /** body that the motor output / servo spline turns (null: nothing attached) */
   body: number | null;
-  role: 'drive' | 'spinner' | 'arm' | 'idle';
+  /** turret: a turntable turned to any angle (360°, aims itself); steer: turns a swerve module's wheel */
+  role: 'drive' | 'spinner' | 'arm' | 'turret' | 'steer' | 'idle';
   label: string;
   freeRadS: number;
   stallNm: number;
@@ -161,7 +166,7 @@ export interface Rig {
   /** Robot mass (g) and centre of gravity (CAD world mm). */
   mass: number;
   cog: Vector3;
-  drive: { kind: 'mecanum' | 'tank' | 'omni' | 'x-drive' | 'swerve?' | 'none'; wheels: number; motors: number };
+  drive: { kind: DriveKind; wheels: number; motors: number };
   /** Chains drawn with the Chain tool, with the bodies of their two sprockets. */
   chains: { rc: ResolvedChain; a: number; b: number }[];
   notes: string[];
@@ -169,7 +174,20 @@ export interface Rig {
   detached: string[];
 }
 
-export type RoleOverride = 'spinner' | 'arm' | 'drive';
+export type DriveKind = 'mecanum' | 'tank' | '6wd' | 'tread' | 'omni' | 'x-drive' | 'swerve' | 'none';
+export const DRIVE_LABEL: Record<DriveKind, string> = {
+  mecanum: 'Mecanum',
+  tank: 'Tank / differential',
+  '6wd': '6-wheel tank (6WD)',
+  tread: 'Tank treads',
+  omni: 'Omni (H / + drive)',
+  'x-drive': 'X-drive',
+  swerve: 'Swerve',
+  none: 'No drivetrain found',
+};
+export type RoleOverride = 'spinner' | 'arm' | 'drive' | 'turret';
+/** an arm-like actuator: turned to a position (arm, turret, swerve steering), not spun */
+export const armLike = (a: { role: string }) => a.role === 'arm' || a.role === 'turret' || a.role === 'steer';
 /** A servo runs as continuous rotation (speed / direction) or as a normal position servo (an angle). */
 export type ServoMode = 'cr' | 'position';
 export interface RigOptions {
@@ -977,6 +995,9 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       degPerS: ss?.degPerS,
     };
   });
+  // each actuator owns its own output body (two motors on one chain / tread / gear train each keep theirs: they
+  // drive together, not one doing the work while the other reads "nothing attached")
+  for (const a of actuators) if (a.body !== null && !bodies[a.body].drive) bodies[a.body].drive = { actuator: a.id, ratio: 1 };
   // propagate drive through couplings (BFS from each actuator's output body)
   for (const a of actuators) {
     if (a.body === null) continue;
@@ -1051,6 +1072,15 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   };
   let groundY = Infinity;
   for (const n of nodes) groundY = Math.min(groundY, bottomOf(n));
+  // treads (Tread tool) on level axles: the loop's outer face is the lowest thing under its sprockets
+  const treadLoops = chains
+    .filter((c) => isTreadSku(c.rc.chain.sku) && Math.abs(c.rc.a.d.y) < 0.35)
+    .map((c) => {
+      const k = chainKind(c.rc.chain.sku);
+      const Ra = c.rc.a.r + treadOut(k), Rb = c.rc.b.r + treadOut(k);
+      return { c, k, Ra, Rb, bottom: Math.min(c.rc.a.c.y - Ra, c.rc.b.c.y - Rb) };
+    });
+  for (const t of treadLoops) groundY = Math.min(groundY, t.bottom);
   const driveFloor = new Set<string>(); // powered wheels that together carry the robot
   // the robot stands on its drive wheels: when something hangs lower in the CAD (an intake drawn dropped, a bumper
   // modelled a little low), wheels that a motor turns and that span a footprint are the floor, not that part
@@ -1143,6 +1173,29 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     }
   }
 
+  // ---- 9b. treads on the floor: contact patches at both sprockets and along the bottom run (on the sprocket bodies,
+  // which the tread couples like a chain)
+  for (const t of treadLoops) {
+    if (t.bottom > groundY + 6) continue;
+    const A = bodies[t.c.a], B = bodies[t.c.b];
+    if ((!A.axis || A.id === chassis) && (!B.axis || B.id === chassis)) continue;
+    const id = t.c.rc.chain.instanceId;
+    const info = (radius: number): WheelInfo => ({ radius, width: t.k.tread!.width, mecanum: 0, omni: false, squish: 1, grip: t.k.tread!.grip });
+    const axle = t.c.rc.a.d.clone();
+    const host = A.axis && A.id !== chassis ? A : B;
+    const sameDir = Math.sign(t.c.rc.a.d.dot(t.c.rc.b.d)) || 1;
+    if (A.axis && A.id !== chassis) A.wheels.push({ instanceId: `${id}#a`, info: info(t.Ra), centre: t.c.rc.a.c.clone(), axle, tread: id });
+    if (B.axis && B.id !== chassis) B.wheels.push({ instanceId: `${id}#b`, info: info(t.Rb), centre: t.c.rc.b.c.clone(), axle: t.c.rc.b.d.clone().multiplyScalar(sameDir), tread: id });
+    const dist = t.c.rc.a.c.distanceTo(t.c.rc.b.c);
+    const n = Math.max(0, Math.floor(dist / 90));
+    for (let k = 1; k <= n; k++) {
+      const f = k / (n + 1);
+      // (on the host sprocket's body: same surface speed when the sprockets match)
+      const r = t.Ra + (t.Rb - t.Ra) * f;
+      host.wheels.push({ instanceId: `${id}#${k}`, info: info(r), centre: t.c.rc.a.c.clone().lerp(t.c.rc.b.c, f), axle: host === A ? axle : t.c.rc.b.d.clone().multiplyScalar(sameDir), tread: id });
+    }
+  }
+
   // ---- 10. roles + labels
   const allDriven = (aid: number) => bodies.filter((b) => b.drive?.actuator === aid && b.axis && b.id !== chassis);
   const jammed: string[] = [];
@@ -1168,14 +1221,33 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       a.continuous = mode ? mode === 'cr' : /continuous|\bCR\b/i.test(a.name) || (/dual mode/i.test(a.name) && driven.some((b) => b.rollers.length) && round);
       if (a.continuous) a.rangeDeg = undefined;
     }
+    // swerve steering: turns something about a vertical axis that carries drive wheels below it
+    const carriesWheels = (top: RigBody) =>
+      bodies.some((w) => {
+        if (!w.wheels.length || w.id === top.id) return false;
+        for (let c: number | null = w.parent; c !== null; c = bodies[c].parent) if (c === top.id) return true;
+        return false;
+      });
+    const steers = driven.some((b) => b.axis && Math.abs(b.axis.y) > 0.9 && carriesWheels(b));
     if (o && o !== 'drive') a.role = o;
+    else if (steers && o !== 'drive') a.role = 'steer';
     else if (driven.some((b) => b.wheels.length)) a.role = 'drive';
-    else if (driven.some(turretRing)) a.role = 'arm';
+    else if (driven.some(turretRing)) a.role = 'turret';
     else if ((a.kind === 'motor' || a.continuous) && round) a.role = 'spinner';
     else a.role = 'arm';
   }
   const motors = actuators.filter((a) => a.role === 'drive');
   const driveWheels = bodies.flatMap((b) => b.wheels);
+  // swerve: each wheel steered by the nearest steering body above it
+  for (const b of bodies)
+    for (const w of b.wheels)
+      for (let c: number | null = b.parent; c !== null; c = bodies[c].parent) {
+        const d = bodies[c].drive;
+        if (d && actuators[d.actuator].role === 'steer') {
+          w.steer = c;
+          break;
+        }
+      }
   const robotBox = new Box3();
   for (const n of nodes) robotBox.union(n.box);
   const centre = robotBox.getCenter(new Vector3());
@@ -1195,7 +1267,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   }
   const fwdV = fwdX ? new Vector3(fSign, 0, 0) : new Vector3(0, 0, fSign);
   const rightV = new Vector3(0, 1, 0).cross(fwdV).negate(); // right = fwd × up
-  let nSpin = 0, nArm = 0, nIdle = 0, nTurret = 0, nServo = 0;
+  let nSpin = 0, nArm = 0, nIdle = 0, nTurret = 0, nServo = 0, nSteer = 0;
   for (const a of actuators) {
     const short = a.kind === 'servo' ? 'Servo' : 'Motor';
     if (a.role === 'drive') {
@@ -1221,7 +1293,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       else if (shooters.includes(a)) a.label = shooters.length > 1 ? `Shooter ${shooters.indexOf(a) + 1}` : 'Shooter';
       else if (k > 0) a.label = feeders.length > 1 ? `Transfer ${feeders.indexOf(a) + 1}` : 'Transfer';
       else a.label = `Spinner ${++nSpin}`;
-    } else if (a.role === 'arm' && allDriven(a.id).some(turretRing)) a.label = ++nTurret > 1 ? `Turret ${nTurret}` : 'Turret';
+    } else if (a.role === 'steer') a.label = `Steer ${++nSteer}`;
+    else if (a.role === 'turret') a.label = ++nTurret > 1 ? `Turret ${nTurret}` : 'Turret';
     else if (a.role === 'arm') a.label = `${a.kind === 'servo' ? 'Servo' : 'Arm'} ${++nArm}`;
     else a.label = `${short} ${++nIdle} (nothing attached)`;
   }
@@ -1332,12 +1405,15 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
 
   // ---- 11. drivetrain kind
   let kind: Rig['drive']['kind'] = 'none';
+  const plainWheels = driveWheels.filter((w) => !w.tread);
   if (driveWheels.length) {
-    if (driveWheels.every((w) => w.info.mecanum)) kind = 'mecanum';
+    if (driveWheels.filter((w) => w.steer !== undefined).length >= 2) kind = 'swerve';
+    else if (driveWheels.some((w) => w.tread)) kind = 'tread';
+    else if (driveWheels.every((w) => w.info.mecanum)) kind = 'mecanum';
     else if (driveWheels.every((w) => w.info.omni)) {
       const axles = driveWheels.map((w) => w.axle);
       kind = axles.some((a) => Math.abs(a.x) > 0.3 && Math.abs(a.z) > 0.3) ? 'x-drive' : 'omni';
-    } else kind = 'tank';
+    } else kind = plainWheels.length >= 6 ? '6wd' : 'tank';
   }
 
   // ---- 12. mass + notes
@@ -1377,7 +1453,7 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     }
   }
   // tidy: drop empty virtual bodies from the list order but keep ids stable
-  return { bodies, actuators, couplings, groundY, mass, cog, drive: { kind, wheels: driveWheels.length, motors: motors.length }, chains, notes, detached };
+  return { bodies, actuators, couplings, groundY, mass, cog, drive: { kind, wheels: plainWheels.length + new Set(driveWheels.filter((w) => w.tread).map((w) => w.tread)).size, motors: motors.length }, chains, notes, detached };
 }
 
 /**

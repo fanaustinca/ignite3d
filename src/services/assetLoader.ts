@@ -12,6 +12,7 @@ import { triangulateRecipe } from '../geometry/recipe';
 import { chainKind, isChainSku, linkGeometry } from '../lib/chain';
 import { gameElement } from '../lib/gameElements';
 import { BUILTIN_CATALOG, BUILTIN_CATALOG_VERSION } from '../data/catalog';
+import { BATTERY_BOX, BATTERY_MOUNT_SKU } from '../data/battery';
 import { pieceLabels, pieceOf, splitGeometry, type PieceLabels } from '../lib/drive/turret';
 
 export type AssetSource = 'procedural' | 'cached' | 'remote' | 'local' | 'custom' | 'loading';
@@ -142,13 +143,14 @@ export function proceduralVisual(part: CatalogPart): PartVisual {
     meshes.push({ geometry: g, material: new MeshStandardMaterial({ color: ge.color, roughness: 0.65, metalness: 0 }) });
   } else if (isChainSku(part.sku)) {
     // library picture: a short straight run of links
-    const g = linkGeometry();
-    const n = 9;
+    const kind = chainKind(part.sku);
+    const g = linkGeometry(kind);
+    const n = kind.tread ? 5 : 9;
     const pos = g.attributes.position;
     const arr = new Float32Array(pos.count * 3 * n);
     for (let k = 0; k < n; k++)
       for (let i = 0; i < pos.count; i++) {
-        arr[(k * pos.count + i) * 3] = pos.getX(i) + (k - n / 2) * 8;
+        arr[(k * pos.count + i) * 3] = pos.getX(i) + (k - n / 2) * kind.pitch;
         arr[(k * pos.count + i) * 3 + 1] = pos.getZ(i);
         arr[(k * pos.count + i) * 3 + 2] = pos.getY(i);
       }
@@ -209,17 +211,91 @@ function loader(cfg: AssetConfig) {
 }
 
 /** Soft intake wheels (intake roller wheels, Vector intake mecanum, gecko / compliant) are black rubber / silicone:
- * goBILDA's STEP colours some of their treads light grey. */
+ * goBILDA's STEP colours some of their treads light grey. 15A GripForce Gecko wheels are white silicone. */
 const SOFT_WHEEL = /intake|gecko|compliant|flex/i;
 let rubber: MeshStandardMaterial | null = null;
-export function rubberize(part: CatalogPart, v: PartVisual): PartVisual {
-  if (part.category !== 'Wheels' || !SOFT_WHEEL.test(part.name)) return v;
-  rubber ??= new MeshStandardMaterial({ color: new Color(0.06, 0.06, 0.065), metalness: 0, roughness: 0.9 });
-  for (const m of v.meshes) {
-    const c = (m.material as MeshStandardMaterial).color;
-    if (c && c.r + c.g + c.b > 0.9) m.material = rubber;
+let silicone: MeshStandardMaterial | null = null;
+/** the colours a part's meshes came with (a custom part's tint can be cleared back to them) */
+const originalMats = new WeakMap<PartVisual['meshes'][number], Material>();
+
+/** Split a mesh's triangles in two by a test on each triangle (centroid, normal): [matching, rest]. */
+function splitTris(g: BufferGeometry, test: (c: Vector3, n: Vector3) => boolean): [BufferGeometry | null, BufferGeometry | null] {
+  const src = g.index ? g.toNonIndexed() : g;
+  const pos = src.attributes.position;
+  const a: number[] = [], b: number[] = [];
+  const p0 = new Vector3(), p1 = new Vector3(), p2 = new Vector3(), c = new Vector3(), n = new Vector3();
+  for (let t = 0; t < pos.count; t += 3) {
+    p0.fromBufferAttribute(pos, t);
+    p1.fromBufferAttribute(pos, t + 1);
+    p2.fromBufferAttribute(pos, t + 2);
+    c.copy(p0).add(p1).add(p2).multiplyScalar(1 / 3);
+    n.subVectors(p1, p0).cross(p2.clone().sub(p0)).normalize();
+    (test(c, n) ? a : b).push(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z);
   }
+  const mk = (arr: number[]) => {
+    if (!arr.length) return null;
+    const out = new BufferGeometry();
+    out.setAttribute('position', new BufferAttribute(new Float32Array(arr), 3));
+    out.computeVertexNormals();
+    out.computeBoundingBox();
+    out.computeBoundingSphere();
+    return out;
+  };
+  return [mk(a), mk(b)];
+}
+
+/** A rounded block (battery pack) from min to max, as triangles. */
+function blockGeometry(min: Vector3, max: Vector3) {
+  return boxGeometry(new Box3(min, max));
+}
+
+/** Real-life colours the STEP files don't carry, and pieces they leave out. */
+export function rubberize(part: CatalogPart, v: PartVisual): PartVisual {
+  if (part.category === 'Wheels' && SOFT_WHEEL.test(part.name)) {
+    if (/gecko/i.test(part.name) && /\b15A\b/i.test(part.name)) {
+      silicone ??= new MeshStandardMaterial({ color: new Color(0.93, 0.93, 0.91), metalness: 0, roughness: 0.75 });
+      for (const m of v.meshes) m.material = silicone;
+    } else {
+      rubber ??= new MeshStandardMaterial({ color: new Color(0.06, 0.06, 0.065), metalness: 0, roughness: 0.9 });
+      for (const m of v.meshes) {
+        const c = (m.material as MeshStandardMaterial).color;
+        if (c && c.r + c.g + c.b > 0.9) m.material = rubber;
+      }
+    }
+  }
+  // REV Control / Expansion Hub: black housing, a dark-grey label on top
+  if (/^REV-31-(1595|1153)$/.test(part.sku) && v.meshes.length === 1) {
+    const g = v.meshes[0].geometry;
+    g.computeBoundingBox();
+    const top = g.boundingBox!.max.y;
+    const [label, body] = splitTris(g, (c, n) => n.y > 0.95 && c.y > top - 1.2);
+    v.meshes = [];
+    if (body) v.meshes.push({ geometry: body, material: new MeshStandardMaterial({ color: '#1d1e21', metalness: 0.05, roughness: 0.55, flatShading: true }) });
+    if (label) v.meshes.push({ geometry: label, material: new MeshStandardMaterial({ color: part.sku === 'REV-31-1595' ? '#3a3e45' : '#2c3036', metalness: 0.05, roughness: 0.4, flatShading: true }) });
+  }
+  // goBILDA battery mount: the nested 12V NiMH battery sits in it (black wrap, yellow label band)
+  if (part.sku === BATTERY_MOUNT_SKU) {
+    const mount = new MeshStandardMaterial({ color: '#2a2b2f', metalness: 0.05, roughness: 0.6, flatShading: true });
+    for (const m of v.meshes) m.material = mount;
+    const B = BATTERY_BOX;
+    v.meshes.push({ geometry: blockGeometry(new Vector3(B[0][0], B[0][1], B[0][2]), new Vector3(B[1][0], B[1][1], B[1][2])), material: new MeshStandardMaterial({ color: '#16171a', metalness: 0, roughness: 0.5, flatShading: true }) });
+    v.meshes.push({ geometry: blockGeometry(new Vector3(B[0][0] - 0.4, B[0][1] - 0.4, -18), new Vector3(B[1][0] + 0.4, B[1][1] - 6, 18)), material: new MeshStandardMaterial({ color: '#f5c518', metalness: 0, roughness: 0.45, flatShading: true }) });
+    // the XT30 lead out of one end
+    v.meshes.push({ geometry: blockGeometry(new Vector3(-5, B[0][1] + 12, B[1][2]), new Vector3(5, B[0][1] + 20, B[1][2] + 14)), material: new MeshStandardMaterial({ color: '#c8402a', metalness: 0, roughness: 0.5, flatShading: true }) });
+    for (const m of v.meshes) m.geometry.computeBoundingBox();
+    v.bounds = new Box3();
+    for (const m of v.meshes) v.bounds.union(m.geometry.boundingBox!);
+  }
+  if (part.isCustom) tintVisual(v, part.tint);
   return v;
+}
+
+/** Colour a custom part's meshes (null: back to its own colours). */
+export function tintVisual(v: PartVisual, tint: string | undefined | null) {
+  for (const m of v.meshes) {
+    if (!originalMats.has(m)) originalMats.set(m, m.material);
+    m.material = tint ? cadMaterial(tint) : originalMats.get(m)!;
+  }
 }
 
 /** Parse a .glb buffer into baked (world-transformed) geometries in millimetres. */

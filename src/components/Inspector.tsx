@@ -4,7 +4,7 @@ import { Euler, Quaternion, Vector3 } from 'three';
 import { useCadStore } from '../store/useCadStore';
 import { massProps, robotBounds, sizeCheck } from '../lib/metrics';
 import { SNAP_COLORS } from '../lib/snap';
-import { chainKind, isChainSku, resolveChains } from '../lib/chain';
+import { chainKind, isChainSku, isTreadSku, resolveChains } from '../lib/chain';
 import type { Quat, SnapType, Vec3 } from '../types/cad';
 import { Btn, Section } from './ui';
 import { boundAlong, shaftSpan } from '../lib/shaftBind';
@@ -12,6 +12,7 @@ import { selectionGroups, subgroupsOf } from '../lib/groups';
 import { fitTurret, turnTurretMap, turretInstances, turretRiders } from '../lib/turretPose';
 import { withMeshBounds } from '../services/robotCheck';
 import { loadExample } from '../lib/loadExample';
+import { EXAMPLE_KINDS } from '../lib/example';
 import { viewportBus } from '../viewport/Viewport';
 import { holderDims, tubeSizeLabel } from '../lib/tubing';
 import type { PlacedInstance } from '../types/cad';
@@ -210,18 +211,26 @@ function RobotSummary() {
           Build in chunks: drag a box with <b className="text-ink">Group</b> (<kbd>Q</kbd>) or Shift-drag, then <kbd>Ctrl+G</kbd> to name it.
         </div>
         {instances.length === 0 && (
-          <Btn
-            data-testid="load-example"
-            tone="accent"
-            className="mt-3 w-full justify-center"
-            onClick={() => {
-              void loadExample();
-              st.toast('Loaded the example drivetrain — every screw was placed by Smart Fasten.', 'ok');
-              setTimeout(() => viewportBus.fit(), 50);
-            }}
-          >
-            Load example drivetrain
-          </Btn>
+          <div className="mt-3">
+            <div className="mb-1 text-[11.5px] text-muted">Start from an example drivetrain (goBILDA parts only):</div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {EXAMPLE_KINDS.map((k, i) => (
+                <Btn
+                  key={k.kind}
+                  data-testid={i === 0 ? 'load-example' : `load-example-${k.kind}`}
+                  tone={i === 0 ? 'accent' : 'default'}
+                  className="justify-center"
+                  title={k.blurb}
+                  onClick={() => {
+                    void loadExample(k.kind);
+                    setTimeout(() => viewportBus.fit(), 50);
+                  }}
+                >
+                  {k.name}
+                </Btn>
+              ))}
+            </div>
+          </div>
         )}
         {instances.length < (st.backupBuild?.instances.length ?? 0) / 2 && st.backupBuild && (
           <Btn
@@ -302,6 +311,98 @@ function TurnBy({ axisLabel, onTurn }: { axisLabel: string; onTurn: (deg: number
         ⟳
       </Btn>
       <span className="truncate text-muted" title={axisLabel}>about {axisLabel}</span>
+    </div>
+  );
+}
+
+const TINTS = ['#ff6a13', '#e5484d', '#f5c518', '#2fb36b', '#2f7fe0', '#8a4fe0', '#ec4899', '#f2f2ee', '#8a8f98', '#2a2b2f'];
+/** Colour of a custom (printed / uploaded) part: every copy of it, saved with the part. */
+function TintPicker({ sku, tint }: { sku: string; tint?: string }) {
+  const set = (c: string | null) => void useCadStore.getState().setPartTint(sku, c);
+  return (
+    <div className="mt-2 rounded-md bg-panel-2 p-2 text-[12px]" data-testid="tint-picker">
+      <div className="mb-1 flex items-center justify-between">
+        <span className="text-muted">Colour (every copy)</span>
+        <button type="button" className="text-[11px] text-accent hover:underline disabled:opacity-40" disabled={!tint} onClick={() => set(null)} data-testid="tint-reset">
+          original
+        </button>
+      </div>
+      <div className="flex flex-wrap items-center gap-1">
+        {TINTS.map((c) => (
+          <button
+            key={c}
+            type="button"
+            title={c}
+            aria-label={`Colour ${c}`}
+            data-testid="tint-swatch"
+            onClick={() => set(c)}
+            className={`h-5 w-5 rounded-full border ${tint?.toLowerCase() === c ? 'ring-2 ring-accent ring-offset-1 ring-offset-panel' : 'border-line'}`}
+            style={{ background: c }}
+          />
+        ))}
+        <label className="ml-1 inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted" title="Any colour">
+          <input type="color" data-testid="tint-input" className="h-5 w-7 cursor-pointer border-0 bg-transparent p-0" value={tint ?? '#ff6a13'} onChange={(e) => set(e.target.value)} />
+          any
+        </label>
+      </div>
+    </div>
+  );
+}
+
+/** Move / turn by an amount (relative), for one part or a whole selection. */
+function RelativeMove() {
+  const st = useCadStore.getState;
+  const [mv, setMv] = useState<[number, number, number]>([0, 0, 0]);
+  const [rt, setRt] = useState<[number, number, number]>([0, 0, 0]);
+  const field = (v: number, on: (x: number) => void, id: string) => (
+    <input
+      data-testid={id}
+      type="number"
+      className="field w-full min-w-0 px-1.5 py-1 text-right font-mono text-[12px] num"
+      value={v}
+      onChange={(e) => on(Number(e.target.value) || 0)}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') (e.currentTarget.closest('[data-rel]')?.querySelector('button') as HTMLButtonElement | null)?.click();
+      }}
+    />
+  );
+  return (
+    <div className="mt-3 rounded-md bg-panel-2 p-2" data-testid="relative-move">
+      <div className="mb-1 text-[11px] text-muted">Move by (mm, relative)</div>
+      <div className="grid grid-cols-[1fr_1fr_1fr_auto] items-center gap-1" data-rel>
+        {[0, 1, 2].map((k) => (
+          <label key={k} className="flex items-center gap-0.5">
+            <span className={`text-[10px] font-semibold ${AXC[k]}`}>{AX[k]}</span>
+            {field(mv[k], (x) => setMv((m) => m.map((y, j) => (j === k ? x : y)) as [number, number, number]), `move-${AX[k]}`)}
+          </label>
+        ))}
+        <Btn data-testid="move-by" disabled={!mv.some(Boolean)} onClick={() => st().transformSelectedBy(mv, [0, 0, 0])}>
+          Move
+        </Btn>
+      </div>
+      <div className="mb-1 mt-2 text-[11px] text-muted">Turn by (°, about the selection’s centre)</div>
+      <div className="grid grid-cols-[1fr_1fr_1fr_auto] items-center gap-1" data-rel>
+        {[0, 1, 2].map((k) => (
+          <label key={k} className="flex items-center gap-0.5">
+            <span className={`text-[10px] font-semibold ${AXC[k]}`}>{AX[k]}</span>
+            {field(rt[k], (x) => setRt((m) => m.map((y, j) => (j === k ? x : y)) as [number, number, number]), `rot-by-${AX[k]}`)}
+          </label>
+        ))}
+        <Btn data-testid="turn-by-xyz" disabled={!rt.some(Boolean)} onClick={() => st().transformSelectedBy([0, 0, 0], rt)}>
+          Turn
+        </Btn>
+      </div>
+      <div className="mt-1 flex gap-1 text-[10.5px]">
+        <button type="button" className="text-accent hover:underline" onClick={() => st().transformSelectedBy(mv.map((x) => -x) as [number, number, number], [0, 0, 0])} disabled={!mv.some(Boolean)}>
+          move back
+        </button>
+        <span className="text-muted">·</span>
+        <button type="button" className="text-accent hover:underline" onClick={() => st().transformSelectedBy([0, 0, 0], rt.map((x) => -x) as [number, number, number])} disabled={!rt.some(Boolean)}>
+          turn back
+        </button>
+        <span className="ml-auto text-muted">Enter applies</span>
+      </div>
     </div>
   );
 }
@@ -391,14 +492,14 @@ export function Inspector() {
                 {chain ? (
                   <>
                     <div className="num font-medium">
-                      {chain.links} links · {chain.links * 8} mm · {(chain.links * chainKind(one.sku).gPerLink).toFixed(1)} g
+                      {chain.links} {chainKind(one.sku).on === 'pulley' ? 'teeth' : 'links'} · {chain.links * chainKind(one.sku).pitch} mm · {(chain.links * chainKind(one.sku).gPerLink).toFixed(1)} g
                     </div>
                     <div className="text-muted">
-                      {chain.a.teeth}T → {chain.b.teeth}T ({(chain.b.teeth / chain.a.teeth).toFixed(2)}:1){chain.slack > 4.8 ? ` · ${chain.slack.toFixed(1)} mm slack` : ' · tight'}
+                      {chain.a.teeth}T → {chain.b.teeth}T ({(chain.b.teeth / chain.a.teeth).toFixed(2)}:1){chain.slack > chainKind(one.sku).pitch * 0.6 ? ` · ${chain.slack.toFixed(1)} mm slack` : ' · tight'}
                     </div>
                   </>
                 ) : (
-                  <div className="text-danger">This chain lost its sprockets — delete it and draw it again with the Chain tool (N).</div>
+                  <div className="text-danger">This {isTreadSku(one.sku) ? 'tread' : 'chain'} lost its sprockets — delete it and draw it again with the {isTreadSku(one.sku) ? 'Tread' : 'Chain'} tool.</div>
                 )}
               </div>
             ) : (
@@ -428,6 +529,7 @@ export function Inspector() {
               </div>
             )}
             <ShaftInfo id={one.instanceId} />
+            {part.isCustom && <TintPicker sku={part.sku} tint={part.tint} />}
             {one.groupId && <div className="mt-2 text-[11.5px] text-muted">In group “{one.groupName || 'Group'}” (Ctrl+Shift+G to ungroup)</div>}
           </div>
         ) : (
@@ -461,6 +563,12 @@ export function Inspector() {
               Mated axis ({new Vector3(...one.snapAxis).toArray().map((x) => x.toFixed(2)).join(', ')}) — <kbd>[</kbd> <kbd>]</kbd> slide, <kbd>R</kbd> rotate
             </div>
           )}
+          <RelativeMove />
+        </Section>
+      )}
+      {!one && (
+        <Section title="Transform">
+          <RelativeMove />
         </Section>
       )}
       <Section title="Actions">
