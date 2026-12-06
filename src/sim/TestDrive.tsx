@@ -49,6 +49,8 @@ import { ELEMENTS, loadRapier, MM, Sim, TILE, type Commands, type ElementKind, t
 import { gameLayout, type Alliance } from './field';
 import { Match, SCORE_ROWS, type Phase, type Score } from './match';
 import { DefenseBot } from './defenseBot';
+import { AutoRunner, loadRoutine, robotPose, saveRoutine, type AutoRoutine, type Pose2 } from './auto';
+import { AutoPanel } from './AutoPanel';
 import { buildGameVisuals } from './fieldVisuals';
 import { Btn } from '../components/ui';
 import { TUBING_HOLDER_COLOR } from '../lib/tubing';
@@ -197,8 +199,17 @@ export default function TestDrive() {
   const matchOptsRef = useRef(matchOpts);
   matchOptsRef.current = matchOpts;
   const matchCtl = useRef<{ start: () => void; stop: () => void }>({ start: () => {}, stop: () => {} });
-  /** an autonomous routine run during AUTO (set by the autonomous builder): commands at t seconds into AUTO */
-  const autoRef = useRef<((t: number) => Commands | null) | null>(null);
+  // autonomous builder: the routine (saved in this browser), run now or in a match's AUTO
+  const [routine, setRoutineRaw] = useState<AutoRoutine>(loadRoutine);
+  const setRoutine = (r: AutoRoutine) => {
+    setRoutineRaw(r);
+    saveRoutine(r);
+  };
+  const routineRef = useRef(routine);
+  routineRef.current = routine;
+  const [autoStep, setAutoStep] = useState<number | null>(null);
+  const [autoStart, setAutoStart] = useState<Pose2 | null>(null);
+  const autoCtl = useRef<{ run: () => void; stop: () => void }>({ run: () => {}, stop: () => {} });
   const [best, setBest] = useState<number | null>(() => {
     try {
       const v = localStorage.getItem('ignite3d-best-match');
@@ -536,6 +547,20 @@ export default function TestDrive() {
           },
         };
         cleanup.push(dropBot);
+        // autonomous: run now (practice) or in AUTO (match)
+        const strafes = ['mecanum', 'omni', 'x-drive', 'swerve'].includes(r.drive.kind);
+        let runner: AutoRunner | null = null;
+        let matchRunner: AutoRunner | null = null;
+        autoCtl.current = {
+          run: () => {
+            if (match.running()) return;
+            runner = new AutoRunner(sim, r, routineRef.current, strafes);
+          },
+          stop: () => {
+            runner = null;
+            setAutoStep(null);
+          },
+        };
         let eventUntil = 0;
         let eventText: string | null = null;
         // POLLEN / NECTAR placed in the CAD start where they were put; otherwise a starter set round the robot
@@ -730,9 +755,16 @@ export default function TestDrive() {
             const t0 = performance.now();
             // match: the robot is held outside AUTO / TELEOP; in AUTO it runs its autonomous routine (if any)
             let cmdNow = cmd;
+            if (runner) {
+              if (runner.done) {
+                runner = null;
+                setAutoStep(null);
+              } else cmdNow = runner.cmd(1 / 120);
+            }
+            if (match.phase !== 'auto') matchRunner = null;
             if (match.running() && match.phase !== 'teleop') {
-              const auto = match.phase === 'auto' && autoRef.current ? autoRef.current(match.t) : null;
-              cmdNow = auto ?? { fwd: 0, strafe: 0, turn: 0, act: {}, target: cmd.target };
+              if (match.phase === 'auto' && !matchRunner && routineRef.current.steps.length) matchRunner = new AutoRunner(sim, r, routineRef.current, strafes);
+              cmdNow = match.phase === 'auto' && matchRunner && !matchRunner.done ? matchRunner.cmd(1 / 120) : { fwd: 0, strafe: 0, turn: 0, act: {}, target: cmd.target };
             }
             if (bot && match.running()) bot.update(1 / 120);
             sim.step(cmdNow, 1 / 120);
@@ -797,6 +829,12 @@ export default function TestDrive() {
           if (now - teleT > 120) {
             teleT = now;
             setTele(sim.telemetry());
+            const running = runner ?? (match.phase === 'auto' ? matchRunner : null);
+            setAutoStep(running && !running.done ? running.step : null);
+            if (!running) {
+              const p = robotPose(sim);
+              setAutoStart((o) => (o && Math.abs(o.x - p.x) < 0.3 && Math.abs(o.y - p.y) < 0.3 && Math.abs(o.h - p.h) < 1 ? o : p));
+            }
             if (match.phase !== 'idle') {
               const sc = match.final ?? match.totals(sim);
               setMatchUi({ phase: match.phase, clock: match.clock(), score: sc, event: eventText });
@@ -829,7 +867,7 @@ export default function TestDrive() {
         prevChassis.copy(c0);
         raf = requestAnimationFrame(tick);
         setStatus({ phase: 'ready', msg: '' });
-        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read, cam, orbit, setFollow, renderer, scene, Plane, groups, match, matchCtl, bot: () => bot };
+        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read, cam, orbit, setFollow, renderer, scene, Plane, groups, match, matchCtl, bot: () => bot, autoCtl };
 
         cleanup.push(() => {
           ro.disconnect();
@@ -1003,7 +1041,7 @@ export default function TestDrive() {
                     </Btn>
                   )}
                   <div className="mt-1 text-[10.5px] text-white/40">
-                    0:30 AUTO ({autoRef.current ? 'runs your autonomous' : 'no autonomous yet: the robot waits'}), 0:08, 2:00 TELEOP. Scored by the BIOBUZZ manual: LEAVE 3, PARK 5, TIP 20, up CELL 2, FLOWER 2, bottom NECTAR 5, GARDEN 1.
+                    0:30 AUTO ({routine.steps.length ? `runs your ${routine.steps.length}-step autonomous` : 'no autonomous yet: the robot waits'}), 0:08, 2:00 TELEOP. Scored by the BIOBUZZ manual: LEAVE 3, PARK 5, TIP 20, up CELL 2, FLOWER 2, bottom NECTAR 5, GARDEN 1.
                   </div>
                   {matchUi.phase === 'post' && matchUi.score && (
                     <table className="mt-2 w-full text-[11.5px] num" data-testid="sim-match-results">
@@ -1059,6 +1097,21 @@ export default function TestDrive() {
               )}
               {turret && fieldMode === 'practice' && <p className="mt-1 text-[11px] text-white/45">Switch to the game field to pick the turret’s front and let it auto-align on a HIVE or FLOWER.</p>}
             </section>
+
+            {rig.drive.motors > 0 && (
+              <AutoPanel
+                routine={routine}
+                setRoutine={setRoutine}
+                mechs={controls.filter((a) => a.role !== 'turret').map((a) => a.label)}
+                hasTurret={controls.some((a) => a.role === 'turret')}
+                canStrafe={!!canStrafe}
+                start={autoStart}
+                runningStep={autoStep}
+                onRun={() => autoCtl.current.run()}
+                onStop={() => autoCtl.current.stop()}
+                game={fieldMode === 'game'}
+              />
+            )}
 
             <section className="rounded-lg bg-white/5 p-3" data-testid="sim-mechanisms">
               <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-white/50">Mechanisms</div>

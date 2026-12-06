@@ -1546,3 +1546,62 @@ describe.skipIf(!real)('match practice (BIOBUZZ scoring)', () => {
     sim.dispose();
   });
 });
+
+describe.skipIf(!real)('autonomous builder', () => {
+  const run = async (kind: 'mecanum' | 'tank', steps: import('../../sim/auto').AutoStep[], sec = 12) => {
+    const { AutoRunner, plan, robotPose } = await import('../../sim/auto');
+    const list = buildExampleRobot(cat, kind);
+    const rig = buildRig(list, cat);
+    const R = await loadRapier();
+    const sim = new Sim(R, rig, cat, () => null);
+    sim.removeElements();
+    for (let i = 0; i < 60; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    const start = robotPose(sim);
+    const want = plan({ steps }, start).at(-1)!.pose;
+    const runner = new AutoRunner(sim, rig, { steps }, kind === 'mecanum');
+    let t = 0;
+    while (!runner.done && t < sec) {
+      sim.step(runner.cmd(1 / 120), 1 / 120);
+      t += 1 / 120;
+    }
+    const got = robotPose(sim);
+    sim.dispose();
+    return { want, got, t, done: runner.done };
+  };
+  const herr = (a: number, b: number) => Math.abs(((((a - b + 180) % 360) + 360) % 360) - 180);
+  it('mecanum: drive, turn, strafe and drive-to-point end where the plan says (within 1.5 in / 4°)', async () => {
+    const r = await run('mecanum', [
+      { kind: 'drive', inches: 24, speed: 0.8 },
+      { kind: 'turn', deg: 90, speed: 0.8 },
+      { kind: 'strafe', inches: 12, speed: 0.8 },
+      { kind: 'wait', seconds: 0.3 },
+      { kind: 'goto', x: -10, y: 20, heading: 45, speed: 0.8 },
+    ]);
+    expect(r.done, JSON.stringify(r)).toBe(true);
+    expect(Math.hypot(r.got.x - r.want.x, r.got.y - r.want.y), JSON.stringify(r)).toBeLessThan(1.5);
+    expect(herr(r.got.h, r.want.h)).toBeLessThan(4);
+  });
+  it('tank: drives and turns to a point without strafing', async () => {
+    const r = await run('tank', [
+      { kind: 'drive', inches: 20, speed: 0.8 },
+      { kind: 'goto', x: 0, y: 24, heading: 90, speed: 0.7 },
+    ], 15);
+    expect(r.done, JSON.stringify(r)).toBe(true);
+    expect(Math.hypot(r.got.x - r.want.x, r.got.y - r.want.y), JSON.stringify(r)).toBeLessThan(2);
+    expect(herr(r.got.h, r.want.h), JSON.stringify(r)).toBeLessThan(5);
+  });
+  it('exports a RoadRunner 1.0 OpMode with every move and mechanism', async () => {
+    const { toJava } = await import('../../sim/auto');
+    const j = toJava(
+      { steps: [{ kind: 'drive', inches: 24, speed: 1 }, { kind: 'mech', label: 'Intake', power: 1, seconds: 1.5, wait: true }, { kind: 'turn', deg: -90, speed: 1 }, { kind: 'turret', deg: 45 }] },
+      { x: -50, y: 0, h: 0 },
+      { name: 'Red Auto', strafes: true, mechanisms: ['Intake'] },
+    );
+    expect(j).toContain('public class RedAuto extends LinearOpMode');
+    expect(j).toContain('MecanumDrive drive = new MecanumDrive(hardwareMap, beginPose)');
+    expect(j).toContain('.strafeToLinearHeading(new Vector2d(-26.0, 0.0), Math.toRadians(0.0))');
+    expect(j).toContain('hardwareMap.get(DcMotorEx.class, "intake")');
+    expect(j).toContain('.turnTo(Math.toRadians(-90.0))');
+    expect(j).toContain('turretTo(45.0)');
+  });
+});

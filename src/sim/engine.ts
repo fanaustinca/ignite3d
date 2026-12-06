@@ -1762,8 +1762,11 @@ export class Sim {
     const mu = 1.0;
     const Jsum = new Vector3(), Lsum = new Vector3();
     const acc = new Float64Array(contacts.length);
+    // (forward on even passes, backward on odd: a fixed order hands the first wheels all the friction and a skid-steer
+    // turning on the spot would wander off sideways)
     for (let it = 0; it < 6; it++)
-      for (let k = 0; k < contacts.length; k++) {
+      for (let kk = 0; kk < contacts.length; kk++) {
+        const k = it % 2 ? contacts.length - 1 - kk : kk;
         const c = contacts[k];
         const vp = v.clone().add(w.clone().cross(c.rel));
         // contact velocity along e must equal −s·(f·e) (wheel surface moving the other way)
