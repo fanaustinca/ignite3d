@@ -32,6 +32,8 @@
 - **Group editing without breaking groups:** select a group, Shift+click more parts or groups and press `Ctrl+G` to add
   them to that group, or merge groups (each one is kept inside the merged group and can be taken back out from the
   Groups list; Ungroup splits a merged group back into its groups). Alt+click one part of a group to take just it out.
+- **Mate faces (`U`):** for custom parts at odd angles — click a face of the part to move, then the face it sits flat
+  on (any angle); it lands flush, and R / Shift+R or the Inspector's "Turn … °" (any angle) spin it about that face.
 - **Pattern (`P`):** repeat the selection N times a set distance apart along X / Y / Z, the mated hole axis, or the
   shaft the parts are on.
 - **Move arrows + rotation rings** on the selection: drag a ring to turn the part about X / Y / Z, snapping
@@ -88,6 +90,9 @@
   HIVES (7 POLLEN at rest in the up CELL hold, the 8th tips it), four FLOWERS, POLLEN and NECTAR, live ball counts and
   tips. Turrets get Turret aim: pick the turret's front, choose a HIVE or the nearest FLOWER, and Auto-align (`V`) keeps it
   pointed there while you drive.
+- **Live Test collisions:** printed parts are split into their closed convex blocks, each a solid collider (a squeezed
+  ball can't slip through a thin printed plate); the gear-driven turret's turntable and base are
+  solid rings round the open 105 mm bore. No shadows (they cost about half the frame rate).
 - **Printed parts that just sit on something** (a turret top on the turntable, a turret base on a block) ride with it
   in Live Test even when their holes don't line up with its holes — they no longer hang off the one shaft through them.
 - **Custom parts:** upload `.glb`/`.stl`, click to tag holes (auto-centres on round holes, detects

@@ -17,7 +17,7 @@ import { DEFAULT_TUBING, holderDims, missingTubingParts, tubingPart, tubingSku, 
 import { axisKey, planFasten, spreadPick, type FastenOptions, type FastenPlan, type ScrewSeg } from '../lib/fasten';
 
 export type Theme = 'dark' | 'light';
-export type Tool = 'select' | 'fasten' | 'chain' | 'tubing' | 'measure' | 'group' | 'shaft';
+export type Tool = 'select' | 'fasten' | 'chain' | 'tubing' | 'measure' | 'group' | 'shaft' | 'mate';
 export type Modal = null | 'pattern' | 'help' | 'settings' | 'bom' | 'export' | 'upload' | 'share' | 'cloud' | 'projects' | 'test' | 'tubing' | 'group';
 
 export interface Toast {
@@ -58,6 +58,8 @@ interface CadState {
   tubingTarget: { instanceId: string; point: Vec3 } | null;
   /** Shaft tool: the shaft picked first (the next parts clicked go onto it). */
   shaftPick: string | null;
+  /** Mate faces tool: the face picked on the part that moves (world mm). */
+  mateFrom: { instanceId: string; point: Vec3; normal: Vec3 } | null;
   /** Last tubing settings (remembered in this browser). */
   tubingSpec: TubingSpec;
   /** Measure tool: two points (world mm); `active` is the one the arrows / arrow keys move. */
@@ -93,6 +95,8 @@ interface CadState {
   /** Shaft tool click: a shaft picks it (or takes the selected parts), a part goes onto the picked shaft / comes off. */
   shaftClick: (instanceId: string | null) => void;
   unbindSelected: () => void;
+  /** Mate faces: move `from`'s part (its group / the selection) so its picked face sits flat on `to`'s face. */
+  mateFaces: (from: { instanceId: string; point: Vec3; normal: Vec3 }, to: { point: Vec3; normal: Vec3 }) => void;
   /** Pattern tool: copy the selection `count - 1` more times, `spacing` mm apart along an axis. */
   patternSelected: (count: number, spacing: number, axis: PatternAxis) => number;
   /** Move a bound part to `along` mm on its shaft. */
@@ -189,6 +193,7 @@ export const useCadStore = create<CadState>()(
       chainFirst: null,
       tubingTarget: null,
       shaftPick: null,
+      mateFrom: null,
       tubingSpec: (() => {
         try {
           const t = JSON.parse(localStorage.getItem('ignite3d-tubing') ?? 'null');
@@ -319,6 +324,26 @@ export const useCadStore = create<CadState>()(
         set({ instances: all, selection: [...st.selection, ...added.map((a) => a.instanceId)] });
         st.toast(`Patterned ${src.length} part${src.length > 1 ? 's' : ''} × ${n}, ${spacing} mm apart`, 'ok');
         return added.length;
+      },
+      mateFaces: (from, to) => {
+        const st = get();
+        const fromInst = st.instances.find((i) => i.instanceId === from.instanceId);
+        if (!fromInst) return;
+        // what moves: the selection if the picked part is in it, else the part's group
+        const ids = st.selection.includes(from.instanceId) ? new Set(st.selection) : new Set(st.instances.filter((i) => i.instanceId === from.instanceId || (fromInst.groupId && i.groupId === fromInst.groupId)).map((i) => i.instanceId));
+        const n1 = v3(from.normal).normalize(), n2 = v3(to.normal).normalize();
+        const q = new Quaternion().setFromUnitVectors(n1, n2.clone().negate());
+        const p1 = v3(from.point), p2 = v3(to.point);
+        const map: Record<string, { position: Vec3; quaternion: Quat }> = {};
+        for (const i of st.instances) {
+          if (!ids.has(i.instanceId)) continue;
+          const pos = v3(i.position).sub(p1).applyQuaternion(q).add(p2);
+          map[i.instanceId] = { position: toVec3(pos), quaternion: toQuat(q.clone().multiply(q4(i.quaternion)).normalize()) };
+        }
+        st.updateTransforms(map);
+        // R / Shift+R / the Inspector's turn now spin it about the face normal, through the mated point
+        set((s2) => ({ instances: s2.instances.map((i) => (ids.has(i.instanceId) ? { ...i, snapAxis: toVec3(n2), snapPivot: toVec3(p2) } : i)), selection: [...ids], mateFrom: null }));
+        st.toast(`Mated ${ids.size} part${ids.size > 1 ? 's' : ''} face to face — R turns ${ids.size > 1 ? 'them' : 'it'} about that face (Shift+R 45°, or type an angle in the Inspector); Fasten / J once holes line up`, 'ok');
       },
       unbindSelected: () => {
         const sel = new Set(get().selection);
@@ -640,6 +665,7 @@ useCadStore.subscribe((s, p) => {
     if (p.tool === 'measure' && (s.measure.a || s.measure.b)) useCadStore.setState({ measure: { a: null, b: null, active: null } });
     if (p.tool === 'tubing' && s.tubingTarget && s.modal !== 'tubing') useCadStore.setState({ tubingTarget: null });
     if (p.tool === 'shaft' && s.shaftPick) useCadStore.setState({ shaftPick: null });
+    if (p.tool === 'mate' && s.mateFrom) useCadStore.setState({ mateFrom: null });
   }
   if (s.instances === p.instances && s.catalog === p.catalog) return;
   const missing = missingTubingParts(

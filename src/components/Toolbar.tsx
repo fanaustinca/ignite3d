@@ -30,6 +30,7 @@ import {
   BoxSelect,
   GitCommitHorizontal,
   Columns3,
+  Layers2,
 } from 'lucide-react';
 import { useStore } from 'zustand';
 import { redo, undo, useCadStore } from '../store/useCadStore';
@@ -96,6 +97,11 @@ export function Toolbar() {
           <GitCommitHorizontal size={16} />
         </Btn>
       </Tip>
+      <Tip label="Mate faces — click a face of the part to move, then the face it should sit flat on (any angle); R then turns it about that face" keys="U">
+        <Btn data-testid="tool-mate" active={s.tool === 'mate'} onClick={() => s.set({ tool: s.tool === 'mate' ? 'select' : 'mate', mateFrom: null, placingSku: null })} aria-label="Mate faces tool">
+          <Layers2 size={16} />
+        </Btn>
+      </Tip>
       <Tip label="Pattern — repeat the selected parts N times along an axis or their shaft" keys="P">
         <Btn data-testid="tool-pattern" disabled={!s.selection.length} onClick={() => s.set({ modal: 'pattern' })} aria-label="Pattern tool">
           <Columns3 size={16} />
@@ -160,18 +166,21 @@ export function Toolbar() {
           </Btn>
         </Tip>
       </span>
+      {/* (B / C toggle these; on narrower screens the toolbar keeps its room for the tools) */}
+      <span className="hidden min-[2140px]:contents">
       <Tip label='18" sizing cube' keys="B">
         <Btn data-testid="sizing-toggle" active={s.showSizingCube} onClick={() => s.set({ showSizingCube: !s.showSizingCube })}>
           <Box size={16} />
-          <span className="hidden min-[2100px]:inline">18″</span>
+          <span className="hidden min-[2500px]:inline">18″</span>
         </Btn>
       </Tip>
       <Tip label="Center of gravity" keys="C">
         <Btn active={s.showCoG} onClick={() => s.set({ showCoG: !s.showCoG })}>
           <Crosshair size={16} />
-          <span className="hidden min-[2100px]:inline">CoG</span>
+          <span className="hidden min-[2500px]:inline">CoG</span>
         </Btn>
       </Tip>
+      </span>
       <Tip label="Robot Check — collisions, joints & screws, tip-over stability" keys="K">
         <Btn data-testid="open-check" active={check.open} onClick={() => check.set({ open: !check.open, focus: null })} className="relative">
           <ShieldCheck size={16} />
@@ -214,13 +223,13 @@ export function Toolbar() {
       <Tip label="Missing a part? Request it">
         <a data-testid="part-request-link" href={PART_REQUEST_FORM} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[12.5px] font-medium text-ink hover:bg-panel-2">
           <PackagePlus size={16} />
-          <span className="hidden min-[2300px]:inline">Request a part</span>
+          <span className="hidden min-[2600px]:inline">Request a part</span>
         </a>
       </Tip>
       <Tip label="Send feedback / report a bug">
         <a data-testid="feedback-link" href={FEEDBACK_FORM} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[12.5px] font-medium text-ink hover:bg-panel-2">
           <MessageSquare size={16} />
-          <span className="hidden min-[2300px]:inline">Feedback</span>
+          <span className="hidden min-[2600px]:inline">Feedback</span>
         </a>
       </Tip>
       </span>

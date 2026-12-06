@@ -670,6 +670,12 @@ function Interaction() {
       return;
     }
     viewportBus.measureHover = null;
+    if (st.tool === 'mate' && !st.placingSku) {
+      setMarkers([]);
+      showTarget(null);
+      gl.domElement.style.cursor = hovPart ? 'crosshair' : 'default';
+      return;
+    }
     if (st.tool === 'shaft' && !st.placingSku) {
       setMarkers([]);
       showTarget(null);
@@ -834,6 +840,22 @@ function Interaction() {
     if (st.tool === 'shaft' && !st.placingSku) {
       raycaster.setFromCamera(ndc.current, camera);
       st.shaftClick(pick()?.instanceId ?? null);
+      return;
+    }
+    if (st.tool === 'mate' && !st.placingSku) {
+      const hit = pick();
+      if (!hit?.instanceId) return st.toast('Mate faces: click a face of the part to move, then the face it should sit flat on.', 'info');
+      const from = st.mateFrom;
+      if (!from) {
+        st.set({ mateFrom: { instanceId: hit.instanceId, point: toVec3(hit.point), normal: toVec3(hit.normal) } });
+        if (!st.selection.includes(hit.instanceId)) st.select([hit.instanceId]);
+        return st.toast('Now click the face it should sit flat against (any angle)', 'info');
+      }
+      const inst = st.instances.find((i) => i.instanceId === from.instanceId);
+      const moving = new Set(useCadStore.getState().selection);
+      if (hit.instanceId === from.instanceId || moving.has(hit.instanceId) || (inst?.groupId && st.instances.find((i) => i.instanceId === hit.instanceId)?.groupId === inst.groupId))
+        return st.toast('Pick a face on a different part (not one that moves with it)', 'warn');
+      st.mateFaces(from, { point: toVec3(hit.point), normal: toVec3(hit.normal) });
       return;
     }
     if (st.tool === 'tubing' && !st.placingSku) {

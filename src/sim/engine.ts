@@ -16,6 +16,8 @@ import { instanceMatrix, q4, v3 } from '../lib/snap';
 import { isHardware, isMotor, wheelInfo, type Rig, type RigBody } from '../lib/drive/rig';
 import { spinAxisLocal, spinCentreLocal, toothInfo } from '../lib/drive/partInfo';
 import { solidBoxes } from './solid';
+import { BUILTIN_CATALOG } from '../data/catalog';
+import { turretGeom } from '../lib/drive/turret';
 import { GAME_ELEMENTS } from '../lib/gameElements';
 import { holderDims, type TubingSpec } from '../lib/tubing';
 
@@ -355,7 +357,7 @@ export class Sim {
         const roundStill = !roundOnAxis && (!!wiStill || /\b(REX|D|round)\s+shaft\b/i.test(p.part.name));
         // an uploaded part (a printed ramp, a curved guide) is often sloped or curved: as boxes it would be a staircase
         // that stops a ball dead, so balls meet its real surface
-        const elemCols = roundOnAxis && owner !== chassis.id ? roundCollider(R, p.part, p.inst) : roundStill ? roundCollider(R, p.part, p.inst) : p.part.isCustom ? (meshColliders(R, p.part, p.inst, meshOf) ?? boxColliders(R, p.part, p.inst, meshOf)) : boxColliders(R, p.part, p.inst, meshOf);
+        const elemCols = p.part.splitOf && p.part.splitOf.piece !== 'pinion' ? turretColliders(R, p.part, p.inst) : roundOnAxis && owner !== chassis.id ? roundCollider(R, p.part, p.inst) : roundStill ? roundCollider(R, p.part, p.inst) : p.part.isCustom ? (meshColliders(R, p.part, p.inst, meshOf) ?? boxColliders(R, p.part, p.inst, meshOf)) : boxColliders(R, p.part, p.inst, meshOf);
         const frE = roundStill ? (wiStill ? 1.2 : 0.3) : fr;
         for (const d of elemCols ?? (hull ? [hull] : [])) {
           d.setFriction(frE).setFrictionCombineRule(R.CoefficientCombineRule.Min).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, ELEM));
@@ -1487,6 +1489,8 @@ export class Sim {
       const col = e.body.collider(0);
       if (!col) continue;
       const p = e.body.translation();
+      // (a ball nowhere near the robot can't be pinched by it: skip the contact walk)
+      if (Math.hypot(p.x - comW.x, p.z - comW.z) > this.reach + e.r + 0.05) continue;
       this.world.contactPairsWith(col, (other) => {
         const par = other.parent();
         if (!par || !robot.has(par.handle)) return;
@@ -1848,6 +1852,39 @@ function hullDesc(R: R, part: CatalogPart, inst: { position: [number, number, nu
 const IDENT = new Matrix4();
 
 /** Solid boxes for a part (see solid.ts), as colliders in CAD world metres. Null without a mesh. */
+/**
+ * The gear-driven turret's turntable and base as solid rings round the 105 mm bore (a ball goes up through the middle,
+ * nothing sinks into them); the base also has its pinion end. (A disc or a few voxel boxes filled the bore in.)
+ */
+function turretColliders(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }) {
+  const src = BUILTIN_CATALOG.find((x) => x.sku === part.splitOf!.sku);
+  const b = part.bounds;
+  if (!src?.bounds || !b) return null;
+  const g = turretGeom(src);
+  const M = instanceMatrix(inst);
+  const q = q4(inst.quaternion);
+  const out: ReturnType<typeof R.ColliderDesc.cuboid>[] = [];
+  const add = (cx: number, cy: number, cz: number, hx: number, hy: number, hz: number, yaw: number) => {
+    const c = new Vector3(cx, cy, cz).applyMatrix4(M).multiplyScalar(MM);
+    const qq = q.clone().multiply(new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), yaw));
+    out.push(R.ColliderDesc.cuboid(hx * MM, hy * MM, hz * MM).setTranslation(c.x, c.y, c.z).setRotation({ x: qq.x, y: qq.y, z: qq.z, w: qq.w }));
+  };
+  const BORE = 52.5;
+  const rOut = part.splitOf!.piece === 'ring' ? g.ringR + 4 : g.ringR + 6;
+  const y0 = b[0][1], y1 = b[1][1];
+  const N = 16, rm = (BORE + rOut) / 2, seg = Math.PI * rm / N;
+  for (let k = 0; k < N; k++) {
+    const a = ((k + 0.5) / N) * 2 * Math.PI;
+    add(g.ring.x + Math.cos(a) * rm, (y0 + y1) / 2, g.ring.z + Math.sin(a) * rm, (rOut - BORE) / 2, (y1 - y0) / 2, seg * 0.55, -a);
+  }
+  // the base's pinion end (past the ring)
+  if (part.splitOf!.piece === 'base') {
+    const x0 = g.ring.x + rOut, x1 = src.bounds[1][0];
+    if (x1 > x0) add((x0 + x1) / 2, (y0 + y1) / 2, 0, (x1 - x0) / 2, (y1 - y0) / 2, (src.bounds[1][2] - src.bounds[0][2]) / 2, 0);
+  }
+  return out;
+}
+
 function boxColliders(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
   const tri = meshOf(part)?.triangles;
   if (!tri || tri.length < 36) return null;
@@ -1878,10 +1915,103 @@ function meshColliders(R: R, part: CatalogPart, inst: { position: [number, numbe
     v[i + 1] = w.y;
     v[i + 2] = w.z;
   }
-  const idx = new Uint32Array(tri.length / 3);
-  for (let i = 0; i < idx.length; i++) idx[i] = i;
-  const mesh = R.ColliderDesc.trimesh(v, idx);
-  return mesh ? [mesh] : null;
+  // a closed convex piece of the mesh (a printed plate, a rib, a block) is a solid: a ball pressed into it is pushed back
+  // out the side it came from. A thin plate as bare triangles lets a squeezed ball slip through it.
+  const out: ReturnType<typeof R.ColliderDesc.trimesh>[] = [];
+  const rest: number[] = [];
+  for (const piece of meshPieces(v)) {
+    // (only blocks big in two directions — plates, trays, walls: the narrow strips a curved hood or tube is made of
+    // stay one smooth triangle surface, or a ball sliding round the curve catches on every strip's edge)
+    const hull = piece.convex && piece.span >= 0.02 ? R.ColliderDesc.convexHull(piece.points) : null;
+    if (hull) out.push(hull);
+    else for (const x of piece.tris) rest.push(x);
+  }
+  if (rest.length) {
+    const rv = new Float32Array(rest);
+    const idx = new Uint32Array(rv.length / 3);
+    for (let i = 0; i < idx.length; i++) idx[i] = i;
+    // (fix internal edges: no bumps where two triangles of a flat face meet)
+    const mesh = R.ColliderDesc.trimesh(rv, idx, R.TriMeshFlags.FIX_INTERNAL_EDGES);
+    if (mesh) out.push(mesh);
+  }
+  return out.length ? out : null;
+}
+
+/**
+ * Split a triangle soup into its connected pieces (corners at the same spot join), and say which pieces are closed
+ * convex solids: every corner of the piece lies on the inner side of every one of its triangles' planes.
+ */
+export function meshPieces(v: Float32Array): { tris: number[]; points: Float32Array; convex: boolean; span: number }[] {
+  const n = v.length / 9;
+  const key = (i: number) => `${Math.round(v[i] * 1e5)},${Math.round(v[i + 1] * 1e5)},${Math.round(v[i + 2] * 1e5)}`;
+  const ids = new Map<string, number>();
+  const corner = new Int32Array(n * 3);
+  for (let c = 0; c < n * 3; c++) {
+    const k = key(c * 3);
+    let id = ids.get(k);
+    if (id === undefined) ids.set(k, (id = ids.size));
+    corner[c] = id;
+  }
+  // join triangles across an edge only two triangles share: blocks merely touching face to face (4 triangles on
+  // those edges) or at a corner stay separate solids
+  const edges = new Map<string, number[]>();
+  for (let t = 0; t < n; t++)
+    for (let c = 0; c < 3; c++) {
+      const a = corner[t * 3 + c], b = corner[t * 3 + ((c + 1) % 3)];
+      const k = a < b ? `${a}_${b}` : `${b}_${a}`;
+      (edges.get(k) ?? edges.set(k, []).get(k)!).push(t);
+    }
+  const tp = new Int32Array(n).map((_, i) => i);
+  const tfind = (x: number): number => {
+    while (tp[x] !== x) x = tp[x] = tp[tp[x]];
+    return x;
+  };
+  for (const ts of edges.values())
+    if (ts.length === 2) {
+      const a = tfind(ts[0]), b = tfind(ts[1]);
+      if (a !== b) tp[b] = a;
+    }
+  const groups = new Map<number, number[]>();
+  for (let t = 0; t < n; t++) {
+    const r = tfind(t);
+    (groups.get(r) ?? groups.set(r, []).get(r)!).push(t);
+  }
+  const out: { tris: number[]; points: Float32Array; convex: boolean; span: number }[] = [];
+  for (const ts of groups.values()) {
+    const tris: number[] = [];
+    const pts = new Map<number, [number, number, number]>();
+    for (const t of ts)
+      for (let c = 0; c < 3; c++) {
+        const i = (t * 3 + c) * 3;
+        tris.push(v[i], v[i + 1], v[i + 2]);
+        pts.set(corner[t * 3 + c], [v[i], v[i + 1], v[i + 2]]);
+      }
+    const P = [...pts.values()];
+    // convex + closed: small piece (a block, not a whole printed model), every corner behind every face
+    let convex = ts.length >= 4 && P.length <= 200;
+    let vol = 0;
+    for (let k = 0; convex && k < tris.length; k += 9) {
+      const ax = tris[k], ay = tris[k + 1], az = tris[k + 2];
+      const ux = tris[k + 3] - ax, uy = tris[k + 4] - ay, uz = tris[k + 5] - az;
+      const wx = tris[k + 6] - ax, wy = tris[k + 7] - ay, wz = tris[k + 8] - az;
+      const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+      const len = Math.hypot(nx, ny, nz);
+      if (len < 1e-12) continue;
+      vol += (ax * nx + ay * ny + az * nz) / 6;
+      for (const p of P) if (((p[0] - ax) * nx + (p[1] - ay) * ny + (p[2] - az) * nz) / len > 1e-5) {
+        convex = false;
+        break;
+      }
+    }
+    const flat = new Float32Array(P.length * 3);
+    P.forEach((p, k) => flat.set(p, k * 3));
+    // second-largest extent of the piece's box (a narrow strip has a small one)
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const p of P) for (let k = 0; k < 3; k++) (lo[k] = Math.min(lo[k], p[k])), (hi[k] = Math.max(hi[k], p[k]));
+    const span = [0, 1, 2].map((k) => hi[k] - lo[k]).sort((a, b) => a - b)[1];
+    out.push({ tris, points: flat, convex: convex && vol > 0, span });
+  }
+  return out;
 }
 
 /** A round part spinning on its own axis (gear, hub, sprocket, shaft): one smooth cylinder. */

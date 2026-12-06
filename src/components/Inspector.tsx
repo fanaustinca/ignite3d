@@ -240,6 +240,33 @@ function RobotSummary() {
   );
 }
 
+/** Turn the selection by any angle about its mated axis (after a snap / Mate faces) or world up. */
+function TurnBy({ axisLabel, onTurn }: { axisLabel: string; onTurn: (deg: number) => void }) {
+  const [deg, setDeg] = useState(15);
+  return (
+    <div className="mt-2 flex items-center gap-1.5 text-[11.5px]" data-testid="turn-by">
+      <span className="text-muted">Turn</span>
+      <input
+        data-testid="turn-deg"
+        type="number"
+        className="field w-16 px-1.5 py-1 font-mono text-[12px] num"
+        value={deg}
+        step={1}
+        onChange={(e) => setDeg(Number(e.target.value) || 0)}
+        onKeyDown={(e) => e.stopPropagation()}
+      />
+      <span className="text-muted">°</span>
+      <Btn data-testid="turn-ccw" title={`Turn −${deg}° about ${axisLabel}`} onClick={() => onTurn(-deg)}>
+        ⟲
+      </Btn>
+      <Btn data-testid="turn-cw" title={`Turn +${deg}° about ${axisLabel}`} onClick={() => onTurn(deg)}>
+        ⟳
+      </Btn>
+      <span className="truncate text-muted" title={axisLabel}>about {axisLabel}</span>
+    </div>
+  );
+}
+
 /** Shaft tool binding: where a part sits on its shaft (editable), or what rides on a selected shaft. */
 function ShaftInfo({ id }: { id: string }) {
   const st = useCadStore();
@@ -429,6 +456,7 @@ export function Inspector() {
             <Trash2 size={14} /> Delete
           </Btn>
         </div>
+        <TurnBy axisLabel={sel[0]?.snapAxis ? 'the mated axis' : 'world up (Y)'} onTurn={(d) => st.rotateSelected(d)} />
         <Btn tone="ghost" className="mt-1.5" onClick={st.unhideAll}>
           <Eye size={14} /> Unhide all
         </Btn>

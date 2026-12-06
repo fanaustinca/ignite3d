@@ -162,7 +162,7 @@ function useShortcuts() {
         case 'Escape':
           if (st.placingSku) st.startPlacing(null);
           else if (st.tool === 'measure' && st.measure.active) st.set({ measure: { ...st.measure, active: null } });
-          else if (st.tool !== 'select') st.set({ tool: 'select', chainFirst: null, tubingTarget: null, shaftPick: null, measure: { a: null, b: null, active: null } });
+          else if (st.tool !== 'select') st.set({ tool: 'select', chainFirst: null, tubingTarget: null, shaftPick: null, mateFrom: null, measure: { a: null, b: null, active: null } });
           else st.select([]);
           return;
         case 'ArrowLeft':
@@ -245,6 +245,10 @@ function useShortcuts() {
         }
         case 't':
           st.set({ tool: st.tool === 'tubing' ? 'select' : 'tubing', tubingTarget: null, placingSku: null });
+          return;
+        case 'u':
+          st.set({ tool: st.tool === 'mate' ? 'select' : 'mate', mateFrom: null, placingSku: null });
+          if (useCadStore.getState().tool === 'mate') st.toast('Mate faces: click a face of the part to move, then the face it should sit flat on', 'info');
           return;
         case 'y':
           st.set({ tool: st.tool === 'shaft' ? 'select' : 'shaft', shaftPick: null, placingSku: null });

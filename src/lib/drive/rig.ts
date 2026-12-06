@@ -64,6 +64,8 @@ export interface WheelInfo {
 }
 export function wheelInfo(p: CatalogPart): WheelInfo | null {
   if (p.category !== 'Wheels' && !/wheel|roller/i.test(p.name)) return null;
+  // a part named after the wheel it goes with — a wheel fender / guard / cover / mount, a roller bracket — is not a wheel
+  if (p.category !== 'Wheels' && /fender|guard|cover|mount|bracket|cradle|shield|housing|plate|frame|arm\b/i.test(p.name)) return null;
   const b = p.bounds ?? [[-10, -10, -10], [10, 10, 10]];
   const radius = Math.max(b[1][1] - b[0][1], b[1][2] - b[0][2]) / 2;
   const width = b[1][0] - b[0][0];

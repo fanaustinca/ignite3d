@@ -40,10 +40,10 @@ import { Gamepad2, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCadStore } from '../store/useCadStore';
 import { gameElement } from '../lib/gameElements';
 import { ensureMeshes, meshOf, withMeshBounds } from '../services/robotCheck';
-import { peekVisual, rigVisual } from '../services/assetLoader';
-import { drawGeometry, liteify, liteSettled, shadowGeometry } from '../services/liteMesh';
+import { rigVisual } from '../services/assetLoader';
+import { drawGeometry, liteSettled } from '../services/liteMesh';
 import { instanceMatrix } from '../lib/snap';
-import { buildRig, isHardware, type Actuator, type Rig, type RoleOverride, type ServoMode } from '../lib/drive/rig';
+import { buildRig, type Actuator, type Rig, type RoleOverride, type ServoMode } from '../lib/drive/rig';
 import { chainKind, chainLinkMatrices, linkGeometry } from '../lib/chain';
 import { ELEMENTS, loadRapier, MM, Sim, TILE, type Commands, type ElementKind, type FieldMode, type Telemetry } from './engine';
 import { gameLayout } from './field';
@@ -210,14 +210,8 @@ export default function TestDrive() {
         const insts = st.instances.filter((i) => !i.hidden && !i.ghosted);
         if (!insts.length) throw new Error('Build a robot first — the scene is empty.');
         await ensureMeshes(insts.map((i) => i.sku));
-        // the lighter drawing meshes (simplified in the background) and much coarser shadow-casting ones make the
-        // frames far cheaper: wait for them
-        await liteSettled();
-        for (const sku of new Set(insts.map((i) => i.sku))) {
-          const part = st.catalog[sku];
-          const v = part && peekVisual(sku);
-          if (v) void liteify(v.meshes, 'shadow');
-        }
+        // the lighter drawing meshes (simplified in the background) make the frames far cheaper: wait for them
+        // (no shadows: they cost about half the frame rate)
         await liteSettled();
         if (disposed) return;
         setStatus({ phase: 'loading', msg: 'Finding motors, gears and wheels…' });
@@ -240,7 +234,7 @@ export default function TestDrive() {
         renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio));
         renderer.outputColorSpace = SRGBColorSpace;
         renderer.toneMapping = ACESFilmicToneMapping;
-        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.enabled = false;
         el.appendChild(renderer.domElement);
         renderer.domElement.dataset.testid = 'sim-canvas';
         const scene = new Scene();
@@ -254,7 +248,7 @@ export default function TestDrive() {
         scene.add(new HemisphereLight(0xffffff, 0x404048, 1.1), new AmbientLight(0xffffff, 0.25));
         const sun = new DirectionalLight(0xffffff, 2.2);
         sun.position.set(1.5, 3, 1);
-        sun.castShadow = true;
+        sun.castShadow = false;
         sun.shadow.mapSize.set(2048, 2048);
         // robot parts cast shadows from coarse copies that only the shadow camera sees
         sun.shadow.camera.layers.enable(SHADOW_LAYER);
@@ -378,8 +372,6 @@ export default function TestDrive() {
               if (p.part.tubing && (material as MeshStandardMaterial).color?.getHexString() !== new Color(TUBING_HOLDER_COLOR).getHexString()) continue;
               const mat = Array.isArray(material) ? material[0] : material;
               (batches.get(mat.uuid) ?? batches.set(mat.uuid, { material: mat, geos: [] }).get(mat.uuid)!).geos.push(bake(drawGeometry(vm), m, true));
-              // screws / nuts / small hardware cast no shadow
-              if (!isHardware(p.part)) shadowGeos.push(bake(shadowGeometry(vm), m, false));
             }
           }
           const mergeAll = (geos: BufferGeometry[]) => {
