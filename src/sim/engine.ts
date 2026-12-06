@@ -47,8 +47,8 @@ export const ELEMENTS = {
 export type ElementKind = 'pollen' | 'nectarRed' | 'nectarBlue';
 
 // collision groups: membership << 16 | filter
-const GROUND = 0x1, ROBOT = 0x2, ELEM = 0x4;
-const grp = (member: number, filter: number) => (member << 16) | filter;
+export const GROUND = 0x1, ROBOT = 0x2, ELEM = 0x4;
+export const grp = (member: number, filter: number) => (member << 16) | filter;
 
 export interface SimElement {
   id: number;

@@ -1459,3 +1459,90 @@ describe.skipIf(!real)('assembly library', () => {
     expect(role('turret')).toEqual(['turret']);
   });
 });
+
+describe.skipIf(!real)('match practice (BIOBUZZ scoring)', () => {
+  it('runs AUTO → TELEOP, scores LEAVE, a HIVE TIP, up-CELL balls, an owned FLOWER and PARK; the robot is held between periods', async () => {
+    const { Match, AUTO_LEN, TRANSITION_LEN, TELEOP_LEN, START } = await import('../../sim/match');
+    const { gameLayout, FLOWERS, FLOWER, ZONES, HIVE } = await import('../../sim/field');
+    const list = buildExampleRobot(cat, 'mecanum');
+    const rig = buildRig(list, cat);
+    const R = await loadRapier();
+    const sim = new Sim(R, rig, cat, () => null, { field: 'game' });
+    const m = new Match();
+    m.start(sim, 'red', () => {
+      for (const e of gameLayout()) sim.addElement(e.kind, e.p);
+    });
+    expect(m.phase).toBe('countdown');
+    expect(m.enabled()).toBe(false);
+    for (let i = 0; i < 360; i++) m.update(sim, 1 / 120);
+    expect(m.phase).toBe('auto');
+    expect(m.enabled()).toBe(true);
+    // drive off the start line during AUTO (LEAVE)
+    for (let i = 0; i < 120; i++) {
+      sim.step({ fwd: -1, strafe: 0, turn: 0, act: {} }, 1 / 120);
+      m.update(sim, 1 / 120);
+    }
+    m.update(sim, AUTO_LEN);
+    expect(m.phase).toBe('transition');
+    m.update(sim, TRANSITION_LEN);
+    expect(m.phase).toBe('teleop');
+    // a TIP of the red HIVE during TELEOP: 20
+    sim.game!.hives[0].tips++;
+    m.update(sim, 1 / 120);
+    // 3 POLLEN in red's up CELL (2 each), a red NECTAR on top of a POLLEN in a FLOWER (owned: 2 per ball + bottom 5)
+    sim.removeElements();
+    const up = sim.game!.upCell('red');
+    for (let k = 0; k < 3; k++) sim.addElement('pollen', up.clone().add(new (await import('three')).Vector3((k - 1) * 0.07, 0, 0)));
+    const f = FLOWERS[0];
+    const { Vector3 } = await import('three');
+    sim.addElement('pollen', new Vector3(f.x, FLOWER.midY1 + 0.05, f.z));
+    sim.addElement('nectarRed', new Vector3(f.x, FLOWER.midY1 + 0.15, f.z));
+    for (let i = 0; i < 60; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    // PARK: drop the robot in red's LOADING ZONE
+    const L = ZONES.loading.red;
+    sim.placeAt(new Vector3((L.x0 + L.x1) / 2 + 0.15, 0, (L.z0 + L.z1) / 2), new Vector3(1, 0, 0));
+    for (let i = 0; i < 30; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    m.update(sim, TELEOP_LEN);
+    expect(m.phase).toBe('post');
+    expect(m.enabled()).toBe(false);
+    const s = m.final!.red;
+    expect(s.leave).toBe(3);
+    expect(s.teleTips).toBe(20);
+    expect(s.cell, JSON.stringify(s)).toBe(6);
+    expect(s.flower, JSON.stringify(s)).toBe(4);
+    expect(s.bottom).toBe(5);
+    expect(s.park).toBe(5);
+    expect(s.total).toBe(3 + 20 + 6 + 4 + 5 + 5);
+    void START;
+    void HIVE;
+    sim.dispose();
+  });
+  it('a defence robot drives in between you and your HIVE, and it is solid (you push it, it pushes back)', async () => {
+    const { DefenseBot } = await import('../../sim/defenseBot');
+    const list = buildExampleRobot(cat, 'tank');
+    const rig = buildRig(list, cat);
+    const R = await loadRapier();
+    const sim = new Sim(R, rig, cat, () => null, { field: 'game' });
+    sim.removeElements();
+    const bot = new DefenseBot(sim, 'red');
+    for (let i = 0; i < 360; i++) {
+      bot.update(1 / 120);
+      sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    }
+    const me = sim.com.clone().applyMatrix4(sim.chassisMatrix());
+    const b = bot.pose().p;
+    // red's robot (x ≈ −1.3) shoots at the red HIVE (x < 0 side of the frame): the blue bot sits between them
+    expect(Math.hypot(b.x - me.x, b.z - me.z), `bot ${b.toArray()} me ${me.toArray()}`).toBeLessThan(1.0);
+    expect(b.x).toBeGreaterThan(me.x);
+    // drive into it: we don't go through it
+    for (let i = 0; i < 240; i++) {
+      bot.update(1 / 120);
+      sim.step({ fwd: 1, strafe: 0, turn: 0, act: {} }, 1 / 120);
+    }
+    const me2 = sim.com.clone().applyMatrix4(sim.chassisMatrix());
+    const b2 = bot.pose().p;
+    expect(me2.x).toBeLessThan(b2.x);
+    bot.dispose();
+    sim.dispose();
+  });
+});

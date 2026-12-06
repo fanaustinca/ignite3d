@@ -46,7 +46,9 @@ import { instanceMatrix } from '../lib/snap';
 import { armLike, buildRig, DRIVE_LABEL, type Actuator, type Rig, type RoleOverride, type ServoMode } from '../lib/drive/rig';
 import { chainKind, chainLinkMatrices, linkGeometry } from '../lib/chain';
 import { ELEMENTS, loadRapier, MM, Sim, TILE, type Commands, type ElementKind, type FieldMode, type Telemetry } from './engine';
-import { gameLayout } from './field';
+import { gameLayout, type Alliance } from './field';
+import { Match, SCORE_ROWS, type Phase, type Score } from './match';
+import { DefenseBot } from './defenseBot';
 import { buildGameVisuals } from './fieldVisuals';
 import { Btn } from '../components/ui';
 import { TUBING_HOLDER_COLOR } from '../lib/tubing';
@@ -188,6 +190,23 @@ export default function TestDrive() {
   const turretRef = useRef<TurretAim | null>(null);
   turretRef.current = turret;
   const [score, setScore] = useState<{ flowers: number[]; cells: number[]; tips: number[] } | null>(null);
+  // match practice (game field): AUTO 0:30 → TELEOP 2:00 with scoring, an optional defence robot
+  const matchRef = useRef(new Match());
+  const [matchUi, setMatchUi] = useState<{ phase: Phase; clock: string; score: { red: Score; blue: Score } | null; event: string | null }>({ phase: 'idle', clock: '', score: null, event: null });
+  const [matchOpts, setMatchOpts] = useState<{ alliance: Alliance; defense: boolean }>({ alliance: 'red', defense: true });
+  const matchOptsRef = useRef(matchOpts);
+  matchOptsRef.current = matchOpts;
+  const matchCtl = useRef<{ start: () => void; stop: () => void }>({ start: () => {}, stop: () => {} });
+  /** an autonomous routine run during AUTO (set by the autonomous builder): commands at t seconds into AUTO */
+  const autoRef = useRef<((t: number) => Commands | null) | null>(null);
+  const [best, setBest] = useState<number | null>(() => {
+    try {
+      const v = localStorage.getItem('ignite3d-best-match');
+      return v ? Number(v) : null;
+    } catch {
+      return null;
+    }
+  });
   const targetsRef = useRef(targets);
   targetsRef.current = targets;
   const rolesKey = JSON.stringify([roles, servoModes]);
@@ -479,6 +498,46 @@ export default function TestDrive() {
           for (let i = 0; i < n; i++) sim.addElement(k);
           syncBalls();
         };
+        // ---------------------------------------------------------- match practice
+        const match = matchRef.current;
+        match.stop();
+        let bot: DefenseBot | null = null;
+        let botMesh: Mesh | null = null;
+        const dropBot = () => {
+          bot?.dispose();
+          bot = null;
+          if (botMesh) scene.remove(botMesh);
+          botMesh = null;
+        };
+        matchCtl.current = {
+          start: () => {
+            if (!sim.game) return;
+            dropBot();
+            const o = matchOptsRef.current;
+            match.start(sim, o.alliance, () => {
+              for (const e of gameLayout()) sim.addElement(e.kind, e.p);
+            });
+            if (o.defense) {
+              bot = new DefenseBot(sim, o.alliance);
+              const pose = bot.pose();
+              botMesh = new Mesh(new BoxGeometry(pose.half * 2, pose.h, pose.half * 2), new MeshStandardMaterial({ color: bot.alliance === 'red' ? 0xb3262b : 0x2251c4, roughness: 0.6 }));
+              const bumper = new Mesh(new BoxGeometry(pose.half * 2 + 0.03, 0.08, pose.half * 2 + 0.03), new MeshStandardMaterial({ color: bot.alliance === 'red' ? 0xe5484d : 0x3e8bff, roughness: 0.7 }));
+              bumper.position.y = -pose.h / 2 + 0.06;
+              botMesh.add(bumper);
+              scene.add(botMesh);
+            }
+            syncBalls();
+            setMatchUi({ phase: match.phase, clock: match.clock(), score: match.totals(sim), event: null });
+          },
+          stop: () => {
+            match.stop();
+            dropBot();
+            setMatchUi({ phase: 'idle', clock: '', score: null, event: null });
+          },
+        };
+        cleanup.push(dropBot);
+        let eventUntil = 0;
+        let eventText: string | null = null;
         // POLLEN / NECTAR placed in the CAD start where they were put; otherwise a starter set round the robot
         const placed = insts.filter((i) => gameElement(i.sku));
         for (const i of placed) {
@@ -536,6 +595,12 @@ export default function TestDrive() {
           if (k === 'escape') return;
           keys.add(k);
           if (e.repeat) return;
+          // Enter: start a match on the game field (again: stop it)
+          if (k === 'enter' && sim.game) {
+            if (match.running()) matchCtl.current.stop();
+            else matchCtl.current.start();
+            return;
+          }
           // spinners toggle: first key = forward on/off, second = reverse on/off
           controlsRef.current.forEach((a, i) => {
             const pair = KEY_PAIRS[i];
@@ -663,7 +728,15 @@ export default function TestDrive() {
           const maxSteps = stepMs > 5 ? 2 : 4;
           while (acc >= 1 / 120 && steps < maxSteps) {
             const t0 = performance.now();
-            sim.step(cmd, 1 / 120);
+            // match: the robot is held outside AUTO / TELEOP; in AUTO it runs its autonomous routine (if any)
+            let cmdNow = cmd;
+            if (match.running() && match.phase !== 'teleop') {
+              const auto = match.phase === 'auto' && autoRef.current ? autoRef.current(match.t) : null;
+              cmdNow = auto ?? { fwd: 0, strafe: 0, turn: 0, act: {}, target: cmd.target };
+            }
+            if (bot && match.running()) bot.update(1 / 120);
+            sim.step(cmdNow, 1 / 120);
+            if (match.phase !== 'idle') match.update(sim, 1 / 120);
             stepMs = stepMs * 0.9 + (performance.now() - t0) * 0.1;
             acc -= 1 / 120;
             steps++;
@@ -689,6 +762,11 @@ export default function TestDrive() {
             toTarget.computeLineDistances();
           }
           syncTubes(cm);
+          if (bot && botMesh) {
+            const bp = bot.pose();
+            botMesh.position.copy(bp.p);
+            botMesh.quaternion.copy(bp.q);
+          }
           for (const e of sim.elements) {
             const m = balls.get(e.id);
             if (!m) continue;
@@ -708,9 +786,33 @@ export default function TestDrive() {
           prevChassis.copy(c);
           orbit.update();
           renderer.render(scene, cam);
+          if (match.phase !== 'idle') {
+            const ev = match.events.shift();
+            if (ev) {
+              eventText = ev;
+              eventUntil = now + 2200;
+            }
+            if (now > eventUntil) eventText = null;
+          }
           if (now - teleT > 120) {
             teleT = now;
             setTele(sim.telemetry());
+            if (match.phase !== 'idle') {
+              const sc = match.final ?? match.totals(sim);
+              setMatchUi({ phase: match.phase, clock: match.clock(), score: sc, event: eventText });
+              if (match.phase === 'post' && match.final) {
+                const mine = match.final[match.alliance].total;
+                try {
+                  const prev = Number(localStorage.getItem('ignite3d-best-match') ?? '-1');
+                  if (mine > prev) {
+                    localStorage.setItem('ignite3d-best-match', String(mine));
+                    setBest(mine);
+                  }
+                } catch {
+                  /* private mode */
+                }
+              }
+            }
             if (sim.game) {
               setScore(sim.game.score(sim.elements.map((e) => { const p = e.body.translation(); return new Vector3(p.x, p.y, p.z); })));
               const ag = turretRef.current ? aimGeom() : null;
@@ -727,7 +829,7 @@ export default function TestDrive() {
         prevChassis.copy(c0);
         raf = requestAnimationFrame(tick);
         setStatus({ phase: 'ready', msg: '' });
-        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read, cam, orbit, setFollow, renderer, scene, Plane, groups };
+        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read, cam, orbit, setFollow, renderer, scene, Plane, groups, match, matchCtl, bot: () => bot };
 
         cleanup.push(() => {
           ro.disconnect();
@@ -769,6 +871,9 @@ export default function TestDrive() {
               {status.phase === 'error' && <Btn onClick={close}>Back to CAD</Btn>}
             </div>
           </div>
+        )}
+        {status.phase === 'ready' && matchUi.phase !== 'idle' && (
+          <MatchOverlay ui={matchUi} alliance={matchOpts.alliance} />
         )}
         {status.phase === 'ready' && tele && (
           <div className="pointer-events-none absolute bottom-3 left-3 rounded-md bg-black/55 px-3 py-2 font-mono text-[12px] leading-5 num" data-testid="sim-tele">
@@ -868,6 +973,63 @@ export default function TestDrive() {
                   <div><span className="text-red-300">Red HIVE</span> · {score.cells[0]} in · {score.tips[0]} tips</div>
                   <div><span className="text-sky-300">Blue HIVE</span> · {score.cells[1]} in · {score.tips[1]} tips</div>
                   <div className="col-span-2">FLOWERS · {score.flowers.join(' / ')}</div>
+                </div>
+              )}
+              {fieldMode === 'game' && (
+                <div className="mt-2 border-t border-white/10 pt-2" data-testid="sim-match">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium">Match practice</span>
+                    {best !== null && <span className="text-[11px] text-white/50 num">best {best}</span>}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                    <Btn data-testid="sim-match-red" active={matchOpts.alliance === 'red'} disabled={matchUi.phase !== 'idle' && matchUi.phase !== 'post'} onClick={() => setMatchOpts((o) => ({ ...o, alliance: 'red' }))}>
+                      <span className="text-red-300">Red</span>
+                    </Btn>
+                    <Btn data-testid="sim-match-blue" active={matchOpts.alliance === 'blue'} disabled={matchUi.phase !== 'idle' && matchUi.phase !== 'post'} onClick={() => setMatchOpts((o) => ({ ...o, alliance: 'blue' }))}>
+                      <span className="text-sky-300">Blue</span>
+                    </Btn>
+                    <label className="ml-1 flex items-center gap-1 text-[11.5px] text-white/70">
+                      <input type="checkbox" data-testid="sim-match-defense" checked={matchOpts.defense} onChange={(e) => setMatchOpts((o) => ({ ...o, defense: e.target.checked }))} />
+                      defence robot
+                    </label>
+                  </div>
+                  {matchUi.phase === 'idle' || matchUi.phase === 'post' ? (
+                    <Btn className="mt-1.5" tone="accent" data-testid="sim-match-start" onClick={() => matchCtl.current.start()}>
+                      {matchUi.phase === 'post' ? 'Play again' : 'Start match'} <Kbd>↵</Kbd>
+                    </Btn>
+                  ) : (
+                    <Btn className="mt-1.5" data-testid="sim-match-stop" onClick={() => matchCtl.current.stop()}>
+                      Stop match <Kbd>↵</Kbd>
+                    </Btn>
+                  )}
+                  <div className="mt-1 text-[10.5px] text-white/40">
+                    0:30 AUTO ({autoRef.current ? 'runs your autonomous' : 'no autonomous yet: the robot waits'}), 0:08, 2:00 TELEOP. Scored by the BIOBUZZ manual: LEAVE 3, PARK 5, TIP 20, up CELL 2, FLOWER 2, bottom NECTAR 5, GARDEN 1.
+                  </div>
+                  {matchUi.phase === 'post' && matchUi.score && (
+                    <table className="mt-2 w-full text-[11.5px] num" data-testid="sim-match-results">
+                      <thead>
+                        <tr className="text-white/50">
+                          <th className="text-left font-normal" />
+                          <th className="text-right font-normal text-red-300">Red</th>
+                          <th className="text-right font-normal text-sky-300">Blue</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {SCORE_ROWS.map(([label, k]) => (
+                          <tr key={k}>
+                            <td className="text-white/60">{label}</td>
+                            <td className="text-right">{matchUi.score!.red[k]}</td>
+                            <td className="text-right">{matchUi.score!.blue[k]}</td>
+                          </tr>
+                        ))}
+                        <tr className="border-t border-white/15 font-semibold">
+                          <td>Total</td>
+                          <td className="text-right text-red-300" data-testid="sim-match-red-total">{matchUi.score.red.total}</td>
+                          <td className="text-right text-sky-300">{matchUi.score.blue.total}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  )}
                 </div>
               )}
               {turret && fieldMode === 'game' && (
@@ -1127,6 +1289,33 @@ function tileTexture() {
 }
 
 /** A position servo's angle: drag round the dial (or type it). The arc is the servo's range; the faint hand is where it is now. */
+/** Match clock + phase + live score, over the 3D view. */
+function MatchOverlay({ ui, alliance }: { ui: { phase: Phase; clock: string; score: { red: Score; blue: Score } | null; event: string | null }; alliance: Alliance }) {
+  const label = { idle: '', countdown: 'GET READY', auto: 'AUTO', transition: 'PICK UP CONTROLLERS', teleop: 'TELEOP', post: 'MATCH OVER' }[ui.phase];
+  const endgame = ui.phase === 'teleop' && /^0:[01]\d$|^0:20$/.test(ui.clock);
+  return (
+    <div className="pointer-events-none absolute left-1/2 top-3 flex -translate-x-1/2 flex-col items-center gap-1.5" data-testid="sim-match-overlay">
+      <div className="flex items-stretch overflow-hidden rounded-lg bg-black/65 text-white shadow-lg">
+        <div className={`px-3 py-1.5 text-center ${alliance === 'red' ? 'ring-2 ring-inset ring-red-400/70' : ''} bg-red-600/80`}>
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-white/80">Red</div>
+          <div className="font-mono text-[22px] font-bold leading-6 num">{ui.score?.red.total ?? 0}</div>
+        </div>
+        <div className="min-w-[110px] px-4 py-1.5 text-center">
+          <div className={`text-[10px] font-semibold uppercase tracking-wider ${endgame ? 'text-amber-300' : 'text-white/70'}`}>{endgame ? 'ENDGAME' : label}</div>
+          <div className="font-mono text-[26px] font-bold leading-7 num" data-testid="sim-match-clock">
+            {ui.clock}
+          </div>
+        </div>
+        <div className={`px-3 py-1.5 text-center ${alliance === 'blue' ? 'ring-2 ring-inset ring-sky-300/70' : ''} bg-blue-600/80`}>
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-white/80">Blue</div>
+          <div className="font-mono text-[22px] font-bold leading-6 num">{ui.score?.blue.total ?? 0}</div>
+        </div>
+      </div>
+      {ui.event && <div className="rounded-md bg-amber-400/90 px-3 py-1 text-[13px] font-semibold text-black shadow">{ui.event}</div>}
+    </div>
+  );
+}
+
 function ServoDial({ range, value, actual, label, onChange, turret }: { range: number; value: number; actual?: number; label: string; onChange: (v: number) => void; turret?: boolean }) {
   const half = turret ? 180 : Math.min(range, 359) / 2;
   const R = 26, C = 32;

@@ -48,6 +48,19 @@ export const FLOWERS = [
   { x: FH - FLOWER.inset, z: -24 * IN, rot: -Math.PI / 2, alliance: 'blue' as const },
 ];
 export type Alliance = 'red' | 'blue';
+/** LOADING ZONES (23" × 11", PARK) and GARDENS (23" × 2"), field frame (m) — as in the BIOBUZZ manual. */
+export const ZONES = {
+  loading: {
+    red: { x0: -FH, x1: -FH + 11 * IN, z0: -48 * IN + 0.5 * IN, z1: -24 * IN - 0.5 * IN },
+    blue: { x0: FH - 11 * IN, x1: FH, z0: 24 * IN + 0.5 * IN, z1: 48 * IN - 0.5 * IN },
+  },
+  garden: {
+    red: { x0: -FH, x1: -FH + 23 * IN, z0: FH - 2 * IN, z1: FH },
+    blue: { x0: FH - 23 * IN, x1: FH, z0: -FH, z1: -FH + 2 * IN },
+  },
+};
+export type Rect = { x0: number; x1: number; z0: number; z1: number };
+export const inRect = (p: { x: number; z: number }, r: Rect, pad = 0) => p.x > r.x0 - pad && p.x < r.x1 + pad && p.z > r.z0 - pad && p.z < r.z1 + pad;
 
 const qy = (a: number) => new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), a);
 const qAxis = (x: number, y: number, z: number, a: number) => new Quaternion().setFromAxisAngle(new Vector3(x, y, z), a);
@@ -194,9 +207,32 @@ export class GameField {
     }
     return new Vector3(best.x, FLOWER.topY + 0.05, best.z);
   }
+  /** Put both HIVES back as they start a match (red: audience CELL up, blue: rear CELL up), no TIPS counted. */
+  reset() {
+    for (const h of this.hives) {
+      const theta = h.alliance === 'red' ? -HIVE.tilt : HIVE.tilt;
+      h.body.setRotation(rot(qAxis(1, 0, 0, theta)), true);
+      h.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+      h.theta = theta;
+      h.stable = Math.sign(theta);
+      h.tips = 0;
+    }
+  }
+  /** Is a point inside a HIVE's up CELL? */
+  inUpCell(alliance: Alliance, p: Vector3) {
+    const h = this.hives.find((x) => x.alliance === alliance)!;
+    const q = h.body.rotation();
+    const l = p.clone().sub(new Vector3(h.x, HIVE.pivotY, 0)).applyQuaternion(new Quaternion(q.x, q.y, q.z, q.w).invert());
+    const up = h.theta < 0 ? 1 : -1;
+    return Math.sign(l.z) === up && Math.abs(l.x) < HIVE.halfW && Math.abs(l.z) > HIVE.cellInner && Math.abs(l.z) < HIVE.cellOuter && l.y > HIVE.floorY - 0.01 && l.y < HIVE.floorY + HIVE.peak;
+  }
+  /** Balls in each FLOWER's scoring volume, bottom → top. */
+  inFlower<T extends { p: Vector3 }>(f: (typeof FLOWERS)[number], balls: T[]) {
+    return balls.filter((b) => Math.hypot(b.p.x - f.x, b.p.z - f.z) < FLOWER.pipeCircle && b.p.y > FLOWER.lowH && b.p.y < FLOWER.topY + 0.03).sort((a, b) => a.p.y - b.p.y);
+  }
   /** Balls in each FLOWER's scoring volume, and in each HIVE's CELLS. */
   score(balls: Vector3[]) {
-    const flowers = FLOWERS.map((f) => balls.filter((p) => Math.hypot(p.x - f.x, p.z - f.z) < FLOWER.pipeCircle && p.y > FLOWER.midY1 && p.y < FLOWER.topY + 0.03).length);
+    const flowers = FLOWERS.map((f) => balls.filter((p) => Math.hypot(p.x - f.x, p.z - f.z) < FLOWER.pipeCircle && p.y > FLOWER.lowH && p.y < FLOWER.topY + 0.03).length);
     const cells = this.hives.map((h) => {
       const q = h.body.rotation();
       const inv = new Quaternion(q.x, q.y, q.z, q.w).invert();
