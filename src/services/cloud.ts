@@ -280,7 +280,7 @@ async function contentId(partJson: string, glb: ArrayBuffer) {
   return [...h.slice(0, 16)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 /** Custom parts uploaded (or confirmed online) this session: SKU -> {id, json} so unchanged parts are not re-hashed. */
-const uploaded = new Map<string, { id: string; json: string }>();
+const uploaded = new Map<string, { id: string; json: string; bytes?: number }>();
 const tooBig = new Set<string>();
 
 /** Make sure every custom part used by the build is online. Returns SKU -> content id. */
@@ -294,11 +294,12 @@ async function uploadUsedCustomParts(instances: PlacedInstance[]): Promise<Recor
     const part = local.get(sku) ?? cat[sku];
     const json = JSON.stringify({ ...part, isCustom: true, category: 'Custom' });
     const prev = uploaded.get(sku);
-    if (prev && prev.json === json) {
+    const glb = await customPartMesh(sku);
+    // (same data AND same mesh: a part re-uploaded with a new mesh but the same holes must go up again)
+    if (prev && prev.json === json && (!glb || prev.bytes === glb.byteLength)) {
       out[sku] = prev.id;
       continue;
     }
-    const glb = await customPartMesh(sku);
     if (!glb) continue; // mesh missing in this browser: nothing to share
     if (glb.byteLength > MAX_PART_BYTES) {
       if (!tooBig.has(sku)) {
@@ -314,7 +315,7 @@ async function uploadUsedCustomParts(instances: PlacedInstance[]): Promise<Recor
       for (let i = 0; i < b64.length; i += CHUNK) chunks.push(b64.slice(i, i + CHUNK));
       await be().createPart(id, { sku, part: json, chunks: chunks.length, bytes: glb.byteLength, createdAt: Date.now() }, chunks);
     }
-    uploaded.set(sku, { id, json });
+    uploaded.set(sku, { id, json, bytes: glb.byteLength });
     out[sku] = id;
   }
   return out;
@@ -351,7 +352,7 @@ async function downloadCustomParts(custom: Record<string, string> | undefined) {
       const glb = fromB64(parts.join(''));
       await saveCustomPart(part, glb);
       fetched.add(id);
-      uploaded.set(sku, { id, json: meta.part });
+      uploaded.set(sku, { id, json: meta.part, bytes: glb.byteLength });
       const st = useCadStore.getState();
       const entry: CatalogPart = { ...part, isCustom: true, category: 'Custom' };
       downloaded.set(sku, entry);
