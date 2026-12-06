@@ -54,7 +54,8 @@
 - **Turret motor role:** a turntable motor is "Turret" (auto for the goBILDA gear-driven turret, or pick it under Motor
   roles): a 360° dial turns it to any angle the short way round, keys nudge it, and on the game field auto-align drives it.
 - **Colours:** REV hubs are black, 15A GripForce Gecko wheels white, the goBILDA battery mount (1209-0001-0001) comes with
-  its 12V NiMH battery in it, and any custom part can be given a colour (every copy; saved with the part and its cloud copy).
+  its 12V NiMH battery in it, and any custom part can be given any colour with a drawing-app style picker (shade square, hue strip, hex / RGB /
+  HSV, eyedropper, recent colours; every copy, saved with the part and its cloud copy).
 - **Pattern (`P`):** repeat the selection N times a set distance apart along X / Y / Z, the mated hole axis, or the
   shaft the parts are on.
 - **Move arrows + rotation rings** on the selection: drag a ring to turn the part about X / Y / Z, snapping

@@ -7,6 +7,7 @@ import { SNAP_COLORS } from '../lib/snap';
 import { chainKind, isChainSku, isTreadSku, resolveChains } from '../lib/chain';
 import type { Quat, SnapType, Vec3 } from '../types/cad';
 import { Btn, Section } from './ui';
+import { ColorPicker } from './ColorPicker';
 import { boundAlong, shaftSpan } from '../lib/shaftBind';
 import { selectionGroups, subgroupsOf } from '../lib/groups';
 import { fitTurret, turnTurretMap, turretInstances, turretRiders } from '../lib/turretPose';
@@ -315,36 +316,26 @@ function TurnBy({ axisLabel, onTurn }: { axisLabel: string; onTurn: (deg: number
   );
 }
 
-const TINTS = ['#ff6a13', '#e5484d', '#f5c518', '#2fb36b', '#2f7fe0', '#8a4fe0', '#ec4899', '#f2f2ee', '#8a8f98', '#2a2b2f'];
 /** Colour of a custom (printed / uploaded) part: every copy of it, saved with the part. */
 function TintPicker({ sku, tint }: { sku: string; tint?: string }) {
-  const set = (c: string | null) => void useCadStore.getState().setPartTint(sku, c);
+  const [open, setOpen] = useState(false);
   return (
     <div className="mt-2 rounded-md bg-panel-2 p-2 text-[12px]" data-testid="tint-picker">
-      <div className="mb-1 flex items-center justify-between">
-        <span className="text-muted">Colour (every copy)</span>
-        <button type="button" className="text-[11px] text-accent hover:underline disabled:opacity-40" disabled={!tint} onClick={() => set(null)} data-testid="tint-reset">
+      <div className="flex items-center justify-between gap-2">
+        <button type="button" data-testid="tint-open" className="flex items-center gap-1.5 hover:text-accent" onClick={() => setOpen((o) => !o)}>
+          <span className="h-4 w-4 rounded border border-line" style={{ background: tint ?? 'repeating-linear-gradient(45deg,#bbb 0 3px,#eee 3px 6px)' }} />
+          <span className="text-muted">Colour (every copy)</span>
+          <span className="text-[10px] text-muted">{open ? '▴' : '▾'}</span>
+        </button>
+        <button type="button" className="text-[11px] text-accent hover:underline disabled:opacity-40" disabled={!tint} onClick={() => void useCadStore.getState().setPartTint(sku, null)} data-testid="tint-reset">
           original
         </button>
       </div>
-      <div className="flex flex-wrap items-center gap-1">
-        {TINTS.map((c) => (
-          <button
-            key={c}
-            type="button"
-            title={c}
-            aria-label={`Colour ${c}`}
-            data-testid="tint-swatch"
-            onClick={() => set(c)}
-            className={`h-5 w-5 rounded-full border ${tint?.toLowerCase() === c ? 'ring-2 ring-accent ring-offset-1 ring-offset-panel' : 'border-line'}`}
-            style={{ background: c }}
-          />
-        ))}
-        <label className="ml-1 inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted" title="Any colour">
-          <input type="color" data-testid="tint-input" className="h-5 w-7 cursor-pointer border-0 bg-transparent p-0" value={tint ?? '#ff6a13'} onChange={(e) => set(e.target.value)} />
-          any
-        </label>
-      </div>
+      {open && (
+        <div className="mt-2">
+          <ColorPicker value={tint ?? '#ff6a13'} onPreview={(c) => useCadStore.getState().previewPartTint(sku, c)} onPick={(c) => void useCadStore.getState().setPartTint(sku, c)} />
+        </div>
+      )}
     </div>
   );
 }

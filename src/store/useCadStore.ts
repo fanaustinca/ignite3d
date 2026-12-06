@@ -142,6 +142,8 @@ interface CadState {
   transformSelectedBy: (move: Vec3, turnDeg: Vec3) => void;
   /** Colour a custom part (every copy of it; null = its own colours). Saved with the part (and its cloud copy). */
   setPartTint: (sku: string, tint: string | null) => Promise<void>;
+  /** Show a colour on a custom part while it's being picked (not saved). */
+  previewPartTint: (sku: string, tint: string) => void;
   fastenAt: (instanceId: string, snapId: string) => FastenPlan | null;
   fastenJoint: () => number;
   /** Chain tool click on a part: first sprocket, then the second (adds the chain). */
@@ -638,6 +640,12 @@ export const useCadStore = create<CadState>()(
         st.updateTransforms(map);
       },
 
+      previewPartTint: (sku, tint) => {
+        const v = peekVisual(sku);
+        if (!v) return;
+        tintVisual(v, tint);
+        get().bumpVisuals();
+      },
       setPartTint: async (sku, tint) => {
         const st = get();
         const part = st.catalog[sku];
