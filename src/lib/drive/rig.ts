@@ -1235,6 +1235,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   // whatever the shaft itself is mounted on
   const spinning = (id: number) => {
     const d = bodies[id].drive;
+    // (a turret's turntable carries what's on it whatever role its motor is given)
+    if (bodies[id].parts.some((p) => p.part.splitOf?.piece === 'ring')) return false;
     return !!d && !!bodies[id].axis && (actuators[d.actuator].role === 'spinner' || actuators[d.actuator].role === 'drive');
   };
   for (const b of bodies) {

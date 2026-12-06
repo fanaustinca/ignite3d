@@ -151,5 +151,14 @@ describe.skipIf(!real)('printed parts and turret bases that just sit on somethin
     expect(body('top').id, 'the printed top turns with the turntable').toBe(body('tur#ring').id);
     expect(body('top').passive).toBeFalsy();
     expect(body('tur#ring').parent).toBe(body('plate').id);
+    // Turn turret (CAD): what rides on the turntable turns about the turret axis, the base / plate stay
+    const { turretRiders, turnTurretMap } = await import('../turretPose');
+    const r = turretRiders(insts, c2, 'tur')!;
+    expect([...r.ids].sort()).toEqual(['shaft', 'top']);
+    const map = turnTurretMap(insts, r, 90);
+    expect(map.plate).toBeUndefined();
+    const topPos = map.top.position;
+    // the top's origin (turret origin) swings round the ring centre (x −96) by 90°
+    expect(Math.hypot(topPos[0] - -96, topPos[2])).toBeCloseTo(96, 3);
   });
 });

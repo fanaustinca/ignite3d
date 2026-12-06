@@ -51,3 +51,16 @@ describe('Live Test colliders for printed parts', () => {
     expect(solids.length).toBe(2);
   });
 });
+
+describe('robot size', () => {
+  it('a wheel turned on its own axle still measures its diameter (not its turned bounding box)', async () => {
+    const { robotBounds } = await import('./metrics');
+    const W: CatalogPart = { sku: 'T-WHEEL', name: 'Test Wheel 104mm', category: 'Wheels', massGrams: 100, priceUsd: 1, snapPoints: [], bounds: [[-19, -52, -52], [19, 52, 52]] };
+    // axle (local X) along world Z, then turned 45° about it
+    const q = new Quaternion().setFromAxisAngle(new Vector3(0, 0, 1), Math.PI / 4).multiply(new Quaternion().setFromUnitVectors(new Vector3(1, 0, 0), new Vector3(0, 0, 1)));
+    const b = robotBounds([{ instanceId: 'w', sku: 'T-WHEEL', position: [0, 0, 0], quaternion: q.toArray() as Quat, hidden: false, ghosted: false }], { 'T-WHEEL': W });
+    expect(b.max.x - b.min.x).toBeCloseTo(104, 3);
+    expect(b.max.y - b.min.y).toBeCloseTo(104, 3);
+    expect(b.max.z - b.min.z).toBeCloseTo(38, 3);
+  });
+});

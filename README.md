@@ -34,6 +34,9 @@
   Groups list; Ungroup splits a merged group back into its groups). Alt+click one part of a group to take just it out.
 - **Mate faces (`U`):** for custom parts at odd angles — click a face of the part to move, then the face it sits flat
   on (any angle); it lands flush, and R / Shift+R or the Inspector's "Turn … °" (any angle) spin it about that face.
+- **Turret pose:** select a gear-driven turret — the Inspector turns everything on its turntable about the turret axis,
+  or "Fit in 18″" finds the angle that gets the robot inside the starting cube. Robot size treats wheels / gears as
+  discs (a wheel turned on its axle no longer counts as 12 mm bigger).
 - **Pattern (`P`):** repeat the selection N times a set distance apart along X / Y / Z, the mated hole axis, or the
   shaft the parts are on.
 - **Move arrows + rotation rings** on the selection: drag a ring to turn the part about X / Y / Z, snapping

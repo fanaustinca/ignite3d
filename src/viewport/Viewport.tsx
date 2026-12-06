@@ -128,7 +128,9 @@ function InstancedPart({ geometry, pickGeometry, material, list }: { geometry: M
     return () => {
       pickables.delete(mesh);
     };
-  }, [list]);
+    // (also when the mesh is rebuilt for new geometry — a custom part's real mesh arriving from a cloud file: without
+    // its matrices set again every copy sat at the origin, hidden inside the robot)
+  }, [list, geometry, material, cap]);
   // drawn with the lighter mesh, but the mouse picks on the exact one (hole rims / chamfers decide which face a click
   // lands on, and snapping goes by that face)
   const raycast = useMemo(() => pickOn(pickGeometry, InstancedMesh.prototype.raycast), [pickGeometry]);

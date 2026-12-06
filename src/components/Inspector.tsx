@@ -9,6 +9,8 @@ import type { Quat, SnapType, Vec3 } from '../types/cad';
 import { Btn, Section } from './ui';
 import { boundAlong, shaftSpan } from '../lib/shaftBind';
 import { selectionGroups, subgroupsOf } from '../lib/groups';
+import { fitTurret, turnTurretMap, turretInstances, turretRiders } from '../lib/turretPose';
+import { withMeshBounds } from '../services/robotCheck';
 import { loadExample } from '../lib/loadExample';
 import { viewportBus } from '../viewport/Viewport';
 import { holderDims, tubeSizeLabel } from '../lib/tubing';
@@ -240,6 +242,43 @@ function RobotSummary() {
   );
 }
 
+/** A gear-driven turret in the selection: turn what rides on it, or find the angle that fits the 18" cube. */
+function TurretPose() {
+  const st = useCadStore();
+  const t = turretInstances(st.instances, st.catalog).find((i) => st.selection.includes(i.instanceId) || st.instances.some((x) => x.groupId && x.groupId === i.groupId && st.selection.includes(x.instanceId)));
+  const [deg, setDeg] = useState(15);
+  if (!t) return null;
+  const riders = () => turretRiders(st.instances, withMeshBounds(st.catalog), t.instanceId);
+  const turn = (d: number) => {
+    const r = riders();
+    if (!r || !r.ids.size) return st.toast('Nothing rides on this turret yet', 'info');
+    st.updateTransforms(turnTurretMap(st.instances, r, d));
+  };
+  const fit = () => {
+    const r = riders();
+    if (!r || !r.ids.size) return st.toast('Nothing rides on this turret yet', 'info');
+    const best = fitTurret(st.instances, withMeshBounds(st.catalog), r);
+    if (best.deg) st.updateTransforms(turnTurretMap(st.instances, r, best.deg));
+    st.toast(best.over < 0.5 ? `Turret turned ${best.deg}° — the robot fits in the 18″ cube` : `Best turret angle ${best.deg}° — still ${(best.over / 25.4).toFixed(1)}″ over: something else sticks out`, best.over < 0.5 ? 'ok' : 'warn');
+  };
+  return (
+    <div className="mt-2 rounded-md bg-panel-2 p-2 text-[12px]" data-testid="turret-pose">
+      <div className="font-medium">Turret</div>
+      <div className="mt-1 flex items-center gap-1.5">
+        <span className="text-muted">Turn</span>
+        <input data-testid="turret-deg" type="number" className="field w-16 px-1.5 py-1 font-mono text-[12px] num" value={deg} onChange={(e) => setDeg(Number(e.target.value) || 0)} onKeyDown={(e) => e.stopPropagation()} />
+        <span className="text-muted">°</span>
+        <Btn data-testid="turret-ccw" onClick={() => turn(-deg)}>⟲</Btn>
+        <Btn data-testid="turret-cw" onClick={() => turn(deg)}>⟳</Btn>
+      </div>
+      <Btn className="mt-1.5" data-testid="turret-fit" onClick={fit} title="Turn the turret to the angle that fits the robot in the 18″ starting cube">
+        Fit in 18″
+      </Btn>
+      <div className="mt-1 text-[11px] text-muted">Turns everything on the turntable about the turret's axis (the base stays).</div>
+    </div>
+  );
+}
+
 /** Turn the selection by any angle about its mated axis (after a snap / Mate faces) or world up. */
 function TurnBy({ axisLabel, onTurn }: { axisLabel: string; onTurn: (deg: number) => void }) {
   const [deg, setDeg] = useState(15);
@@ -456,6 +495,7 @@ export function Inspector() {
             <Trash2 size={14} /> Delete
           </Btn>
         </div>
+        <TurretPose />
         <TurnBy axisLabel={sel[0]?.snapAxis ? 'the mated axis' : 'world up (Y)'} onTurn={(d) => st.rotateSelected(d)} />
         <Btn tone="ghost" className="mt-1.5" onClick={st.unhideAll}>
           <Eye size={14} /> Unhide all

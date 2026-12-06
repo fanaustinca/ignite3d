@@ -15,7 +15,7 @@ import { ProjectsModal } from './components/ProjectsModal';
 import { runRobotCheck, startRobotCheck, useCheckStore } from './services/robotCheck';
 import { Viewport, viewportBus } from './viewport/Viewport';
 import { redo, undo, useCadStore } from './store/useCadStore';
-import { loadFullCatalog, proceduralVisual, pruneMeshCache } from './services/assetLoader';
+import { loadFullCatalog, proceduralVisual, pruneMeshCache, visualFor } from './services/assetLoader';
 import { worldSnaps } from './lib/snap';
 import { Group, Mesh } from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
@@ -324,6 +324,13 @@ function useShortcuts() {
     manifest: () => buildManifest(useCadStore.getState().instances, useCadStore.getState().catalog),
   },
   fit: () => viewportBus.fit(),
+  /** what the viewport would draw for a part (debug: meshes / triangles / source) */
+  visualOf: (sku: string) => {
+    const part = useCadStore.getState().catalog[sku];
+    if (!part) return null;
+    const v = visualFor(part);
+    return { source: v.source, meshes: v.meshes.length, tris: v.meshes.reduce((a: number, m) => a + (m.geometry.index ? m.geometry.index.count : m.geometry.attributes.position.count) / 3, 0) };
+  },
   project: (p: [number, number, number]) => viewportBus.project(p),
   setView: (pos: [number, number, number], target: [number, number, number]) => viewportBus.setView(pos, target),
   ghost: () => (window as unknown as { __igniteGhost?: () => unknown }).__igniteGhost?.(),
