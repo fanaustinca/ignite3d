@@ -21,7 +21,7 @@ import { axisKey, planFasten, spreadPick, type FastenOptions, type FastenPlan, t
 
 export type Theme = 'dark' | 'light';
 export type Tool = 'select' | 'fasten' | 'chain' | 'tread' | 'tubing' | 'measure' | 'group' | 'shaft' | 'mate';
-export type Modal = null | 'pattern' | 'help' | 'settings' | 'bom' | 'export' | 'upload' | 'share' | 'cloud' | 'projects' | 'test' | 'tubing' | 'group';
+export type Modal = null | 'pattern' | 'offline' | 'help' | 'settings' | 'bom' | 'export' | 'upload' | 'share' | 'cloud' | 'projects' | 'test' | 'tubing' | 'group';
 
 export interface Toast {
   id: number;

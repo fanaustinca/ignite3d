@@ -1,0 +1,15 @@
+{
+  "name": "Ignite3D — goBILDA FTC CAD",
+  "short_name": "Ignite3D",
+  "description": "Browser CAD for goBILDA FTC robots, with Live Test physics. Made by Spark Servos.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#16181d",
+  "theme_color": "#16181d",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icon-512-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

@@ -378,7 +378,7 @@ export function forgetVisual(sku: string) {
  */
 /** Bump when shipped meshes change (v2: coloured motors) so browsers drop their cached copies. */
 const MESH_REV = 3;
-const meshCacheKey = (part: CatalogPart) => (part.isCustom ? `part-mesh-${part.sku}` : `part-mesh-v${MESH_REV}-${part.sku}`);
+export const meshCacheKey = (part: CatalogPart) => (part.isCustom ? `part-mesh-${part.sku}` : `part-mesh-v${MESH_REV}-${part.sku}`);
 
 /** Remove cached meshes of shipped parts from older mesh revisions (custom parts are never touched). */
 export async function pruneMeshCache(shipped: Set<string>) {
@@ -508,9 +508,11 @@ export async function fetchStepFragments(skus: string[], cfg: AssetConfig, onPro
   await Promise.all(
     skus.map(async (sku) => {
       const key = `step-frag-${sku}`;
-      const cached = await cacheGet<{ meta: StepIndexEntry; data: string }>(key);
-      if (cached) {
-        out[sku] = { ...cached.meta, data: cached.data };
+      // (stored still gzipped — all of them would be several GB unpacked — and unpacked when a STEP is exported)
+      const cached = await cacheGet<{ meta: StepIndexEntry; data?: string; gz?: ArrayBuffer }>(key);
+      const unpacked = cached ? (cached.data ?? (cached.gz ? await gunzipText(cached.gz).catch(() => null) : null)) : null;
+      if (cached && unpacked) {
+        out[sku] = { ...cached.meta, data: unpacked };
       } else
         for (const base of bases) {
           const idx = await stepIndex(base, cfg);
@@ -519,10 +521,11 @@ export async function fetchStepFragments(skus: string[], cfg: AssetConfig, onPro
           try {
             const res = await fetchWithTimeout(`${base}parts/${sku}.stp.gz`, 60000);
             if (!res.ok) continue;
-            const data = await gunzipText(await res.arrayBuffer());
+            const gz = await res.arrayBuffer();
+            const data = await gunzipText(gz.slice(0));
             if (!data.includes('PRODUCT_DEFINITION')) continue;
             out[sku] = { ...meta, data };
-            await cacheSet(key, { meta, data });
+            await cacheSet(key, { meta, gz });
             break;
           } catch {
             /* next source */
@@ -536,6 +539,63 @@ export async function fetchStepFragments(skus: string[], cfg: AssetConfig, onPro
 
 // ------------------------------------------------------------------ real snap points (lazy)
 
+export const snapCacheKey = (part: CatalogPart) => `part-snaps-v${BUILTIN_CATALOG_VERSION}-${part.sku}-${part.snapCount ?? 0}`;
+export const stepCacheKey = (sku: string) => `step-frag-${sku}`;
+
+/**
+ * Offline download of one shipped part: its mesh (.glb) and snap points (.json), stored raw under the same keys the
+ * loaders read first — so the app finds them with no network. No parsing (fast). Returns the bytes downloaded
+ * (0 when it was already there), or −1 when the part has no files to get.
+ */
+export async function downloadPartOffline(part: CatalogPart, cfg: AssetConfig): Promise<number> {
+  if (part.isCustom) return -1;
+  let bytes = 0;
+  let found = false;
+  const bases = [localBase(), ...(cfg.useCdn ? [cdnBase(cfg.primary)] : [])];
+  const get = async (path: string) => {
+    for (const base of bases) {
+      try {
+        const res = await fetchWithTimeout(`${base}parts/${path}`, 30000);
+        if (res.ok && !(res.headers.get('content-type') ?? '').includes('text/html')) return res;
+      } catch {
+        /* next */
+      }
+    }
+    return null;
+  };
+  const mk = meshCacheKey(part);
+  if (await cacheGet(mk)) found = true;
+  else {
+    const r = await get(`${part.sku}.glb`);
+    if (r) {
+      found = true;
+      const buf = await r.arrayBuffer();
+      await cacheSet(mk, buf);
+      bytes += buf.byteLength;
+    }
+  }
+  const sk = snapCacheKey(part);
+  if (!(await cacheGet(sk))) {
+    const r = await get(`${part.sku}.json`);
+    if (r) {
+      const txt = await r.text();
+      const j = JSON.parse(txt) as { snapPoints?: SnapPoint[] };
+      if (Array.isArray(j.snapPoints)) {
+        await cacheSet(sk, j.snapPoints);
+        bytes += txt.length;
+      }
+    }
+  }
+  return found ? bytes : -1;
+}
+
+/** Which STEP fragments the CAD data site has (for the offline download's list). */
+export async function stepSkus(cfg: AssetConfig): Promise<string[]> {
+  const base = cfg.cadBaseUrl ?? 'https://fanaustinca.github.io/ignite3d-cad/';
+  const idx = await stepIndex(base, cfg);
+  return idx ? Object.keys(idx) : [];
+}
+
 const snapInflight = new Map<string, Promise<SnapPoint[] | null>>();
 /** Load parts/{sku}.json (snap points measured from the real goBILDA STEP). */
 export function fetchPartSnaps(part: CatalogPart, cfg: AssetConfig): Promise<SnapPoint[] | null> {
@@ -543,7 +603,7 @@ export function fetchPartSnaps(part: CatalogPart, cfg: AssetConfig): Promise<Sna
   const running = snapInflight.get(sku);
   if (running) return running;
   const p = (async () => {
-    const key = `part-snaps-v${BUILTIN_CATALOG_VERSION}-${sku}-${part.snapCount ?? 0}`;
+    const key = snapCacheKey(part);
     const cached = await cacheGet<SnapPoint[]>(key);
     if (cached) return cached;
     const bases = [localBase(), ...(cfg.useCdn ? [cdnBase(cfg.primary)] : [])];

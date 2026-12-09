@@ -11,6 +11,8 @@ import { CloudModal } from './components/CloudModal';
 import { GroupNameModal, PatternModal, TubingModal } from './components/ToolModals';
 import { startCloud, useCloudStore } from './services/cloud';
 import { usePresence } from './services/presence';
+import { OfflineModal } from './components/OfflineModal';
+import { useOffline } from './services/offline';
 import { initProjects, saveProjectBuild, useProjectStore } from './services/projects';
 import { ProjectsModal } from './components/ProjectsModal';
 import { runRobotCheck, startRobotCheck, useCheckStore } from './services/robotCheck';
@@ -315,6 +317,7 @@ function useShortcuts() {
 (window as unknown as Record<string, unknown>).__ignite = {
   cloud: useCloudStore,
   presence: usePresence,
+  offline: useOffline,
   projects: useProjectStore,
   customParts: { save: saveCustomPart, remove: deleteCustomPart, list: listCustomParts },
   version: APP_VERSION,
@@ -393,6 +396,7 @@ export default function App() {
       {modal === 'bom' && <BomModal />}
       {modal === 'export' && <ExportModal />}
       {modal === 'settings' && <SettingsModal />}
+      {modal === 'offline' && <OfflineModal />}
       {modal === 'tubing' && <TubingModal />}
       {modal === 'pattern' && <PatternModal />}
       {modal === 'group' && <GroupNameModal />}

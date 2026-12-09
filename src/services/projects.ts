@@ -92,7 +92,7 @@ async function writeBuild(id: string, instances: PlacedInstance[]) {
   if (!small && ok) lsWrite(lsBuild(id), null);
   return ok;
 }
-async function readBuild(id: string): Promise<PlacedInstance[]> {
+export async function readBuild(id: string): Promise<PlacedInstance[]> {
   const m = mem.get(id);
   if (m) return m;
   const fromLs = fromBuildFile(lsRead(lsBuild(id), null));

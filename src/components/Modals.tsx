@@ -497,6 +497,15 @@ export function SettingsModal() {
   return (
     <Modal testid="settings-modal" title="Settings · GitHub parts repository" onClose={() => st.set({ modal: null })}>
       <div className="space-y-4">
+        <section className="flex items-center justify-between gap-3 rounded-lg bg-panel-2 p-3">
+          <div>
+            <div className="font-semibold">Offline mode</div>
+            <p className="text-[12px] text-muted">Install Ignite3D as an app and download the parts, so it works with no internet.</p>
+          </div>
+          <Btn data-testid="settings-offline" onClick={() => st.set({ modal: 'offline' })}>
+            Set up…
+          </Btn>
+        </section>
         <section>
           <div className="mb-1 font-semibold">Primary parts repo</div>
           <p className="mb-2 text-[12px] text-muted">

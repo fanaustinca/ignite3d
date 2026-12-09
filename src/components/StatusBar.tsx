@@ -6,8 +6,10 @@ import { APP_VERSION, TEAM_CREDIT } from '../version';
 import { useCheckStore } from '../services/robotCheck';
 import { useCloudStore } from '../services/cloud';
 import { CloudStatusText } from './CloudModal';
+import { useOffline } from '../services/offline';
 
 export function StatusBar() {
+  const online = useOffline((o) => o.online);
   const st = useCadStore();
   const m = useMemo(() => massProps(st.instances, st.catalog), [st.instances, st.catalog]);
   const placing = st.placingSku ? st.catalog[st.placingSku] : null;
@@ -129,6 +131,11 @@ export function StatusBar() {
         <div className="whitespace-nowrap" data-testid="save-state" title="Your build is saved in this browser automatically">
           {st.savedAt ? <span className="text-green-600 dark:text-green-400">● Saved</span> : <span>○ Saving…</span>}
         </div>
+      )}
+      {!online && (
+        <button type="button" data-testid="offline-indicator" className="whitespace-nowrap text-amber-600 hover:underline dark:text-amber-400" onClick={() => st.set({ modal: 'offline' })} title="No internet: using the parts on this computer">
+          ⚡ Offline
+        </button>
       )}
       <div className="whitespace-nowrap border-l border-line pl-3" data-testid="credit">
         <span className="font-medium text-accent">{TEAM_CREDIT}</span> · v{APP_VERSION}

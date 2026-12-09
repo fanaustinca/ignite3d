@@ -1,11 +1,11 @@
 {
   "name": "ignite3d",
   "private": true,
-  "version": "2.0.1",
+  "version": "2.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite-node scripts/build-catalog.ts && tsc -b && vite build",
+    "build": "vite-node scripts/build-catalog.ts && tsc -b && vite build && vite-node scripts/build-sw.ts",
     "preview": "vite preview --port 4791 --strictPort",
     "typecheck": "tsc -b",
     "test:unit": "vitest run",

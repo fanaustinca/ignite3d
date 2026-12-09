@@ -27,6 +27,17 @@
   and the parts they're holding — outlined in their colour and locked for everyone else until they let go.
   (Presence needs the `presence` rules in `firestore.rules` deployed; without them, edits still sync and merge.)
 
+## Offline mode (v2.1)
+
+Ignite3D installs as an app (PWA: Chrome / Edge → the install icon in the address bar, or **Offline mode → Install app**)
+and works with no internet. **Offline mode** (tools search, or Settings) downloads, into the browser's storage the app
+always reads first:
+- **Part models** — all 1,185 goBILDA parts (≈215 MB) or only the parts in your robots (every saved project + what's on
+  screen + all screws and nuts). Enough to build, fasten, run Robot Check and Live Test, export STL / GLB / BOM.
+- **STEP export data** (optional) — none, only your robots' parts, or all (≈1.4 GB), for exact STEP export offline.
+The app itself (≈6 MB) is kept by a service worker; a ⚡ Offline badge shows when there's no connection. Cloud files sync
+again when you're back online.
+
 ## What it does
 
 - **Hole-to-hole snapping on the goBILDA grid.** Every part's holes (8 mm grid, 14 mm bores, 16 mm square

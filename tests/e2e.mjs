@@ -892,6 +892,41 @@ await test('live multiplayer: two people editing at the same moment both keep th
   }
 });
 
+await test('offline mode: the app opens with no internet and uses downloaded parts (models + exact STEP)', async () => {
+  const p = await newPage({ fresh: false });
+  try {
+    await p.goto(`${URL0}?sw`, { waitUntil: 'load' });
+    await p.waitForFunction(() => window.__ignite?.store);
+    await p.reload({ waitUntil: 'load' });
+    await p.waitForFunction(() => !!navigator.serviceWorker?.controller, { timeout: 30000 });
+    await p.evaluate(() => window.__ignite.loadExample('tank'));
+    await sleep(2500);
+    await p.evaluate(() => window.__ignite.store.getState().set({ modal: 'offline' }));
+    await p.waitForSelector('[data-testid="offline-models-mine"]');
+    await p.click('[data-testid="offline-models-mine"]');
+    await p.click('[data-testid="offline-step-none"]');
+    await p.click('[data-testid="offline-download"]');
+    await p.waitForFunction(() => !window.__ignite.offline.getState().running && window.__ignite.offline.getState().message, { timeout: 180000 });
+    const o = await p.evaluate(() => window.__ignite.offline.getState());
+    assert(o.failed === 0 && o.have.models >= 5, JSON.stringify({ msg: o.message, have: o.have }));
+    await p.setOfflineMode(true);
+    await p.reload({ waitUntil: 'load' });
+    await p.waitForFunction(() => window.__ignite?.store, { timeout: 30000 });
+    await sleep(2500);
+    const st2 = await p.evaluate(() => {
+      const s = window.__ignite.store.getState();
+      return { n: s.instances.length, status: [...new Set(s.instances.map((i) => s.assetStatus[i.sku]))] };
+    });
+    assert(st2.n > 50 && st2.status.every((x) => x === 'cached'), JSON.stringify(st2));
+    assert(await p.$('[data-testid="offline-indicator"]'), 'offline badge');
+    await p.screenshot({ path: join(SHOTS, '32-offline.png') });
+  } finally {
+    await p.setOfflineMode(false).catch(() => {});
+    await p.close().catch(() => {});
+    await page.bringToFront();
+  }
+});
+
 await test('REV hubs in the catalog; collision + stability checks can be turned off; projects keep separate robots', async () => {
   const hub = await st(() => window.__ignite.store.getState().catalog['REV-31-1595']);
   assert(hub && hub.category === 'Electronics' && hub.priceUsd === 375, `control hub ${hub && hub.category}`);
