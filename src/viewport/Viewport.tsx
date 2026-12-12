@@ -1,7 +1,7 @@
 import { constrainMoves } from '../lib/shaftBind';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { GizmoHelper, GizmoViewcube, Grid, Html, OrbitControls, TransformControls } from '@react-three/drei';
+import { GizmoHelper, GizmoViewcube, Grid, Html, OrbitControls, PerformanceMonitor, TransformControls } from '@react-three/drei';
 import {
   Box3,
   BoxGeometry,
@@ -41,6 +41,10 @@ import { compatible, instanceMatrix, mateTransform, q4, SNAP_COLORS, toQuat, toV
 import { instanceWorldBox, massProps, robotBounds, sizeCheck, SIZE_LIMIT_MM } from '../lib/metrics';
 import { useCheckStore } from '../services/robotCheck';
 import { chainKind, chainLinkMatrices, isChainSku, linkGeometry, resolveChains } from '../lib/chain';
+import { plateShape } from '../lib/plate/registry';
+import { plateMesh } from '../lib/plate/mesh';
+import { isPlateSku } from '../lib/plate/spec';
+import { tieGeometry, tiePath } from '../lib/ziptie';
 import { placeAssembly } from '../lib/assemblies';
 import { usePresence } from '../services/presence';
 
@@ -183,7 +187,7 @@ function HoverOverlay() {
   const selected = useCadStore((s) => (hovered ? s.selection.includes(hovered) : false));
   const visual = useVisual(inst?.sku ?? '');
   const mat = useMemo(() => new MeshBasicMaterial({ color: '#ff6a13', transparent: true, opacity: 0.16, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 }), []);
-  if (!inst || !visual || placing || selected || isChainSku(inst.sku)) return null;
+  if (!inst || !visual || placing || selected || isChainSku(inst.sku) || inst.tie || isPlateSku(inst.sku)) return null;
   return (
     <group position={inst.position} quaternion={q4(inst.quaternion)} raycast={() => null}>
       {visual.meshes.map((m, k) => (
@@ -203,7 +207,7 @@ function PartsLayer() {
     const xray = new Map<string, PlacedInstance[]>();
     const selected: PlacedInstance[] = [];
     for (const i of instances) {
-      if (i.hidden || isChainSku(i.sku)) continue;
+      if (i.hidden || isChainSku(i.sku) || i.tie || isPlateSku(i.sku)) continue;
       if (sel.has(i.instanceId)) {
         selected.push(i);
         continue;
@@ -227,6 +231,8 @@ function PartsLayer() {
         <SelectedPart key={i.instanceId} inst={i} preview={preview?.[i.instanceId]} />
       ))}
       <ChainLayer />
+      <PlateLayer />
+      <TieLayer />
       <Teammates />
     </group>
   );
@@ -287,6 +293,107 @@ function ChainMesh({ id, sku, mats, color, ghost }: { id: string; sku: string; m
     };
   }, [mats, id]);
   return <instancedMesh key={mats.length} ref={ref} args={[linkGeoOf(sku), material, Math.max(1, mats.length)]} frustumCulled={false} />;
+}
+
+// ------------------------------------------------------------------ polyurethane plates (drawn bent) and zip ties
+
+const plateMats = new Map<string, MeshStandardMaterial>();
+/** smooth-shaded (a bent sheet), slightly glossy like cast polyurethane */
+const plateMat = (color: string) => plateMats.get(color) ?? plateMats.set(color, new MeshStandardMaterial({ color: new Color(color), roughness: 0.55, metalness: 0, side: DoubleSide })).get(color)!;
+const plateGeos = new Map<string, { v: number; g: BufferGeometry }>();
+/** The plate's mesh on its current bent shape (rebuilt when the shape changes). */
+export function plateGeometry(inst: PlacedInstance, part: CatalogPart) {
+  const sh = plateShape(inst.instanceId);
+  const v = sh?.version ?? -1;
+  const key = `${inst.instanceId}|${inst.sku}`;
+  const c = plateGeos.get(key);
+  if (c && c.v === v) return c.g;
+  c?.g.dispose();
+  const m = plateMesh(part, sh && !sh.field.flat ? sh.field : null);
+  const g = new BufferGeometry();
+  g.setAttribute('position', new BufferAttribute(m.position, 3));
+  g.setAttribute('normal', new BufferAttribute(m.normal, 3));
+  g.computeBoundingSphere();
+  g.computeBoundingBox();
+  plateGeos.set(key, { v, g });
+  return g;
+}
+
+function PlateLayer() {
+  const instances = useCadStore((s) => s.instances);
+  const catalog = useCadStore((s) => s.catalog);
+  const selection = useCadStore((s) => s.selection);
+  const preview = useCadStore((s) => s.preview);
+  useCadStore((s) => s.plateVersion);
+  const sel = new Set(selection);
+  return (
+    <>
+      {instances
+        .filter((i) => !i.hidden && isPlateSku(i.sku) && catalog[i.sku])
+        .map((i) => (
+          <PlateMesh key={i.instanceId} inst={i} part={catalog[i.sku]} selected={sel.has(i.instanceId)} preview={preview?.[i.instanceId]} />
+        ))}
+    </>
+  );
+}
+
+function PlateMesh({ inst, part, selected, preview }: { inst: PlacedInstance; part: CatalogPart; selected: boolean; preview?: { position: Vec3; quaternion: Quat } }) {
+  const ref = useRef<Mesh>(null);
+  const geometry = plateGeometry(inst, part);
+  const base = plateMat(part.plate?.spec.color ?? '#e8a33a');
+  const material = inst.ghosted ? xrayMaterial(base) : selected ? selectedMaterial(base) : base;
+  useLayoutEffect(() => {
+    const m = ref.current;
+    if (!m) return;
+    m.userData = { pick: true, id: inst.instanceId };
+    pickables.add(m);
+    return () => {
+      pickables.delete(m);
+    };
+  }, [inst.instanceId, geometry]);
+  const t = preview ?? inst;
+  return <mesh ref={ref} geometry={geometry} material={material} position={t.position} quaternion={q4(t.quaternion)} />;
+}
+
+const tieMat = new MeshStandardMaterial({ color: '#1b1c1f', roughness: 0.7, metalness: 0 });
+const tieSelMat = new MeshStandardMaterial({ color: '#1b1c1f', emissive: new Color('#ff6a13'), emissiveIntensity: 0.6, roughness: 0.7 });
+const tieBadMat = new MeshStandardMaterial({ color: '#e5484d', roughness: 0.7 });
+
+function TieLayer() {
+  const instances = useCadStore((s) => s.instances);
+  const catalog = useCadStore((s) => s.catalog);
+  const selection = useCadStore((s) => s.selection);
+  const plateVersion = useCadStore((s) => s.plateVersion);
+  const ties = useMemo(() => {
+    const byId = new Map(instances.map((i) => [i.instanceId, i]));
+    return instances.filter((i) => i.tie && !i.hidden).map((t) => ({ t, path: tiePath(t, byId, catalog) }));
+    // (plateVersion: a bent plate moves its holes)
+  }, [instances, catalog, plateVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+  const sel = new Set(selection);
+  return (
+    <>
+      {ties.map(({ t, path }) => (
+        <TieMesh key={t.instanceId} id={t.instanceId} path={path} at={t.position} selected={sel.has(t.instanceId)} />
+      ))}
+    </>
+  );
+}
+
+function TieMesh({ id, path, at, selected }: { id: string; path: ReturnType<typeof tiePath>; at: Vec3; selected: boolean }) {
+  const ref = useRef<Mesh>(null);
+  const geometry = useMemo(() => (path ? tieGeometry(path) : new SphereGeometry(2.5, 10, 8)), [path]);
+  useEffect(() => () => geometry.dispose(), [geometry]);
+  useLayoutEffect(() => {
+    const m = ref.current;
+    if (!m) return;
+    m.userData = { pick: true, id };
+    pickables.add(m);
+    return () => {
+      pickables.delete(m);
+    };
+  }, [id, geometry]);
+  // a tie whose part was removed: a red blob where it was, so it can be found and deleted
+  return <mesh ref={ref} geometry={geometry} material={!path ? tieBadMat : selected ? tieSelMat : tieMat} position={path ? [0, 0, 0] : at} />;
 }
 
 // ------------------------------------------------------------------ interaction (ghost, snapping, fasten, selection)
@@ -357,6 +464,7 @@ function Interaction() {
   const nutMats = useMemo(() => nutVisual?.meshes.map((m) => ghostMaterial(m.material)) ?? [], [nutVisual]);
   const occCache = useRef<{ instances: PlacedInstance[] | null; set: Set<WorldSnap> }>({ instances: null, set: new Set() });
   const fastenTarget = useRef<WorldSnap | null>(null);
+  const tieTarget = useRef<WorldSnap | null>(null);
   const placingSku = useCadStore((s) => s.placingSku);
   const placingAssembly = useCadStore((s) => s.placingAssembly);
   const ghostVisual = useVisual(placingSku ?? '');
@@ -366,7 +474,7 @@ function Interaction() {
     if (anchorCache.current.part !== part) anchorCache.current = { part, list: anchorOrder(part) };
     return anchorCache.current.list;
   };
-  const snapCache = useRef(new Map<string, { key: PlacedInstance; part: CatalogPart; snaps: WorldSnap[] }>());
+  const snapCache = useRef(new Map<string, { key: PlacedInstance; part: CatalogPart; snaps: WorldSnap[]; v: number }>());
   const bestRot = useRef<{ key: string; ranked: ReturnType<typeof rankAnchors> }>({ key: '', ranked: [] });
 
   useEffect(() => {
@@ -463,7 +571,9 @@ function Interaction() {
           s.gridStep !== p.gridStep ||
           s.placingSku !== p.placingSku ||
           s.tool !== p.tool ||
-          s.catalog !== p.catalog
+          s.catalog !== p.catalog ||
+          s.plateVersion !== p.plateVersion ||
+          s.tiePick !== p.tiePick
         )
           dirty.current = true;
       }),
@@ -472,9 +582,10 @@ function Interaction() {
 
   function worldSnapsCached(inst: PlacedInstance, part: CatalogPart) {
     const c = snapCache.current.get(inst.instanceId);
-    if (c && c.key === inst && c.part === part) return c.snaps;
+    const v = part.plate ? (plateShape(inst.instanceId)?.version ?? 0) : 0;
+    if (c && c.key === inst && c.part === part && c.v === v) return c.snaps;
     const snaps = worldSnaps(inst, part);
-    snapCache.current.set(inst.instanceId, { key: inst, part, snaps });
+    snapCache.current.set(inst.instanceId, { key: inst, part, snaps, v });
     return snaps;
   }
 
@@ -607,10 +718,11 @@ function Interaction() {
     }
   }
 
-  useFrame(({ clock }) => {
+  useFrame(({ clock, invalidate }) => {
     if (targetRef.current?.visible) {
       const k = 1 + Math.sin(clock.elapsedTime * 7) * 0.12;
       targetRef.current.scale.setScalar(k);
+      invalidate(); // (the pulse keeps drawing while a hole is targeted)
     }
     if (!dirty.current) return;
     dirty.current = false;
@@ -668,6 +780,28 @@ function Interaction() {
     }
     fastenTarget.current = null;
     if (fastenGhostRef.current) fastenGhostRef.current.visible = false;
+
+    // ---------- ziptie tool: any hole on the face under the mouse
+    if (st.tool === 'ziptie' && !st.placingSku) {
+      const cands = faceSnaps((s) => !s.snap.male);
+      setMarkers(cands);
+      let best: WorldSnap | null = null;
+      let bd = snapRadius() * 1.4;
+      if (hit) for (const s of cands) {
+        const d = s.pos.distanceTo(hit.point);
+        if (d < bd) {
+          bd = d;
+          best = s;
+        }
+      }
+      tieTarget.current = best;
+      showTarget(best);
+      const info = best ? (st.tiePick ? 'Click: tie to this hole' : 'Click: this hole’s part gets pulled') : st.tiePick ? 'Ziptie: now click the hole to tie it to' : 'Ziptie: click a hole on the part to pull';
+      if (st.lastSnapInfo !== info) st.set({ lastSnapInfo: info });
+      gl.domElement.style.cursor = best ? 'crosshair' : 'default';
+      return;
+    }
+    tieTarget.current = null;
 
     // ---------- measure tool: preview where the click lands (hole centres snap)
     if (st.tool === 'measure' && !st.placingSku) {
@@ -839,6 +973,11 @@ function Interaction() {
       const t = fastenTarget.current;
       if (t) st.fastenAt(t.instanceId, t.snap.id);
       else st.toast('Hover an M4 hole on a joint (orange rings) and click it.', 'info');
+      return;
+    }
+    if (st.tool === 'ziptie' && !st.placingSku) {
+      const t = tieTarget.current;
+      st.ziptieClick(t?.instanceId ?? null, t?.snap.id ?? null);
       return;
     }
     if ((st.tool === 'chain' || st.tool === 'tread') && !st.placingSku) {
@@ -1527,7 +1666,7 @@ function CheckOverlay() {
 // ------------------------------------------------------------------ camera helpers
 
 function CameraRig() {
-  const { camera, controls, gl } = useThree();
+  const { camera, controls, gl, invalidate } = useThree();
   useEffect(() => {
     viewportBus.project = (p: Vec3) => {
       camera.updateMatrixWorld();
@@ -1568,26 +1707,84 @@ function CameraRig() {
         oc.update();
       } else camera.lookAt(c);
     };
-  }, [camera, controls, gl]);
+    // (camera moves from outside the canvas: draw a frame for them — the view only redraws on demand)
+    for (const k of ['fit', 'setView', 'focus'] as const) {
+      const f = viewportBus[k] as (...a: never[]) => void;
+      (viewportBus as Record<string, unknown>)[k] = (...a: never[]) => {
+        f(...a);
+        invalidate();
+      };
+    }
+  }, [camera, controls, gl, invalidate]);
   return null;
+}
+
+/**
+ * The 3D view only draws when something changed (frameloop "demand"): the store, the mouse / keys over it, camera
+ * moves (the controls ask for frames themselves) or a running animation. Idle, it costs nothing.
+ */
+function DemandDriver() {
+  const { invalidate, gl } = useThree();
+  useEffect(() => {
+    const el = gl.domElement;
+    const kick = () => invalidate();
+    const evs = ['pointermove', 'pointerdown', 'pointerup', 'wheel', 'pointerleave'] as const;
+    evs.forEach((e) => el.addEventListener(e, kick, { passive: true }));
+    window.addEventListener('keydown', kick);
+    window.addEventListener('keyup', kick);
+    window.addEventListener('resize', kick);
+    const unsubs = [useCadStore.subscribe(kick), useCheckStore.subscribe(kick), usePresence.subscribe(kick)];
+    // (a few frames after start: meshes and the first layout settle)
+    const t = setInterval(kick, 1000);
+    return () => {
+      evs.forEach((e) => el.removeEventListener(e, kick));
+      window.removeEventListener('keydown', kick);
+      window.removeEventListener('keyup', kick);
+      window.removeEventListener('resize', kick);
+      unsubs.forEach((u) => u());
+      clearInterval(t);
+    };
+  }, [gl, invalidate]);
+  return null;
+}
+
+/** Colours of the 3D view per theme and colour scheme. */
+export function viewColors(dark: boolean, scheme: 'classic' | 'orange-blue') {
+  if (scheme === 'orange-blue')
+    return dark
+      ? { bg: '#091322', sky: '#d7e4ff', ground: '#1a2030', cell: '#16263d', section: '#23406a', cube: '#13223a', cubeText: '#e7eef9', cubeStroke: '#23406a' }
+      : { bg: '#d3e0f2', sky: '#ffffff', ground: '#a6b6cd', cell: '#bccde6', section: '#93abd0', cube: '#f2f7fe', cubeText: '#0b1830', cubeStroke: '#b3c6e2' };
+  return dark
+    ? { bg: '#121316', sky: '#dfe6ff', ground: '#2a2420', cell: '#24262b', section: '#3a3e46', cube: '#26282d', cubeText: '#e5e7eb', cubeStroke: '#3b3f47' }
+    : { bg: '#e9ecf0', sky: '#ffffff', ground: '#b9b2a8', cell: '#d3d7de', section: '#b4bac4', cube: '#ffffff', cubeText: '#1f2937', cubeStroke: '#cbd0d8' };
 }
 
 export function Viewport() {
   const theme = useCadStore((s) => s.theme);
+  const scheme = useCadStore((s) => s.scheme);
+  const quality = useCadStore((s) => s.quality);
   const dark = theme === 'dark';
+  const col = viewColors(dark, scheme);
   const paused = useCadStore((s) => s.modal === 'test');
+  const maxDpr = quality === 'high' ? 2 : quality === 'balanced' ? 1.5 : 1;
+  // drops toward 1× by itself when frames get slow (big robots on a weak GPU), back up when there's headroom
+  const [dpr, setDpr] = useState(Math.min(maxDpr, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1));
+  useEffect(() => setDpr(Math.min(maxDpr, window.devicePixelRatio || 1)), [maxDpr]);
   return (
     <Canvas
-      frameloop={paused ? 'never' : 'always'}
+      key={quality === 'fast' ? 'fast' : 'aa'}
+      frameloop={paused ? 'never' : 'demand'}
       data-testid="viewport"
       camera={{ position: [420, 340, 560], fov: 40, near: 1, far: 40000 }}
-      gl={{ antialias: true, preserveDrawingBuffer: true }}
-      dpr={[1, 2]}
-      onCreated={({ gl }) => gl.setClearColor(dark ? '#121316' : '#e9ecf0')}
+      gl={{ antialias: quality !== 'fast', preserveDrawingBuffer: true, powerPreference: 'high-performance' }}
+      dpr={dpr}
+      onCreated={({ gl }) => gl.setClearColor(col.bg)}
       style={{ background: 'var(--viewport)' }}
     >
-      <color attach="background" args={[dark ? '#121316' : '#e9ecf0']} />
-      <hemisphereLight args={[dark ? '#dfe6ff' : '#ffffff', dark ? '#2a2420' : '#b9b2a8', dark ? 1.1 : 1.25]} />
+      <DemandDriver />
+      <PerformanceMonitor onDecline={() => setDpr((d) => Math.max(1, d - 0.25))} onIncline={() => setDpr((d) => Math.min(maxDpr, d + 0.25))} flipflops={4} />
+      <color attach="background" args={[col.bg]} />
+      <hemisphereLight args={[col.sky, col.ground, dark ? 1.1 : 1.25]} />
       <directionalLight position={[300, 600, 400]} intensity={dark ? 1.6 : 1.4} />
       <directionalLight position={[-400, 250, -300]} intensity={0.55} />
       <ambientLight intensity={0.25} />
@@ -1597,8 +1794,8 @@ export function Viewport() {
         sectionSize={48}
         cellThickness={0.6}
         sectionThickness={1}
-        cellColor={dark ? '#24262b' : '#d3d7de'}
-        sectionColor={dark ? '#3a3e46' : '#b4bac4'}
+        cellColor={col.cell}
+        sectionColor={col.section}
         fadeDistance={4000}
         fadeStrength={1.6}
         position={[0, -0.05, 0]}
@@ -1614,7 +1811,7 @@ export function Viewport() {
       <CameraRig />
       <OrbitControls makeDefault enableDamping dampingFactor={0.12} maxDistance={15000} minDistance={20} />
       <GizmoHelper alignment="bottom-right" margin={[72, 72]}>
-        <GizmoViewcube color={dark ? '#26282d' : '#ffffff'} textColor={dark ? '#e5e7eb' : '#1f2937'} strokeColor={dark ? '#3b3f47' : '#cbd0d8'} hoverColor="#ff6a13" opacity={1} />
+        <GizmoViewcube color={col.cube} textColor={col.cubeText} strokeColor={col.cubeStroke} hoverColor="#ff6a13" opacity={1} />
       </GizmoHelper>
     </Canvas>
   );

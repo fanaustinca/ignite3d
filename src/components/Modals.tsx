@@ -2,7 +2,7 @@ import { FEEDBACK_FORM, PART_REQUEST_FORM } from '../config/links';
 import { useMemo, useState } from 'react';
 import { Check, Copy, Download, ExternalLink, FileJson, FolderOpen, Github, RefreshCw, Trash2 } from 'lucide-react';
 import { useCadStore } from '../store/useCadStore';
-import { bomCsv, bomRows, buildGlb, buildManifest, buildStep, buildStl, download } from '../export/files';
+import { bomCsv, bomRows, buildGlb, buildManifest, buildStep, buildStl, download, shownSku } from '../export/files';
 import { fromBuildFile, shareUrl, toBuildFile } from '../lib/share';
 import { Btn, Modal } from './ui';
 import { LogoMark, Wordmark } from './Logo';
@@ -32,6 +32,8 @@ const SHORTCUTS: [string, string][] = [
   ['F', 'Smart Fasten tool (click a hole in a joint)'],
   ['J', 'Fasten Joint: auto-screw all aligned joints of the selection'],
   ['N', 'Chain tool: click two sprockets to run a chain between them (or select two sprockets, then N)'],
+  ['Z', 'Ziptie tool: click a hole on the part to pull, then the hole to tie it to (any kind of hole)'],
+  ['Shift+P', 'Polyurethane plate: draw a bendable sheet of any shape (sketch window)'],
   ['Shift+N', 'Tread tool: click two track sprockets (goBILDA 24 mm tracks) or two timing-belt pulleys — any direction, flat runs too'],
   ['/  or  Ctrl+K', 'All tools: search every tool (the toolbar shows the most used; your most used extras get pinned)'],
   ['I', 'Isolate: show only the selection (again: show everything)'],
@@ -291,7 +293,7 @@ export function BomModal() {
           <tbody>
             {rows.map((r) => (
               <tr key={r.sku} className="border-b border-line/50">
-                <td className="py-1.5 font-mono text-[11.5px]">{r.sku}</td>
+                <td className="py-1.5 font-mono text-[11.5px]">{shownSku(r.sku)}</td>
                 <td>
                   {r.name}
                   <span className="ml-2 text-[10.5px] text-muted">{r.category}</span>
@@ -473,7 +475,7 @@ export function ExportModal() {
   );
 }
 
-export function SettingsModal() {
+export function RepoModal() {
   const st = useCadStore();
   const [cfg, setCfg] = useState<AssetConfig>(st.assetConfig);
   const [repoTxt, setRepoTxt] = useState(repoLabel(cfg.primary));
@@ -495,17 +497,8 @@ export function SettingsModal() {
     st.toast(`Catalog reloaded: ${res.parts.length} parts${res.teamLoaded ? `, ${res.teamLoaded} team repo(s)` : ''}${c.useCdn && !res.remoteOk ? ' (CDN unreachable — using built-in catalog)' : ''}`, 'ok');
   };
   return (
-    <Modal testid="settings-modal" title="Settings · GitHub parts repository" onClose={() => st.set({ modal: null })}>
+    <Modal testid="repo-modal" title="GitHub parts repository" onClose={() => st.set({ modal: null })}>
       <div className="space-y-4">
-        <section className="flex items-center justify-between gap-3 rounded-lg bg-panel-2 p-3">
-          <div>
-            <div className="font-semibold">Offline mode</div>
-            <p className="text-[12px] text-muted">Install Ignite3D as an app and download the parts, so it works with no internet.</p>
-          </div>
-          <Btn data-testid="settings-offline" onClick={() => st.set({ modal: 'offline' })}>
-            Set up…
-          </Btn>
-        </section>
         <section>
           <div className="mb-1 font-semibold">Primary parts repo</div>
           <p className="mb-2 text-[12px] text-muted">
@@ -591,6 +584,94 @@ export function SettingsModal() {
             Open repo <ExternalLink size={12} />
           </a>
         </div>
+      </div>
+    </Modal>
+  );
+}
+
+/** App settings: look, speed, offline, history (the GitHub parts repo has its own window). */
+export function SettingsModal() {
+  const st = useCadStore();
+  const row = 'flex items-center justify-between gap-3 rounded-lg bg-panel-2 p-3';
+  const seg = (on: boolean) => `rounded-md px-2.5 py-1 text-[12px] font-medium ${on ? 'bg-accent text-accent-ink shadow-sm' : 'text-muted hover:text-ink'}`;
+  return (
+    <Modal testid="settings-modal" title="Settings" onClose={() => st.set({ modal: null })}>
+      <div className="space-y-3">
+        <section className={row}>
+          <div>
+            <div className="font-semibold">Theme</div>
+            <p className="text-[12px] text-muted">Light or dark.</p>
+          </div>
+          <div className="flex gap-1 rounded-lg border border-line p-0.5">
+            {(['light', 'dark'] as const).map((t) => (
+              <button key={t} type="button" className={seg(st.theme === t)} onClick={() => st.set({ theme: t })} data-testid={`settings-theme-${t}`}>
+                {t === 'light' ? 'Light' : 'Dark'}
+              </button>
+            ))}
+          </div>
+        </section>
+        <section className={row}>
+          <div>
+            <div className="font-semibold">Colour scheme</div>
+            <p className="text-[12px] text-muted">Classic graphite, or navy blue with orange.</p>
+          </div>
+          <div className="flex gap-1 rounded-lg border border-line p-0.5">
+            {([
+              ['classic', 'Classic', ['#16171a', '#ff6a13']],
+              ['orange-blue', 'Orange & blue', ['#13223a', '#ff6a13']],
+            ] as const).map(([k, label, sw]) => (
+              <button key={k} type="button" className={`${seg(st.scheme === k)} flex items-center gap-1.5`} onClick={() => st.set({ scheme: k })} data-testid={`settings-scheme-${k}`}>
+                <span className="flex">
+                  <span className="h-3 w-3 rounded-l-full" style={{ background: sw[0] }} />
+                  <span className="h-3 w-3 rounded-r-full" style={{ background: sw[1] }} />
+                </span>
+                {label}
+              </button>
+            ))}
+          </div>
+        </section>
+        <section className={row}>
+          <div>
+            <div className="font-semibold">Graphics quality</div>
+            <p className="text-[12px] text-muted">Fast renders fewer pixels and no smoothing — for older laptops and Chromebooks. The 3D view only redraws when something changes either way.</p>
+          </div>
+          <div className="flex gap-1 rounded-lg border border-line p-0.5">
+            {([
+              ['high', 'Sharp'],
+              ['balanced', 'Balanced'],
+              ['fast', 'Fast'],
+            ] as const).map(([k, label]) => (
+              <button key={k} type="button" className={seg(st.quality === k)} onClick={() => st.set({ quality: k })} data-testid={`settings-quality-${k}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+        </section>
+        <section className={row}>
+          <div>
+            <div className="font-semibold">Offline mode</div>
+            <p className="text-[12px] text-muted">Install Ignite3D as an app and download the parts, so it works with no internet.</p>
+          </div>
+          <Btn data-testid="settings-offline" onClick={() => st.set({ modal: 'offline' })}>
+            Set up…
+          </Btn>
+        </section>
+        <section className={row}>
+          <div>
+            <div className="font-semibold">Version history</div>
+            <p className="text-[12px] text-muted">Earlier versions of this robot, kept on this computer.</p>
+          </div>
+          <Btn onClick={() => st.set({ modal: 'versions' })}>Open…</Btn>
+        </section>
+        <section className={row}>
+          <div>
+            <div className="font-semibold">GitHub parts repository</div>
+            <p className="text-[12px] text-muted">Where part models come from, and your team’s custom-part repos.</p>
+          </div>
+          <Btn data-testid="settings-repo" onClick={() => st.set({ modal: 'repo' })}>
+            Open…
+          </Btn>
+        </section>
       </div>
     </Modal>
   );

@@ -250,6 +250,30 @@ export function Sidebar() {
         </button>
       </div>
       <div className="flex-1 overflow-y-auto px-2 py-2">
+        {!kit && (!q.trim() || /poly|plate|sheet|zip|tie|flex|bend|ramp/i.test(q)) && (
+          <div className="mb-1 grid grid-cols-2 gap-1" data-testid="make-parts">
+            <button
+              type="button"
+              data-testid="sidebar-plate"
+              title="Draw a polyurethane sheet of any shape — it bends, flattens where metal is screwed on"
+              className="flex items-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-left text-[12px] hover:border-accent hover:bg-panel-2"
+              onClick={() => useCadStore.getState().set({ modal: 'plate', plateEdit: null })}
+            >
+              <span className="h-3 w-3 shrink-0 rounded-sm bg-[#e8a33a]" />
+              <span className="truncate">Polyurethane plate…</span>
+            </button>
+            <button
+              type="button"
+              data-testid="sidebar-ziptie"
+              title="Zip tie any two holes together"
+              className="flex items-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-left text-[12px] hover:border-accent hover:bg-panel-2"
+              onClick={() => useCadStore.getState().set({ tool: 'ziptie', tiePick: null, placingSku: null })}
+            >
+              <span className="h-1 w-3 shrink-0 rounded bg-ink/80" />
+              <span className="truncate">Zip tie</span>
+            </button>
+          </div>
+        )}
         {(() => {
           // ready-made mechanisms (shown at the top; searchable like parts)
           const t = q.trim().toLowerCase();

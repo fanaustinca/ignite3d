@@ -1,7 +1,7 @@
 {
   "name": "ignite3d",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -23,6 +23,7 @@
     "lucide-react": "^0.460.0",
     "lz-string": "^1.5.0",
     "meshoptimizer": "1.0.1",
+    "polygon-clipping": "^0.15.7",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "three": "^0.170.0",

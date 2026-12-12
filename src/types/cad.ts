@@ -72,7 +72,9 @@ export interface HoleSpec {
   y: number;
   /** Clearance diameter (circle) or across-flats (hex/rex) in mm. */
   d: number;
-  shape?: 'circle' | 'rex' | 'dshaft' | 'square';
+  shape?: 'circle' | 'rex' | 'dshaft' | 'square' | 'poly';
+  /** outline of a 'poly' hole (cut-out), in the extrusion's (u, v) plane */
+  pts?: Pt2[];
   /** Snap type created on both faces; 'none' for visual-only holes. */
   snap?: SnapType | 'none';
   tapped?: boolean;
@@ -140,6 +142,10 @@ export interface CatalogPart {
   /** Live Test only: one moving piece of a multi-piece catalogue part (the goBILDA gear-driven turret's base, ring and
    * pinion are one STEP): drawn from that part's mesh, keeping the triangles of this piece. */
   splitOf?: { sku: string; piece: string };
+  /** Polyurethane plate drawn with the Plate tool (the SKU encodes the same spec). */
+  plate?: import('../lib/plate/spec').PlateInfo;
+  /** Zip tie (Ziptie tool). */
+  ziptie?: boolean;
 }
 
 export interface PlacedInstance {
@@ -160,6 +166,8 @@ export interface PlacedInstance {
   snapPivot?: Vec3;
   /** Shaft tool: bound to this shaft (instanceId); p / q = its pose in the shaft's frame (p[1] = mm along the shaft). */
   bound?: { shaft: string; p: Vec3; q: Quat };
+  /** Ziptie tool: the two holes this zip tie runs through ([instanceId, snapId] each). */
+  tie?: { a: [string, string]; b: [string, string] };
 }
 
 export interface BuildFile {

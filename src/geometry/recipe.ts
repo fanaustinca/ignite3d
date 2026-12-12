@@ -126,6 +126,8 @@ export function holePts(h: HoleSpec): Pt2[] {
       return dPts(h.d, h.x, h.y);
     case 'square':
       return rectPts(h.x - h.d / 2, h.y - h.d / 2, h.x + h.d / 2, h.y + h.d / 2);
+    case 'poly':
+      return h.pts ?? [];
     default:
       return circlePts(h.d / 2, h.x, h.y);
   }

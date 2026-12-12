@@ -6,6 +6,8 @@
 // below the tolerance. Intended overlaps around a shared hole axis (screw in a hole, shaft in a
 // bore, bearing in a seat) are excluded inside a radius that depends on the snap types.
 import { isChainSku } from '../chain';
+import { isPlateSku } from '../plate/spec';
+import { plateShape } from '../plate/registry';
 import { isGameElement } from '../gameElements';
 import { BufferAttribute, BufferGeometry, DoubleSide, Ray, Vector3, Box3 } from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
@@ -139,6 +141,63 @@ export function penetration(col: Collider, p: Vector3, tol: number): number {
   return insideByRays(col, p) ? r.distance : 0;
 }
 
+/** Penetration by the nearest face's side only (no ray vote): cheap, for interactive settling (zip ties). */
+function quickPen(col: Collider, p: Vector3, tol: number): number {
+  const r = col.bvh.closestPointToPoint(p, target as never);
+  if (!r || r.distance <= tol) return 0;
+  const f = r.faceIndex;
+  const ix = col.index;
+  ta.fromArray(col.pos as Float32Array, ix[f * 3] * 3);
+  tb.fromArray(col.pos as Float32Array, ix[f * 3 + 1] * 3);
+  tc.fromArray(col.pos as Float32Array, ix[f * 3 + 2] * 3);
+  tn.subVectors(tb, ta).cross(tv.subVectors(tc, ta));
+  tv.subVectors(p, r.point);
+  return tv.dot(tn) > 0 ? 0 : r.distance;
+}
+
+/**
+ * A fast "do these two overlap?" for moving a part interactively: up to `max` surface samples of each, tested against
+ * the other's mesh by the nearest face's side. Returns the overlap's centre (world) or null.
+ */
+export function quickOverlap(A: PlacedInstance, ca: Collider, B: PlacedInstance, cb: Collider, tol = 0.3, max = 240): { point: Vector3; depth: number } | null {
+  const ba = worldBox(A, ca), bb = worldBox(B, cb);
+  const ov = ba.clone().intersect(bb);
+  if (ov.isEmpty() || Math.min(...ov.getSize(new Vector3()).toArray()) <= tol) return null;
+  ov.expandByScalar(0.01);
+  let n = 0, deep = 0;
+  const sum = new Vector3();
+  for (const [X, cx, Y, cy] of [
+    [A, ca, B, cb],
+    [B, cb, A, ca],
+  ] as const) {
+    const mX = instanceMatrix(X);
+    const toY = instanceMatrix(Y).invert().multiply(mX);
+    const smp = cx.samples;
+    const total = smp.length / 3;
+    // the samples in the overlap region (cheap), then up to `max` of them spread evenly (the expensive part)
+    const w = new Vector3(), p = new Vector3();
+    const inBox: number[] = [];
+    for (let i = 0; i < total; i++) {
+      w.set(smp[3 * i], smp[3 * i + 1], smp[3 * i + 2]).applyMatrix4(mX);
+      if (ov.containsPoint(w)) inBox.push(i);
+    }
+    const stride = Math.max(1, inBox.length / max);
+    for (let k = 0; k < inBox.length; k += stride) {
+      const i = inBox[Math.floor(k)];
+      p.set(smp[3 * i], smp[3 * i + 1], smp[3 * i + 2]);
+      w.copy(p).applyMatrix4(mX);
+      p.applyMatrix4(toY);
+      const d = quickPen(cy, p, tol);
+      if (d > 0) {
+        n++;
+        deep = Math.max(deep, d);
+        sum.add(w);
+      }
+    }
+  }
+  return n >= 2 || deep > 0.6 ? { point: sum.multiplyScalar(1 / Math.max(1, n)), depth: deep } : null;
+}
+
 interface Axis {
   o: Vector3;
   d: Vector3;
@@ -194,7 +253,7 @@ function probe(A: PlacedInstance, ca: Collider, B: PlacedInstance, cb: Collider,
 }
 
 const pairCache = new Map<string, Collision | null>();
-const poseKey = (i: PlacedInstance) => `${i.sku}@${i.position.map((x) => x.toFixed(3)).join(',')}/${i.quaternion.map((x) => x.toFixed(5)).join(',')}`;
+const poseKey = (i: PlacedInstance) => `${i.sku}@${i.position.map((x) => x.toFixed(3)).join(',')}/${i.quaternion.map((x) => x.toFixed(5)).join(',')}${isPlateSku(i.sku) ? `~${i.instanceId}:${plateShape(i.instanceId)?.version ?? 0}` : ''}`;
 
 export function clearCollisionCache() {
   pairCache.clear();
@@ -260,17 +319,17 @@ export interface CollisionRun {
 export async function findCollisions(
   instances: PlacedInstance[],
   catalog: Record<string, CatalogPart>,
-  meshOf: (part: CatalogPart) => MeshSource | null,
+  meshOf: (part: CatalogPart, inst?: PlacedInstance) => MeshSource | null,
   opts: { tol?: number; only?: Set<string>; onProgress?: (done: number, total: number) => void; yieldEvery?: number } = {},
 ): Promise<CollisionRun> {
   const t0 = performance.now();
   const tol = opts.tol ?? 0.4;
   const list: { inst: PlacedInstance; part: CatalogPart; col: Collider; box: Box3 }[] = [];
   for (const inst of instances) {
-    if (inst.hidden || isChainSku(inst.sku) || isGameElement(inst.sku)) continue;
+    if (inst.hidden || isChainSku(inst.sku) || isGameElement(inst.sku) || inst.tie) continue;
     const part = catalog[inst.sku];
     if (!part) continue;
-    const m = meshOf(part);
+    const m = meshOf(part, inst);
     if (!m || !m.triangles.length) continue;
     const col = buildCollider(m.triangles);
     list.push({ inst, part, col, box: worldBox(inst, col) });

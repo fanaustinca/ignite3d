@@ -1,3 +1,8 @@
+import { plateConstraints } from '../lib/plate/state';
+import { plateShape } from '../lib/plate/registry';
+import { PLATE_THICKNESSES, plateShore, type PlateSpec } from '../lib/plate/spec';
+import { TIE_REACH, tiePath } from '../lib/ziptie';
+import { shownSku } from '../export/files';
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { Bolt, Copy, Eye, EyeOff, FlipHorizontal2, Ghost, Group, LogOut, Pencil, Trash2, Ungroup } from 'lucide-react';
 import { Euler, Quaternion, Vector3 } from 'three';
@@ -477,7 +482,7 @@ export function Inspector() {
             <div className="text-[14px] font-semibold leading-snug" data-testid="sel-name">
               {part.name}
             </div>
-            <div className="mt-0.5 font-mono text-[11.5px] text-muted">{part.sku}</div>
+            <div className="mt-0.5 font-mono text-[11.5px] text-muted">{shownSku(part.sku)}</div>
             {chain !== undefined ? (
               <div className="mt-2 rounded-md bg-panel-2 p-2 text-[12px]" data-testid="chain-info">
                 {chain ? (
@@ -519,6 +524,8 @@ export function Inspector() {
                 </div>
               </div>
             )}
+            {part.plate && <PlateInfoPanel inst={one} part={part} />}
+            {one.tie && <TieInfoPanel inst={one} />}
             <ShaftInfo id={one.instanceId} />
             {part.isCustom && <TintPicker sku={part.sku} tint={part.tint} />}
             {one.groupId && <div className="mt-2 text-[11.5px] text-muted">In group “{one.groupName || 'Group'}” (Ctrl+Shift+G to ungroup)</div>}
@@ -629,5 +636,89 @@ export function Inspector() {
         </Section>
       )}
     </aside>
+  );
+}
+
+/** A polyurethane plate: what holds it, and its bendiness / thickness (changed right here, it re-bends live). */
+function PlateInfoPanel({ inst, part }: { inst: PlacedInstance; part: import('../types/cad').CatalogPart }) {
+  useCadStore((s) => s.plateVersion);
+  const spec = part.plate!.spec;
+  const c = plateConstraints(inst.instanceId);
+  const sh = plateShape(inst.instanceId);
+  const set = (p: Partial<PlateSpec>) => useCadStore.getState().applyPlate(inst.instanceId, { ...spec, ...p });
+  const ties = c?.ties.filter((t) => t.kind === 'tie').length ?? 0;
+  const tiePull = sh?.field.ties ?? [];
+  return (
+    <div className="mt-2 space-y-2 rounded-md bg-panel-2 p-2 text-[12px]" data-testid="plate-info">
+      <div className="text-muted">
+        {c?.clamps.length ? `Flat where ${c.clamps.length} solid part${c.clamps.length > 1 ? 's are' : ' is'} screwed on` : 'Nothing screwed on yet'}
+        {ties ? ` · ${ties} zip tie${ties > 1 ? 's' : ''}` : ''}
+        {sh && !sh.field.flat ? ` · bent (tightest radius ${Math.round(1 / Math.max(1e-6, sh.field.maxCurvature))} mm)` : ' · flat'}
+      </div>
+      {tiePull.some((t) => t.gap > 0.5) && (
+        <div className="text-amber-600 dark:text-amber-400" data-testid="plate-taut">
+          Too stiff to close {tiePull.filter((t) => t.gap > 0.5).length === 1 ? 'a tie' : `${tiePull.filter((t) => t.gap > 0.5).length} ties`}: {tiePull
+            .filter((t) => t.gap > 0.5)
+            .map((t) => `${t.gap.toFixed(1)} mm short at ${Math.round(t.force)} N`)
+            .join(', ')}{' '}
+          — make it bendier or thinner, or move the tie
+        </div>
+      )}
+      <label className="block">
+        <span className="flex justify-between text-muted">
+          <span>Bendiness</span>
+          <span className="num">
+            {spec.bend} · ≈{plateShore(spec.bend)}
+          </span>
+        </span>
+        {/* (applied when you let go: each value is a new plate) */}
+        <input
+          type="range"
+          min={1}
+          max={100}
+          defaultValue={spec.bend}
+          key={inst.sku}
+          className="w-full"
+          data-testid="plate-bend-inspector"
+          onPointerUp={(e) => set({ bend: Number((e.target as HTMLInputElement).value) })}
+          onKeyUp={(e) => set({ bend: Number((e.target as HTMLInputElement).value) })}
+        />
+      </label>
+      <div className="flex items-center gap-2">
+        <select className="field flex-1 py-0.5 text-[12px]" value={spec.t} onChange={(e) => set({ t: Number(e.target.value) })} aria-label="Thickness">
+          {PLATE_THICKNESSES.map((t) => (
+            <option key={t.t} value={t.t}>
+              {t.label}
+            </option>
+          ))}
+        </select>
+        <Btn data-testid="plate-edit" onClick={() => useCadStore.getState().set({ modal: 'plate', plateEdit: inst.instanceId })}>
+          Edit sketch…
+        </Btn>
+      </div>
+    </div>
+  );
+}
+
+/** A zip tie: which holes it runs through and how far apart they are. */
+function TieInfoPanel({ inst }: { inst: PlacedInstance }) {
+  const instances = useCadStore((s) => s.instances);
+  const catalog = useCadStore((s) => s.catalog);
+  useCadStore((s) => s.plateVersion);
+  const path = tiePath(inst, new Map(instances.map((i) => [i.instanceId, i])), catalog);
+  const name = (id: string) => (catalog[instances.find((i) => i.instanceId === id)?.sku ?? '']?.name ?? 'a removed part').replace(/\s*\(.*$/, '');
+  return (
+    <div className="mt-2 rounded-md bg-panel-2 p-2 text-[12px]" data-testid="tie-info">
+      <div>
+        Ties {name(inst.tie!.a[0])} to {name(inst.tie!.b[0])}
+      </div>
+      {path ? (
+        <div className={path.span > TIE_REACH ? 'text-amber-600 dark:text-amber-400' : 'text-muted'}>
+          Holes {path.span.toFixed(1)} mm apart{path.span > TIE_REACH ? ' — too far for one 100 mm zip tie' : path.span > 3 ? ' — runs taut' : ' — cinched tight'}
+        </div>
+      ) : (
+        <div className="text-red-600 dark:text-red-400">A part it held was removed — delete this tie</div>
+      )}
+    </div>
   );
 }

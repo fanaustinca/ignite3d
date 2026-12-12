@@ -6,6 +6,7 @@ import { CHAIN_PARTS } from '../lib/chain';
 import { GAME_ELEMENT_PARTS } from '../lib/gameElements';
 import gobildaIndex from './gobilda.json';
 import { BATTERY_MOUNT_PART } from './battery';
+import { ZIPTIE_PART } from '../lib/ziptie';
 import { recipeBounds, recipeVolume, snapsFromRecipe, sub3, gearPts, hexPts, dPts, norm3, cross3, scale3, add3 } from '../geometry/recipe';
 import { C, bore14, circle, dHole, framed, m4, male, prism, rect, rexHole, roundHole, rrect, tappedHole, throughHole, poly } from './builders';
 
@@ -941,6 +942,8 @@ export const BUILTIN_CATALOG: CatalogPart[] = [
   ...CHAIN_PARTS.filter((c) => !REAL.some((p) => p.sku === c.sku)),
   // goBILDA battery mount, drawn with its 12V NiMH battery in it (real mesh)
   ...(USING_REAL_CATALOG && !REAL.some((p) => p.sku === BATTERY_MOUNT_PART.sku) ? [BATTERY_MOUNT_PART] : []),
+  // zip ties are laid with the Ziptie tool (drawn between their two holes)
+  ZIPTIE_PART,
   // POLLEN / NECTAR to size the robot against (reference only)
   ...GAME_ELEMENT_PARTS,
 ];

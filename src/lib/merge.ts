@@ -9,6 +9,12 @@ const canon = (v: unknown): string =>
 export const sameInstance = (a: PlacedInstance | undefined, b: PlacedInstance | undefined) => (a === b ? true : !a || !b ? false : canon(a) === canon(b));
 
 export function merge3(base: PlacedInstance[], mine: PlacedInstance[], theirs: PlacedInstance[]): PlacedInstance[] {
+  return merge3Report(base, mine, theirs).list;
+}
+
+/** merge3, plus the parts both sides changed differently (`mine` was kept for those). */
+export function merge3Report(base: PlacedInstance[], mine: PlacedInstance[], theirs: PlacedInstance[]): { list: PlacedInstance[]; conflicts: string[] } {
+  const conflicts: string[] = [];
   const B = new Map(base.map((i) => [i.instanceId, i]));
   const M = new Map(mine.map((i) => [i.instanceId, i]));
   const T = new Map(theirs.map((i) => [i.instanceId, i]));
@@ -17,6 +23,7 @@ export function merge3(base: PlacedInstance[], mine: PlacedInstance[], theirs: P
     const mChanged = !sameInstance(b, m), tChanged = !sameInstance(b, t);
     if (!mChanged) return t;
     if (!tChanged) return m;
+    if (!sameInstance(m, t)) conflicts.push(id);
     return m ?? t; // both changed: mine (a part I deleted that they moved stays deleted only if they didn't touch it)
   };
   const out: PlacedInstance[] = [];
@@ -30,7 +37,7 @@ export function merge3(base: PlacedInstance[], mine: PlacedInstance[], theirs: P
       if (v) out.push(v);
     }
   }
-  return out;
+  return { list: out, conflicts };
 }
 
 /** Did a merge change anything compared to `list`? */

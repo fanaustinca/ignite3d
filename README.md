@@ -7,6 +7,31 @@
 
 ---
 
+## New in v2.2
+
+- **Polyurethane plates** (toolbar **Plate**, Shift+P, or the top of the parts list): draw a sheet of any shape in a side
+  sketch window — rectangles, circles, slots and polygons, added together or cut out, with exact typed sizes and
+  Onshape-style driving dimensions (pick two shapes or the origin, type the distance). The hole pattern is punched
+  automatically: the goBILDA pattern (14 mm bores on 24 mm + 4×M4 around each, as on U-channel) or M4 only on an 8 mm
+  grid. Pick 1/16″–1/4″ and how **bendy** it is (≈40A … 75D). The sheet really bends: it is solved as a thin plate
+  (stretch-free, bending stiffness E t³/12(1−ν²)), **lies flat wherever a solid part is screwed on**, and is pulled by
+  zip ties as far as a tie can pull (a stiff sheet leaves the tie taut, the Inspector says how far short). Parts snap to
+  holes on the curved sheet tangent to it, and the sheet flattens under them; Smart Fasten, Robot Check (on the bent
+  shape), Live Test and STL / GLB / STEP export (the sheet as fitted) all use the bent plate.
+- **Ziptie tool** (Z): click any two holes (any kind) — the first part is pulled to the second. A loose part moves (tie
+  a channel in two places and it sits slanted between them), a part held by one screw swings about it, a part screwed
+  down in two places doesn't move (a zip tie is never stronger than screws — it pulls the other part instead, or runs
+  taut), a plate bends, and the move stops where parts would touch. Ties ride along with copies, show in the BOM and
+  hold parts together in Live Test.
+- **Offline version control for cloud files**: edits made with no internet — even across reloads — are kept on this
+  computer and merged with teammates' changes part by part when you're back online (against the version both started
+  from); when you both changed the same part yours is kept and theirs is saved. **Version history** (Cloud files,
+  Settings or the tools search) keeps automatic and named versions; restore one (it syncs, Ctrl+Z undoes it) or open it
+  as a new project.
+- **Settings** has its own button (the GitHub parts repo has its own window now), an **Orange & blue** colour scheme
+  and a graphics quality setting; the 3D view only redraws when something changes and lowers its resolution by itself
+  when frames get slow.
+
 ## New in v2.0
 
 - **Assembly library** (top of the parts list, or the tools search): ready-made goBILDA mechanisms that drop onto holes

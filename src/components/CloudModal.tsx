@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Cloud, CloudOff, Copy, Link2, Loader2, LogOut, RotateCcw, Trash2 } from 'lucide-react';
+import { Check, Cloud, CloudOff, Copy, History, Link2, Loader2, LogOut, RotateCcw, Trash2 } from 'lucide-react';
 import { useCadStore } from '../store/useCadStore';
 import {
   cloudConfigured,
@@ -43,8 +43,8 @@ function CopyBtn({ text, label, testid }: { text: string; label: string; testid?
 export function CloudStatusText() {
   const c = useCloudStore();
   if (!c.code) return null;
-  const t = { off: '', connecting: 'Connecting…', saving: 'Saving online…', saved: 'Saved online', error: 'Not saved online' }[c.status];
-  const tone = c.status === 'error' ? 'text-red-600 dark:text-red-400' : c.status === 'saved' ? 'text-green-600 dark:text-green-400' : 'text-muted';
+  const t = { off: '', connecting: 'Connecting…', saving: 'Saving online…', saved: 'Saved online', error: 'Not saved online', offline: c.unsynced ? 'Offline — edits saved here, will sync' : 'Offline — up to date' }[c.status];
+  const tone = c.status === 'error' ? 'text-red-600 dark:text-red-400' : c.status === 'saved' ? 'text-green-600 dark:text-green-400' : c.status === 'offline' ? 'text-amber-600 dark:text-amber-400' : 'text-muted';
   return <span className={tone}>{t}</span>;
 }
 
@@ -169,6 +169,9 @@ export function CloudModal() {
           <div className="mt-3 flex flex-wrap gap-2">
             <CopyBtn text={c.code} label="Copy code" testid="cloud-copy-code" />
             <CopyBtn text={cloudLink(c.code)} label="Copy link" testid="cloud-copy-link" />
+            <Btn data-testid="cloud-versions" onClick={() => st.set({ modal: 'versions' })}>
+              <History size={14} /> Version history
+            </Btn>
             <span className="flex-1" />
             <Btn tone="ghost" data-testid="cloud-leave" onClick={() => leaveCloud()}>
               <LogOut size={14} /> Stop syncing

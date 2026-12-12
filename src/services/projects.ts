@@ -224,6 +224,13 @@ export function initProjects() {
   });
 
   registerProjectHooks({
+    // this browser's own copy of the project linked to a cloud file (edits made offline live here)
+    async localCopy(code) {
+      const cur = activeProject();
+      if (cur?.code === code) return readBuild(cur.id);
+      const p = useProjectStore.getState().list.find((m) => m.code === code);
+      return p ? readBuild(p.id) : null;
+    },
     // a cloud file is about to replace the build on screen: give it its own project (never overwrite another robot)
     async beforeOpen(code, name) {
       const cur = activeProject();

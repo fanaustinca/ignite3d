@@ -4,12 +4,20 @@ import { Sidebar } from './components/Sidebar';
 import { Inspector } from './components/Inspector';
 import { StatusBar } from './components/StatusBar';
 import { Toasts } from './components/Toasts';
-import { BomModal, ExportModal, HelpModal, SettingsModal, ShareModal } from './components/Modals';
+import { BomModal, ExportModal, HelpModal, RepoModal, SettingsModal, ShareModal } from './components/Modals';
+import { PlateSketch } from './components/PlateSketch';
 import { UploadStudio } from './components/UploadStudio';
 import { CheckPanel } from './components/CheckPanel';
 import { CloudModal } from './components/CloudModal';
 import { GroupNameModal, PatternModal, TubingModal } from './components/ToolModals';
 import { startCloud, useCloudStore } from './services/cloud';
+import { historyKey, startVersionHistory } from './services/versions';
+import { lastTieDebug } from './lib/ziptie';
+import { listVersions } from './services/history';
+import { DEFAULT_PLATE, plateSku, type PlateSpec } from './lib/plate/spec';
+import { plateShape } from './lib/plate/registry';
+import { plateConstraints } from './lib/plate/state';
+import { VersionsModal } from './components/VersionsModal';
 import { usePresence } from './services/presence';
 import { OfflineModal } from './components/OfflineModal';
 import { useOffline } from './services/offline';
@@ -19,7 +27,7 @@ import { runRobotCheck, startRobotCheck, useCheckStore } from './services/robotC
 import { Viewport, viewportBus } from './viewport/Viewport';
 import { redo, undo, useCadStore } from './store/useCadStore';
 import { loadFullCatalog, proceduralVisual, pruneMeshCache, visualFor } from './services/assetLoader';
-import { worldSnaps } from './lib/snap';
+import { mateTransform, toQuat, toVec3, worldSnaps } from './lib/snap';
 import { Group, Mesh } from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { deleteCustomPart, listCustomParts, saveCustomPart } from './services/customParts';
@@ -131,14 +139,21 @@ function useBoot() {
 
 function useTheme() {
   const theme = useCadStore((s) => s.theme);
+  const scheme = useCadStore((s) => s.scheme);
+  const quality = useCadStore((s) => s.quality);
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
+    document.documentElement.dataset.scheme = scheme;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--panel').trim() || '#16171a');
     try {
       localStorage.setItem('ignite3d-theme', theme);
+      localStorage.setItem('ignite3d-scheme', scheme);
+      localStorage.setItem('ignite3d-quality', quality);
     } catch {
       /* ignore */
     }
-  }, [theme]);
+  }, [theme, scheme, quality]);
 }
 
 function useShortcuts() {
@@ -266,7 +281,12 @@ function useShortcuts() {
         case 'y':
           st.set({ tool: st.tool === 'shaft' ? 'select' : 'shaft', shaftPick: null, placingSku: null });
           return;
+        case 'z':
+          st.set({ tool: st.tool === 'ziptie' ? 'select' : 'ziptie', tiePick: null, placingSku: null });
+          if (useCadStore.getState().tool === 'ziptie') st.toast('Ziptie: click a hole on the part to pull, then the hole to tie it to', 'info');
+          return;
         case 'p':
+          if (e.shiftKey) return st.set({ modal: 'plate', plateEdit: null });
           if (st.selection.length) st.set({ modal: 'pattern' });
           else st.toast('Pattern: select the parts to repeat first', 'info');
           return;
@@ -322,6 +342,44 @@ function useShortcuts() {
   customParts: { save: saveCustomPart, remove: deleteCustomPart, list: listCustomParts },
   version: APP_VERSION,
   store: useCadStore,
+  plates: {
+    sku: (spec: PlateSpec) => plateSku(spec),
+    defaultSpec: DEFAULT_PLATE,
+    bent: (id: string) => {
+      const sh = plateShape(id);
+      return sh ? { flat: sh.field.flat, maxCurvature: sh.field.maxCurvature, ties: sh.field.ties, version: sh.version } : null;
+    },
+    constraints: (id: string) => plateConstraints(id) ?? null,
+    /** world position / normal of a part's snap (bent plates: on the bent sheet) */
+    snap: (id: string, snapId: string) => {
+      const st = useCadStore.getState();
+      const inst = st.instances.find((i) => i.instanceId === id);
+      const part = inst && st.catalog[inst.sku];
+      const s = inst && part ? worldSnaps(inst, part).find((x) => x.snap.id === snapId) : null;
+      return s ? { pos: s.pos.toArray(), normal: s.normal.toArray() } : null;
+    },
+    snaps: (id: string) => {
+      const st = useCadStore.getState();
+      const inst = st.instances.find((i) => i.instanceId === id);
+      const part = inst && st.catalog[inst.sku];
+      return inst && part ? worldSnaps(inst, part).map((x) => ({ id: x.snap.id, type: x.snap.type, pos: x.pos.toArray(), normal: x.normal.toArray() })) : [];
+    },
+  },
+  versions: { key: () => historyKey(), list: () => listVersions(historyKey()) },
+  tieDebug: () => ({ ...lastTieDebug }),
+
+  /** move part `id` so its snap `snapId` mates onto `toId`'s snap `toSnapId` (as the place tool would) */
+  mateOnto: (id: string, snapId: string, toId: string, toSnapId: string) => {
+    const st = useCadStore.getState();
+    const inst = st.instances.find((i) => i.instanceId === id), to = st.instances.find((i) => i.instanceId === toId);
+    const part = inst && st.catalog[inst.sku], tp = to && st.catalog[to.sku];
+    const s = part?.snapPoints.find((x) => x.id === snapId);
+    const t = to && tp ? worldSnaps(to, tp).find((x) => x.snap.id === toSnapId) : null;
+    if (!s || !t) return false;
+    const m = mateTransform(s, t);
+    st.updateTransforms({ [id]: { position: toVec3(m.position), quaternion: toQuat(m.quaternion) } });
+    return true;
+  },
   undo,
   redo,
   buildExampleRobot: (kind?: ExampleKind) => buildExampleRobot(useCadStore.getState().catalog, kind),
@@ -372,6 +430,7 @@ const TestDrive = lazy(() => import('./sim/TestDrive'));
 export default function App() {
   useEffect(() => startRobotCheck(), []);
   useEffect(() => startCloud({ openedShare: OPENED_SHARE }), []);
+  useEffect(() => startVersionHistory(), []);
   useBoot();
   useTheme();
   useShortcuts();
@@ -397,6 +456,9 @@ export default function App() {
       {modal === 'export' && <ExportModal />}
       {modal === 'settings' && <SettingsModal />}
       {modal === 'offline' && <OfflineModal />}
+      {modal === 'repo' && <RepoModal />}
+      {modal === 'plate' && <PlateSketch />}
+      {modal === 'versions' && <VersionsModal />}
       {modal === 'tubing' && <TubingModal />}
       {modal === 'pattern' && <PatternModal />}
       {modal === 'group' && <GroupNameModal />}

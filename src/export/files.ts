@@ -7,6 +7,8 @@ import type { CatalogPart, PlacedInstance } from '../types/cad';
 import { instanceMatrix } from '../lib/snap';
 import { visualFor, visualTriangles } from '../services/assetLoader';
 import { exportStep, type StepFragment } from './step';
+import { instanceTriangles } from './instanceMesh';
+import { BufferAttribute, BufferGeometry, MeshStandardMaterial } from 'three';
 import { toBuildFile } from '../lib/share';
 import { APP_VERSION } from '../version';
 
@@ -30,6 +32,7 @@ export function buildStep(instances: PlacedInstance[], catalog: Record<string, C
     name,
     fragments,
     meshFor: (sku) => (catalog[sku] ? visualTriangles(visualFor(catalog[sku])) : null),
+    instanceMesh: (inst) => instanceTriangles(inst, catalog, new Map(instances.map((i) => [i.instanceId, i]))),
   });
 }
 
@@ -37,10 +40,11 @@ export function buildStep(instances: PlacedInstance[], catalog: Record<string, C
 export function buildStl(instances: PlacedInstance[], catalog: Record<string, CatalogPart>): ArrayBuffer {
   const chunks: Float32Array[] = [];
   let tris = 0;
+  const byId = new Map(instances.map((i) => [i.instanceId, i]));
   for (const inst of visible(instances)) {
     const part = catalog[inst.sku];
     if (!part) continue;
-    const t = visualTriangles(visualFor(part));
+    const t = instanceTriangles(inst, catalog, byId) ?? visualTriangles(visualFor(part));
     const m = instanceMatrix(inst).premultiply(ZUP);
     const out = new Float32Array(t.length);
     const v = new Vector3();
@@ -81,6 +85,7 @@ export async function buildGlb(instances: PlacedInstance[], catalog: Record<stri
   const root = new Group();
   root.name = 'Ignite3D Robot';
   root.scale.setScalar(0.001);
+  const byId = new Map(instances.map((i) => [i.instanceId, i]));
   for (const inst of visible(instances)) {
     const part = catalog[inst.sku];
     if (!part) continue;
@@ -88,7 +93,13 @@ export async function buildGlb(instances: PlacedInstance[], catalog: Record<stri
     g.name = `${inst.sku} ${part.name}`;
     g.userData = { sku: inst.sku, instanceId: inst.instanceId };
     instanceMatrix(inst).decompose(g.position, g.quaternion, g.scale);
-    for (const m of visualFor(part).meshes) g.add(new Mesh(m.geometry, m.material));
+    const own = instanceTriangles(inst, catalog, byId);
+    if (own) {
+      const geo = new BufferGeometry();
+      geo.setAttribute('position', new BufferAttribute(own, 3));
+      geo.computeVertexNormals();
+      g.add(new Mesh(geo, new MeshStandardMaterial({ color: part.plate?.spec.color ?? '#1b1c1f', roughness: 0.6 })));
+    } else for (const m of visualFor(part).meshes) g.add(new Mesh(m.geometry, m.material));
     root.add(g);
   }
   const exporter = new GLTFExporter();
@@ -160,6 +171,14 @@ export function bomRows(instances: PlacedInstance[], catalog: Record<string, Cat
   return rows.sort((a, b) => order.indexOf(a.category) - order.indexOf(b.category) || a.sku.localeCompare(b.sku));
 }
 
+/** What to print as a part number: a plate's SKU is its whole sketch, so it's shortened to a stable code. */
+export function shownSku(sku: string) {
+  if (!sku.startsWith('PU-')) return sku;
+  let h = 2166136261;
+  for (let i = 0; i < sku.length; i++) h = Math.imul(h ^ sku.charCodeAt(i), 16777619);
+  return `PU-${(h >>> 0).toString(36).toUpperCase().padStart(7, '0')}`;
+}
+
 export function bomCsv(rows: BomRow[]) {
   const q = (s: string | number) => {
     const t = String(s);
@@ -167,7 +186,7 @@ export function bomCsv(rows: BomRow[]) {
   };
   const head = ['SKU', 'Name', 'Category', 'Qty', 'Unit Mass (g)', 'Total Mass (g)', 'Unit Price (USD)', 'Total Price (USD)'];
   const lines = [head.join(',')];
-  for (const r of rows) lines.push([r.sku, r.name, r.category, r.qty, r.unitMassG, r.totalMassG, r.unitPriceUsd.toFixed(2), r.totalPriceUsd.toFixed(2)].map(q).join(','));
+  for (const r of rows) lines.push([shownSku(r.sku), r.name, r.category, r.qty, r.unitMassG, r.totalMassG, r.unitPriceUsd.toFixed(2), r.totalPriceUsd.toFixed(2)].map(q).join(','));
   const tq = rows.reduce((s, r) => s + r.qty, 0);
   const tm = rows.reduce((s, r) => s + r.totalMassG, 0);
   const tp = rows.reduce((s, r) => s + r.totalPriceUsd, 0);

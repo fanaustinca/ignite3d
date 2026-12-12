@@ -11,7 +11,8 @@ import { listCustomParts, customPartMesh, saveCustomPart } from './customParts';
 import { fetchGlbVisual, forgetVisual } from './assetLoader';
 import type { CatalogPart } from '../types/cad';
 import { APP_VERSION } from '../version';
-import { merge3, sameBuild } from '../lib/merge';
+import { merge3, merge3Report, sameBuild } from '../lib/merge';
+import { addVersion, dropSyncRecord, getSyncRecord, setSyncRecord } from './history';
 
 export interface CloudDoc {
   data: string;
@@ -68,6 +69,10 @@ const MOCK_KEY = 'ignite3d-cloud-mock';
 /** Test / offline-dev backend: localStorage + the `storage` event, so two tabs sync like two computers. */
 function mockBackend(): Backend {
   const k = (code: string) => `ignite3d-mockcad:${code}`;
+  // (like a real server: unreachable while the browser is offline)
+  const net = () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('Failed to reach the server: the client is offline');
+  };
   const read = (code: string): CloudDoc | null => {
     try {
       const s = localStorage.getItem(k(code));
@@ -78,20 +83,37 @@ function mockBackend(): Backend {
   };
   return {
     async get(code) {
+      net();
       return read(code);
     },
     async create(code, doc) {
+      net();
       if (read(code)) return false;
       localStorage.setItem(k(code), JSON.stringify(doc));
       return true;
     },
     async write(code, doc) {
+      net();
       localStorage.setItem(k(code), JSON.stringify(doc));
     },
     watch(code, cb) {
-      const on = (e: StorageEvent) => e.key === k(code) && cb(read(code));
+      // offline: changes are missed, and the newest version arrives when the connection is back (as with Firestore)
+      let missed = false;
+      const on = (e: StorageEvent) => {
+        if (e.key !== k(code)) return;
+        if (navigator.onLine === false) missed = true;
+        else cb(read(code));
+      };
+      const back = () => {
+        if (missed) cb(read(code));
+        missed = false;
+      };
       window.addEventListener('storage', on);
-      return () => window.removeEventListener('storage', on);
+      window.addEventListener('online', back);
+      return () => {
+        window.removeEventListener('storage', on);
+        window.removeEventListener('online', back);
+      };
     },
     async getPart(id) {
       const s = localStorage.getItem(`ignite3d-mockpart:${id}`);
@@ -105,6 +127,7 @@ function mockBackend(): Backend {
       localStorage.setItem(`ignite3d-mockpart:${id}`, JSON.stringify(meta));
     },
     async transact(code, fn) {
+      net();
       // (a lock shared by every tab, so two "computers" saving at once read-merge-write one after the other, like a
       // Firestore transaction)
       const run = () => {
@@ -263,7 +286,7 @@ const MAX_BYTES = 950_000; // Firestore documents are capped at 1 MiB
 
 // ---------------------------------------------------------------- state
 
-export type CloudStatus = 'off' | 'connecting' | 'saving' | 'saved' | 'error';
+export type CloudStatus = 'off' | 'connecting' | 'saving' | 'saved' | 'error' | 'offline';
 export interface Remembered {
   code: string;
   name: string;
@@ -280,6 +303,8 @@ export interface CloudState {
   remembered: Remembered[];
   /** The local build that was on screen before a cloud file replaced it. */
   stash: PlacedInstance[] | null;
+  /** Edits made here that haven't reached the cloud yet (offline, or a save failed). */
+  unsynced: boolean;
 }
 
 const LS_CODES = 'ignite3d-cloud-codes';
@@ -311,6 +336,7 @@ export const useCloudStore = create<CloudState>()(() => ({
   remoteAt: null,
   remembered: lsGet<Remembered[]>(LS_CODES, []),
   stash: lsGet<PlacedInstance[] | null>(LS_STASH, null),
+  unsynced: false,
 }));
 const setC = (p: Partial<CloudState>) => useCloudStore.setState(p);
 
@@ -324,6 +350,7 @@ export function forgetCode(code: string) {
   lsSet(LS_CODES, list);
   setC({ remembered: list });
   if (useCloudStore.getState().code === code) leaveCloud();
+  else void dropSyncRecord(code);
 }
 
 // ---------------------------------------------------------------- custom parts
@@ -447,6 +474,8 @@ async function downloadCustomParts(custom: Record<string, string> | undefined) {
 
 export interface ProjectHooks {
   beforeOpen(code: string, name: string): Promise<void>;
+  /** this browser's own copy of the project linked to `code` (null: none) */
+  localCopy(code: string): Promise<PlacedInstance[] | null>;
   linked(code: string, name: string): void;
   renamed(code: string, name: string): void;
   left(code: string): void;
@@ -475,6 +504,22 @@ let lastData = '';
 let base: PlacedInstance[] = [];
 let createdAt = 0;
 let binding = 0;
+/** opened from this browser's own copy while offline: not connected to the cloud yet */
+let offlineBound = false;
+/** the sync record says this browser has edits the cloud doesn't (written once per change of state) */
+let recDirty = false;
+
+const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+const offlineError = (e: unknown) => isOffline() || /offline|unavailable|network|failed to fetch|failed to reach/i.test(errText(e));
+
+/** Remember what was last synced (and whether there are edits on top of it) — survives reloads, so offline edits are
+ * merged with teammates' changes later instead of one replacing the other. */
+function persistSync(code: string, dirty: boolean) {
+  recDirty = dirty;
+  setC({ unsynced: dirty });
+  if (!lastData) return;
+  void setSyncRecord(code, { data: lastData, rev, name: useCloudStore.getState().name, at: Date.now(), dirty, createdAt });
+}
 
 function applyRemote(list: PlacedInstance[]) {
   const st = useCadStore.getState();
@@ -493,14 +538,34 @@ function applyRemote(list: PlacedInstance[]) {
   }
 }
 
+/** A teammate's version was merged into edits made here: keep both sides in Version history when they clashed. */
+function noteMerge(code: string, mine: PlacedInstance[], theirs: PlacedInstance[], conflicts: string[], offline: boolean) {
+  const key = `cad:${code}`;
+  if (offline || conflicts.length) void addVersion(key, mine, 'offline-edits', offline ? 'Your edits made offline (before merging)' : 'Your version (before merging)');
+  if (conflicts.length) {
+    void addVersion(key, theirs, 'teammates', 'Teammates’ version (changed the same parts)');
+    useCadStore
+      .getState()
+      .toast(`${conflicts.length} part${conflicts.length > 1 ? 's were' : ' was'} changed both here and by a teammate — yours kept. Their version is in Version history.`, 'warn');
+  }
+}
+
 async function push() {
   clearTimeout(timer);
   const code = useCloudStore.getState().code;
   if (!code || !pending) return;
+  if (offlineBound || isOffline()) {
+    // no internet: the edit is kept in this browser (project + sync record) and goes up when the connection is back
+    setC({ status: 'offline', error: null });
+    return;
+  }
   pending = false;
   const instances = useCadStore.getState().instances;
   let data = encodeCad(instances);
-  if (data === lastData) return setC({ status: 'saved' });
+  if (data === lastData) {
+    if (recDirty) persistSync(code, false);
+    return setC({ status: 'saved' });
+  }
   if (data.length > MAX_BYTES) {
     setC({ status: 'error', error: 'This build is too big to save online (over 1 MB). It is still saved in this browser.' });
     return;
@@ -514,12 +579,21 @@ async function push() {
     // merge into whatever is online now (a teammate may have saved since we last synced): part by part, atomically
     let merged = instances;
     let mergedCustom = custom;
+    let conflicts: string[] = [];
+    let theirsSeen: PlacedInstance[] | null = null;
     await be().transact(code, (cur) => {
       merged = instances;
       mergedCustom = custom;
+      conflicts = [];
+      theirsSeen = null;
       if (cur && cur.data !== startData) {
         const theirs = decodeCad(cur.data);
-        if (theirs) merged = merge3(startBase, instances, theirs);
+        if (theirs) {
+          const r = merge3Report(startBase, instances, theirs);
+          merged = r.list;
+          conflicts = r.conflicts;
+          theirsSeen = theirs;
+        }
         mergedCustom = { ...(cur.custom ?? {}), ...custom };
       }
       data = encodeCad(merged);
@@ -530,6 +604,8 @@ async function push() {
     if (useCloudStore.getState().code !== code) return;
     lastData = data;
     base = merged;
+    if (theirsSeen) noteMerge(code, instances, theirsSeen, conflicts, wasOffline);
+    wasOffline = false;
     if (merged !== instances) {
       // a teammate's changes came in with ours: show them (keeping any edit made while this save was in flight)
       const now = useCadStore.getState().instances;
@@ -537,13 +613,19 @@ async function push() {
       if (!sameBuild(view, now)) applyRemote(view);
       setC({ remoteAt: Date.now() });
     }
+    persistSync(code, pending);
     setC({ status: pending ? 'saving' : 'saved', savedAt: Date.now(), error: null });
   } catch (e) {
     inflight = false;
-    pending = true; // retry on the next edit or the retry button
-    setC({ status: 'error', error: `Could not save online: ${errText(e)}` });
+    pending = true; // retry on the next edit, the retry button, or when the connection is back
+    if (offlineError(e)) {
+      wasOffline = true;
+      setC({ status: 'offline', error: null });
+    } else setC({ status: 'error', error: `Could not save online: ${errText(e)}` });
   }
 }
+/** edits were made while the connection was down (their merge is recorded in Version history) */
+let wasOffline = false;
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^FirebaseError:\s*/, '');
 
 function onRemote(code: string, doc: CloudDoc | null) {
@@ -559,25 +641,49 @@ function onRemote(code: string, doc: CloudDoc | null) {
   if (pending || inflight) {
     // we have an unsaved (or still uploading) edit: merge their change in now (ours goes up with the next save)
     const mine = useCadStore.getState().instances;
-    const view = merge3(base, mine, list);
+    const r = merge3Report(base, mine, list);
+    if (wasOffline || r.conflicts.length) noteMerge(code, mine, list, r.conflicts, wasOffline);
     lastData = doc.data;
     base = list;
-    if (!sameBuild(view, mine)) applyRemote(view);
+    if (!sameBuild(r.list, mine)) applyRemote(r.list);
     pending = true;
+    persistSync(code, true);
     setC({ remoteAt: Date.now() });
     void downloadCustomParts(doc.custom);
+    if (!inflight) {
+      clearTimeout(timer);
+      timer = setTimeout(() => void push(), 300);
+    }
     return;
   }
   lastData = doc.data;
   base = list;
   applyRemote(list);
+  persistSync(code, false);
   setC({ remoteAt: Date.now(), status: 'saved', savedAt: doc.updatedAt });
   void downloadCustomParts(doc.custom);
 }
 
-function bind(code: string, doc: CloudDoc) {
+/** Start tracking local edits of the file on screen. */
+function trackEdits(code: string, my: number) {
+  unsubLocal = useCadStore.subscribe((s, p) => {
+    if (s.instances === p.instances || applying || binding !== my) return;
+    pending = true;
+    if (!recDirty) persistSync(code, true);
+    if (offlineBound || isOffline()) {
+      setC({ status: 'offline' });
+      return;
+    }
+    if (useCloudStore.getState().status !== 'error') setC({ status: 'saving' });
+    clearTimeout(timer);
+    timer = setTimeout(() => void push(), 700);
+  });
+}
+
+function bind(code: string, doc: CloudDoc, dirty = false) {
   unbind();
   const my = ++binding;
+  offlineBound = false;
   rev = doc.rev;
   lastData = doc.data;
   base = decodeCad(doc.data) ?? [];
@@ -586,19 +692,32 @@ function bind(code: string, doc: CloudDoc) {
   lsSet(LS_ACTIVE, code);
   remember(code, doc.name);
   hooks?.linked(code, doc.name);
-  unsubLocal = useCadStore.subscribe((s, p) => {
-    if (s.instances === p.instances || applying || binding !== my) return;
-    pending = true;
-    if (useCloudStore.getState().status !== 'error') setC({ status: 'saving' });
-    clearTimeout(timer);
-    timer = setTimeout(() => void push(), 700);
-  });
+  persistSync(code, dirty);
+  trackEdits(code, my);
   unwatch = be().watch(
     code,
     (d) => onRemote(code, d),
-    (e) => setC({ status: 'error', error: `Live sync stopped: ${errText(e)}` }),
+    (e) => (offlineError(e) ? setC({ status: 'offline' }) : setC({ status: 'error', error: `Live sync stopped: ${errText(e)}` })),
   );
   presenceHooks?.start(code);
+}
+
+/** No internet: work on this browser's copy; it is merged into the cloud file when the connection is back. */
+function bindOffline(code: string, rec: { data: string; rev: number; name: string; createdAt?: number }, dirty: boolean) {
+  unbind();
+  const my = ++binding;
+  offlineBound = true;
+  rev = rec.rev;
+  lastData = rec.data;
+  base = decodeCad(rec.data) ?? [];
+  createdAt = rec.createdAt || Date.now();
+  pending = dirty;
+  recDirty = dirty;
+  setC({ code, name: rec.name, status: 'offline', error: null, remoteAt: null, unsynced: dirty });
+  lsSet(LS_ACTIVE, code);
+  remember(code, rec.name);
+  hooks?.linked(code, rec.name);
+  trackEdits(code, my);
 }
 
 /** presence (services/presence) starts / stops with the file (set there: avoids an import cycle) */
@@ -614,6 +733,7 @@ function unbind() {
   unsubLocal?.();
   unwatch = unsubLocal = null;
   pending = false;
+  offlineBound = false;
 }
 
 /** Keep the build that was on screen (not a cloud file) so it can be brought back after leaving. */
@@ -629,6 +749,10 @@ function stashLocal() {
 /** Save the current build as a new online CAD file. Returns its access code. */
 export async function createCloudFile(name: string): Promise<string | null> {
   if (!cloudConfigured()) return null;
+  if (isOffline()) {
+    setC({ error: 'You’re offline — a new online file can be made when the connection is back.' });
+    return null;
+  }
   const instances = useCadStore.getState().instances;
   const data = encodeCad(instances);
   if (data.length > MAX_BYTES) {
@@ -664,31 +788,115 @@ export async function openCloudFile(code: string, opts: { quiet?: boolean; fromP
   if (!cloudConfigured()) return false;
   if (useCloudStore.getState().code === code && unwatch) return true;
   const prev = useCloudStore.getState();
-  setC({ status: 'connecting', error: null });
+  const reconnect = prev.code === code && offlineBound;
+  setC({ status: reconnect ? 'offline' : 'connecting', error: null });
+  let doc: CloudDoc | null;
   try {
-    const doc = await be().get(code);
+    if (isOffline()) throw new Error('the client is offline');
+    doc = await be().get(code);
+  } catch (e) {
+    if (offlineError(e)) return openOffline(code, opts);
+    setC({ status: prev.code ? 'error' : 'off', error: `Could not open ${code}: ${errText(e)}` });
+    return false;
+  }
+  try {
     if (!doc) {
       setC({ status: prev.code ? 'saved' : 'off', error: `No CAD file has the code ${code}.` });
       if (opts.quiet && localStorage.getItem(LS_ACTIVE) === JSON.stringify(code)) lsSet(LS_ACTIVE, null);
       return false;
     }
-    const list = decodeCad(doc.data);
-    if (!list) throw new Error('the file is damaged');
+    const remote = decodeCad(doc.data);
+    if (!remote) throw new Error('the file is damaged');
     await downloadCustomParts(doc.custom);
+    // edits this browser made that never reached the cloud (offline, or the tab closed before saving): merge them
+    // with what teammates saved meanwhile, part by part, against the version both started from
+    const rec = await getSyncRecord(code);
+    const local = reconnect ? useCadStore.getState().instances : hooks ? await hooks.localCopy(code) : null;
+    let list = remote;
+    let dirty = false;
+    if (local && rec?.dirty) {
+      const from = decodeCad(rec.data);
+      if (from && !sameBuild(local, from)) {
+        if (rec.data === doc.data) list = local; // nobody else changed it
+        else {
+          const r = merge3Report(from, local, remote);
+          list = r.list;
+          noteMerge(code, local, remote, r.conflicts, true);
+        }
+        dirty = !sameBuild(list, remote);
+      }
+    } else if (local && local.length && !rec && !sameBuild(local, remote)) {
+      // (no record of what was synced: the cloud copy wins, but this browser's copy is kept)
+      void addVersion(`cad:${code}`, local, 'offline-edits', 'This computer’s copy before opening the online file');
+    }
     if (useCloudStore.getState().code && useCloudStore.getState().code !== code) flushCloud();
     if (hooks) {
-      if (!opts.fromProject) await hooks.beforeOpen(code, doc.name);
+      if (!opts.fromProject && !reconnect) await hooks.beforeOpen(code, doc.name);
     } else stashLocal();
     unbind();
-    applyRemote(list);
-    useCadStore.temporal.getState().clear();
-    bind(code, doc);
-    if (!opts.quiet) useCadStore.getState().toast(`Opened “${doc.name}” (${list.length} parts) — changes save online`, 'ok');
+    const onScreen = useCadStore.getState().instances;
+    if (!sameBuild(list, onScreen)) {
+      applyRemote(list);
+      if (!reconnect) useCadStore.temporal.getState().clear();
+    }
+    bind(code, doc, dirty);
+    if (dirty) {
+      pending = true;
+      wasOffline = true;
+      void push();
+    }
+    if (reconnect) useCadStore.getState().toast(dirty ? `Back online — syncing your offline edits to “${doc.name}”` : `Back online — “${doc.name}” is up to date`, 'ok');
+    else if (!opts.quiet) useCadStore.getState().toast(`Opened “${doc.name}” (${list.length} parts) — changes save online`, 'ok');
+    else if (dirty) useCadStore.getState().toast(`Syncing edits made on this computer to “${doc.name}”`, 'info');
     return true;
   } catch (e) {
     setC({ status: prev.code ? 'error' : 'off', error: `Could not open ${code}: ${errText(e)}` });
     return false;
   }
+}
+
+/** Offline: open this browser's own copy of a cloud file (it syncs when the connection is back). */
+async function openOffline(code: string, opts: { quiet?: boolean; fromProject?: boolean }): Promise<boolean> {
+  const rec = await getSyncRecord(code);
+  const prev = useCloudStore.getState();
+  if (prev.code === code && offlineBound) {
+    setC({ status: 'offline' });
+    return true;
+  }
+  if (!rec) {
+    setC({ status: prev.code ? prev.status : 'off', error: `You’re offline, and ${code} hasn’t been opened on this computer before — connect to open it.` });
+    return false;
+  }
+  const local = hooks ? await hooks.localCopy(code) : null;
+  const list = local ?? decodeCad(rec.data) ?? [];
+  if (prev.code && prev.code !== code) flushCloud();
+  if (hooks) {
+    if (!opts.fromProject) await hooks.beforeOpen(code, rec.name);
+  } else stashLocal();
+  const onScreen = useCadStore.getState().instances;
+  const from = decodeCad(rec.data) ?? [];
+  const dirty = !!rec.dirty || !sameBuild(list, from);
+  bindOffline(code, rec, dirty);
+  if (!sameBuild(list, onScreen)) {
+    applyRemote(list);
+    useCadStore.temporal.getState().clear();
+  }
+  if (!opts.quiet) useCadStore.getState().toast(`Offline: opened this computer’s copy of “${rec.name}” — edits save here and sync when you’re back online`, 'info');
+  return true;
+}
+
+/** The connection is back: sync what was done offline. */
+function onBackOnline() {
+  const st = useCloudStore.getState();
+  if (!st.code) return;
+  if (offlineBound) void openCloudFile(st.code, { quiet: true, fromProject: true });
+  else if (pending || st.status === 'offline') {
+    pending = true;
+    void push();
+  }
+}
+function onWentOffline() {
+  if (useCloudStore.getState().code) setC({ status: 'offline' });
 }
 
 /** Stop syncing. The build stays on screen as a local copy. */
@@ -697,9 +905,13 @@ export function leaveCloud(opts: { keepProject?: boolean } = {}) {
   void push();
   unbind();
   binding++;
-  if (code && !opts.keepProject) hooks?.left(code);
+  if (code && !opts.keepProject) {
+    hooks?.left(code);
+    // (unlinked: edits from now on are this computer's own, not the file's)
+    void dropSyncRecord(code);
+  }
   lsSet(LS_ACTIVE, null);
-  setC({ code: null, name: '', status: 'off', error: null, savedAt: null, remoteAt: null });
+  setC({ code: null, name: '', status: 'off', error: null, savedAt: null, remoteAt: null, unsynced: false });
 }
 
 export function restoreStash() {
@@ -730,7 +942,7 @@ export function renameCloudFile(name: string) {
 export function retryCloud() {
   const code = useCloudStore.getState().code;
   if (!code) return;
-  if (!unwatch) return void openCloudFile(code);
+  if (!unwatch) return void openCloudFile(code, { quiet: true, fromProject: true });
   pending = true;
   lastData = '';
   void push();
@@ -764,5 +976,7 @@ export function startCloud({ openedShare = false } = {}) {
     }
   });
   window.addEventListener('pagehide', flushCloud);
+  window.addEventListener('online', onBackOnline);
+  window.addEventListener('offline', onWentOffline);
   document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && flushCloud());
 }

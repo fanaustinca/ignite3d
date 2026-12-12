@@ -41,6 +41,10 @@ import {
   Layers2,
   Tractor,
   WifiOff,
+  History,
+  Settings,
+  Cable,
+  Spline,
   Boxes,
   Car,
   type LucideIcon,
@@ -117,6 +121,8 @@ function useToolList(): ToolEntry[] {
     { id: 'tread', label: 'Tread — click two track sprockets / pulleys for a track or belt', icon: Tractor, keys: 'Shift+N', words: 'track tank tread belt grid badlands conveyor', run: () => toggleTool('tread', { chainFirst: null }), active: s.tool === 'tread', testid: 'tool-tread' },
     { id: 'tubing', label: 'Surgical tubing — click a shaft', icon: Fan, keys: 'T', words: 'intake flaps', run: () => toggleTool('tubing', { tubingTarget: null }), active: s.tool === 'tubing', testid: 'tool-tubing' },
     { id: 'shaft', label: 'Shaft — put parts on a shaft (they ride and slide on it)', icon: GitCommitHorizontal, keys: 'Y', words: 'bind axle', run: () => toggleTool('shaft', { shaftPick: null }), active: s.tool === 'shaft', testid: 'tool-shaft' },
+    { id: 'ziptie', label: 'Ziptie — tie any two holes together', icon: Cable, keys: 'Z', words: 'zip tie cable tie strap tie wrap hold slant', run: () => toggleTool('ziptie', { tiePick: null }), active: s.tool === 'ziptie', testid: 'tool-ziptie' },
+    { id: 'plate', label: 'Polyurethane plate — draw a bendable sheet', icon: Spline, keys: 'Shift+P', words: 'polyurethane sheet plate flexible bend sketch draw custom shape polycarb ramp', run: () => s.set({ modal: 'plate', plateEdit: null }), testid: 'tool-plate' },
     { id: 'mate', label: 'Mate faces — sit one face flat on another (any angle)', icon: Layers2, keys: 'U', words: 'flush align face', run: () => toggleTool('mate', { mateFrom: null }), active: s.tool === 'mate', testid: 'tool-mate' },
     { id: 'pattern', label: 'Pattern — repeat the selection N times', icon: Columns3, keys: 'P', words: 'array copy repeat linear', run: () => s.set({ modal: 'pattern' }), disabled: !hasSel, testid: 'tool-pattern' },
     { id: 'measure', label: 'Measure — click two points', icon: Ruler, keys: 'D', words: 'distance dimension', run: () => toggleTool('measure', { measure: { a: null, b: null, active: null } }), active: s.tool === 'measure', testid: 'tool-measure' },
@@ -142,10 +148,12 @@ function useToolList(): ToolEntry[] {
     { id: 'share', label: 'Share link', icon: Share2, run: () => s.set({ modal: 'share' }) },
     { id: 'cloud', label: 'Cloud files', icon: Cloud, words: 'save online code', run: () => s.set({ modal: 'cloud' }) },
     { id: 'export', label: 'Export — STEP / STL / BOM', icon: Download, words: 'onshape step stl', run: () => s.set({ modal: 'export' }) },
+    { id: 'versions', label: 'Version history — restore an earlier version', icon: History, words: 'version history restore undo backup revert older snapshot git', run: () => s.set({ modal: 'versions' }) },
     { id: 'offline', label: 'Offline mode — install the app, download parts', icon: WifiOff, words: 'offline install app pwa download parts step no internet', run: () => s.set({ modal: 'offline' }) },
     { id: 'request', label: 'Request a missing part', icon: PackagePlus, run: () => window.open(PART_REQUEST_FORM, '_blank', 'noopener') },
     { id: 'feedback', label: 'Send feedback / report a bug', icon: MessageSquare, run: () => window.open(FEEDBACK_FORM, '_blank', 'noopener') },
-    { id: 'settings', label: 'GitHub parts repo & settings', icon: Github, run: () => s.set({ modal: 'settings' }) },
+    { id: 'settings', label: 'Settings — theme, colour scheme, graphics, offline', icon: Settings, words: 'preferences options colour color scheme orange blue quality fps performance', run: () => s.set({ modal: 'settings' }), testid: 'open-settings' },
+    { id: 'repo', label: 'GitHub parts repo — where part models come from', icon: Github, words: 'github repository team custom parts cdn', run: () => s.set({ modal: 'repo' }), testid: 'open-repo' },
     { id: 'theme', label: s.theme === 'dark' ? 'Light mode' : 'Dark mode', icon: s.theme === 'dark' ? Sun : Moon, words: 'theme dark light', run: () => s.set({ theme: s.theme === 'dark' ? 'light' : 'dark' }) },
     { id: 'help', label: 'Help & shortcuts', icon: CircleHelp, keys: '?', run: () => s.set({ modal: 'help' }) },
   ];
@@ -232,7 +240,7 @@ function ToolSearch({ tools, onRun }: { tools: ToolEntry[]; onRun: (t: ToolEntry
 }
 
 /** Always on the toolbar; everything else is in the search, with your most used ones pinned next to it. */
-const CORE = new Set(['select', 'fasten', 'chain', 'measure', 'group', 'sizing', 'check', 'test', 'help', 'cloud', 'share', 'export', 'projects', 'theme', 'settings', 'bom', 'request', 'feedback']);
+const CORE = new Set(['select', 'fasten', 'chain', 'ziptie', 'plate', 'measure', 'group', 'sizing', 'check', 'test', 'help', 'cloud', 'share', 'export', 'projects', 'settings', 'repo', 'bom', 'feedback']);
 
 export function Toolbar() {
   const s = useCadStore();
@@ -297,11 +305,13 @@ export function Toolbar() {
           <MousePointer2 size={16} />
         </Btn>
       </Tip>
-      <ToolBtn id="fasten" label="Fasten" />
+      <ToolBtn id="fasten" label="Fasten" wide="min-[1700px]:inline" />
       <ToolBtn id="chain" label="Chain" wide="min-[2000px]:inline" />
+      <ToolBtn id="ziptie" label="Ziptie" wide="min-[2300px]:inline" />
+      <ToolBtn id="plate" label="Plate" wide="min-[2300px]:inline" />
       <ToolBtn id="measure" />
       <ToolBtn id="group" />
-      <span className="hidden min-[1180px]:contents" data-testid="pinned-tools">
+      <span className="hidden min-[1500px]:contents" data-testid="pinned-tools">
         {pinned.map((id) => (
           <ToolBtn key={id} id={id} />
         ))}
@@ -393,9 +403,16 @@ export function Toolbar() {
           <span className="hidden min-[1850px]:inline">Help</span>
         </Btn>
       </Tip>
-      <span className="hidden min-[1500px]:contents">
-        <Tip label="GitHub parts repo & settings">
-          <Btn onClick={() => s.set({ modal: 'settings' })} aria-label="Settings">
+      <Tip label="Settings — theme, colour scheme, graphics, offline">
+        <Btn data-testid="open-settings" onClick={() => s.set({ modal: 'settings' })} aria-label="Settings">
+          <Settings size={16} />
+          <span className="hidden min-[2400px]:inline">Settings</span>
+        </Btn>
+      </Tip>
+      {/* (both are in Settings too; shown here on wide screens) */}
+      <span className="hidden min-[1800px]:contents">
+        <Tip label="GitHub parts repo — where part models come from">
+          <Btn data-testid="open-repo" onClick={() => s.set({ modal: 'repo' })} aria-label="GitHub parts repo">
             <Github size={16} />
           </Btn>
         </Tip>

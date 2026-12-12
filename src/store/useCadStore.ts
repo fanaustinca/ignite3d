@@ -17,11 +17,15 @@ import { bindToShaft, boundAlong, constrainMoves, pruneBindings, refreshBindings
 
 const shortName = (p: CatalogPart | undefined) => (p?.name ?? 'part').replace(/\s*\(.*$/, '');
 import { DEFAULT_TUBING, holderDims, missingTubingParts, tubingPart, tubingSku, type TubingSpec } from '../lib/tubing';
+import { isPlateSku, missingPlateParts, platePart, plateSku, type PlateSpec } from '../lib/plate/spec';
+import { updatePlates } from '../lib/plate/state';
+import { plateShapeIds, setPlateShape } from '../lib/plate/registry';
+import { ZIPTIE_SKU, planZiptie, pruneTies, remapTies, tieInstance, tieCollider, type HoleRef } from '../lib/ziptie';
 import { axisKey, planFasten, spreadPick, type FastenOptions, type FastenPlan, type ScrewSeg } from '../lib/fasten';
 
 export type Theme = 'dark' | 'light';
-export type Tool = 'select' | 'fasten' | 'chain' | 'tread' | 'tubing' | 'measure' | 'group' | 'shaft' | 'mate';
-export type Modal = null | 'pattern' | 'offline' | 'help' | 'settings' | 'bom' | 'export' | 'upload' | 'share' | 'cloud' | 'projects' | 'test' | 'tubing' | 'group';
+export type Tool = 'select' | 'fasten' | 'chain' | 'tread' | 'tubing' | 'measure' | 'group' | 'shaft' | 'mate' | 'ziptie';
+export type Modal = null | 'pattern' | 'offline' | 'versions' | 'plate' | 'repo' | 'help' | 'settings' | 'bom' | 'export' | 'upload' | 'share' | 'cloud' | 'projects' | 'test' | 'tubing' | 'group';
 
 export interface Toast {
   id: number;
@@ -69,6 +73,12 @@ interface CadState {
   mateFrom: { instanceId: string; point: Vec3; normal: Vec3 } | null;
   /** Last tubing settings (remembered in this browser). */
   tubingSpec: TubingSpec;
+  /** Ziptie tool: the first hole picked (its part is the one pulled). */
+  tiePick: { instanceId: string; snapId: string } | null;
+  /** Plate sketch: the plate instance being edited (null: drawing a new one). */
+  plateEdit: string | null;
+  /** Bumped whenever a plate's bent shape changes (redraw). */
+  plateVersion: number;
   /** Measure tool: two points (world mm); `active` is the one the arrows / arrow keys move. */
   measure: { a: Vec3 | null; b: Vec3 | null; active: 'a' | 'b' | null };
   gizmoMode: 'translate' | 'rotate';
@@ -79,6 +89,10 @@ interface CadState {
   showSizingCube: boolean;
   showCoG: boolean;
   theme: Theme;
+  /** colour scheme: classic graphite + orange, or navy + orange */
+  scheme: 'classic' | 'orange-blue';
+  /** graphics: sharp (up to 2× pixels), balanced (1.5×), fast (1×, no smoothing) */
+  quality: 'high' | 'balanced' | 'fast';
   modal: Modal;
   toasts: Toast[];
   lastSnapInfo: string | null;
@@ -151,6 +165,10 @@ interface CadState {
   fastenJoint: () => number;
   /** Chain tool click on a part: first sprocket, then the second (adds the chain). */
   chainClick: (instanceId: string | null) => void;
+  /** Ziptie tool click on a hole: first the hole whose part is pulled, then the hole it's tied to. */
+  ziptieClick: (instanceId: string | null, snapId: string | null) => void;
+  /** Plate sketch done: place a new plate (null) or change an existing one's shape / settings. */
+  applyPlate: (instanceId: string | null, spec: PlateSpec) => boolean;
   clearScene: () => void;
 
   set: (p: Partial<CadState>) => void;
@@ -215,6 +233,9 @@ export const useCadStore = create<CadState>()(
       tubingTarget: null,
       shaftPick: null,
       mateFrom: null,
+      tiePick: null,
+      plateEdit: null,
+      plateVersion: 0,
       tubingSpec: (() => {
         try {
           const t = JSON.parse(localStorage.getItem('ignite3d-tubing') ?? 'null');
@@ -239,6 +260,21 @@ export const useCadStore = create<CadState>()(
           return 'dark';
         }
       })(),
+      scheme: (() => {
+        try {
+          return localStorage.getItem('ignite3d-scheme') === 'orange-blue' ? 'orange-blue' : 'classic';
+        } catch {
+          return 'classic';
+        }
+      })(),
+      quality: (() => {
+        try {
+          const q = localStorage.getItem('ignite3d-quality');
+          return q === 'fast' || q === 'balanced' ? q : 'high';
+        } catch {
+          return 'high';
+        }
+      })(),
       modal: null,
       toasts: [],
       lastSnapInfo: null,
@@ -250,7 +286,7 @@ export const useCadStore = create<CadState>()(
           // keep snap points that were already lazy-loaded
           const catalog = idxCatalog(parts.map((p) => (p.remoteSnaps && !p.snapPoints.length && st.catalog[p.sku]?.snapPoints.length ? { ...p, snapPoints: st.catalog[p.sku].snapPoints } : p)));
           // generated parts (surgical tubing rollers) live outside the catalogue files
-          for (const p of Object.values(st.catalog)) if (p.tubing && !catalog[p.sku]) catalog[p.sku] = p;
+          for (const p of Object.values(st.catalog)) if ((p.tubing || p.plate) && !catalog[p.sku]) catalog[p.sku] = p;
           return { catalog, catalogOrder: parts.map((p) => p.sku) };
         }),
       updatePart: (sku, patch) => set((st) => (st.catalog[sku] ? { catalog: { ...st.catalog, [sku]: { ...st.catalog[sku], ...patch } } } : {})),
@@ -259,7 +295,9 @@ export const useCadStore = create<CadState>()(
       setAssetConfig: (c) => set({ assetConfig: c }),
 
       startPlacing: (sku) =>
-        sku && isTreadSku(sku)
+        sku === ZIPTIE_SKU
+          ? set({ placingSku: null, tool: 'ziptie', tiePick: null, selection: [] })
+          : sku && isTreadSku(sku)
           ? set({ placingSku: null, tool: 'tread', treadSku: sku, chainFirst: null, selection: [] })
           : sku && isChainSku(sku)
           ? set({ placingSku: null, tool: 'chain', chainSku: sku, chainFirst: null, selection: [] })
@@ -281,7 +319,7 @@ export const useCadStore = create<CadState>()(
       removeSelected: () => {
         const sel = new Set(get().selection);
         if (!sel.size) return;
-        set((st) => ({ instances: pruneBindings(st.instances.filter((i) => !sel.has(i.instanceId))), selection: [] }));
+        set((st) => ({ instances: pruneTies(pruneBindings(st.instances.filter((i) => !sel.has(i.instanceId)))), selection: [] }));
       },
       shaftClick: (instanceId) => {
         const st = get();
@@ -341,7 +379,7 @@ export const useCadStore = create<CadState>()(
           freshInnerIds(copies);
           // on a shaft: copies stay on that shaft (or on the copy of it)
           for (const c of copies) if (c.bound) c.bound = { ...c.bound, shaft: idMap.get(c.bound.shaft) ?? c.bound.shaft };
-          added.push(...copies);
+          added.push(...remapTies(copies, idMap));
         }
         const all = refreshBindings([...st.instances, ...added], new Set(added.filter((c) => c.bound).map((c) => c.instanceId)));
         set({ instances: all, selection: [...st.selection, ...added.map((a) => a.instanceId)] });
@@ -396,7 +434,9 @@ export const useCadStore = create<CadState>()(
         const srcIds = get().instances.filter((i) => sel.has(i.instanceId)).map((i) => i.instanceId);
         const idMap = new Map(srcIds.map((id, k) => [id, copies[k].instanceId]));
         for (const c of copies) if (c.bound) c.bound = idMap.has(c.bound.shaft) ? { ...c.bound, shaft: idMap.get(c.bound.shaft)! } : undefined;
-        set((st) => ({ instances: [...st.instances, ...copies], selection: copies.map((c) => c.instanceId) }));
+        // zip ties come along when both of their parts were copied
+        const kept = remapTies(copies, idMap);
+        set((st) => ({ instances: [...st.instances, ...kept], selection: kept.map((c) => c.instanceId) }));
       },
       select: (ids, additive) => {
         const st = get();
@@ -772,6 +812,60 @@ export const useCadStore = create<CadState>()(
         void what;
       },
 
+      ziptieClick: (instanceId, snapId) => {
+        const st = get();
+        if (!instanceId || !snapId) return st.toast('Ziptie: click a hole (any kind) on the part to pull, then the hole to tie it to.', 'info');
+        const pick = st.tiePick;
+        if (!pick || (pick.instanceId === instanceId && pick.snapId === snapId)) {
+          set({ tiePick: pick ? null : { instanceId, snapId }, selection: pick ? [] : [instanceId] });
+          if (!pick) st.toast('Now click the hole to tie it to', 'info');
+          return;
+        }
+        const a: HoleRef = [pick.instanceId, pick.snapId], b: HoleRef = [instanceId, snapId];
+        const coll = tieCollider(st.instances, st.catalog);
+        let plan = planZiptie(st.instances, st.catalog, a, b, coll);
+        // the tie pulls both ways: when the first part is screwed down, the other one comes instead
+        if (plan.ok && plan.mode === 'fixed') {
+          const back = planZiptie(st.instances, st.catalog, b, a, coll);
+          if (back.ok && back.mode !== 'fixed') plan = back;
+        }
+        if (!plan.ok) {
+          set({ tiePick: null });
+          return st.toast(plan.reason ?? 'Can’t tie those.', 'warn');
+        }
+        const pa = st.instances.find((i) => i.instanceId === a[0])!;
+        const pb = st.instances.find((i) => i.instanceId === b[0])!;
+        const at = v3(pa.position).add(v3(pb.position)).multiplyScalar(0.5);
+        const tie = tieInstance(uid(), a, b, at);
+        if (Object.keys(plan.moves).length) st.updateTransforms(plan.moves);
+        set((s2) => ({ instances: [...s2.instances, tie], tiePick: null, selection: [tie.instanceId] }));
+        const gap = plan.gaps[plan.gaps.length - 1] ?? 0;
+        const name = (id: string) => shortName(st.catalog[st.instances.find((i) => i.instanceId === id)?.sku ?? '']);
+        const moved = Object.keys(plan.moves).length;
+        const msg =
+          plan.mode === 'bends'
+            ? `Zip tied — the ${name(a[0])} bends toward it (as far as the strap can pull)`
+            : plan.mode === 'fixed'
+              ? `Zip tied taut — both parts are screwed down, so neither moves${gap > 0.5 ? ` (${gap.toFixed(1)} mm apart)` : ''}`
+              : `Zip tied — ${moved > 1 ? `${name(plan.moves[a[0]] ? a[0] : b[0])} (+${moved - 1})` : name(plan.moves[a[0]] ? a[0] : b[0])} ${plan.mode === 'hinge' ? 'swung about its screw' : 'pulled over'}${plan.stoppedAt < 0.999 ? ', stopping where it would hit another part' : ''}`;
+        st.toast(gap > 28 ? `${msg} · ${gap.toFixed(0)} mm is too far for one 100 mm zip tie` : msg, gap > 28 || (plan.mode === 'fixed' && gap > 2) ? 'warn' : 'ok');
+      },
+
+      applyPlate: (instanceId, spec) => {
+        const st = get();
+        const sku = plateSku(spec);
+        const part = st.catalog[sku] ?? platePart(sku);
+        if (!part) return false;
+        if (!st.catalog[sku]) set((s2) => ({ catalog: { ...s2.catalog, [sku]: part } }));
+        if (!instanceId) {
+          get().startPlacing(sku);
+          get().toast('Plate ready — click to place it (it snaps to holes like any part)', 'ok');
+          return true;
+        }
+        set((s2) => ({ instances: s2.instances.map((i) => (i.instanceId === instanceId ? { ...i, sku } : i)) }));
+        return true;
+      },
+
       clearScene: () => set({ instances: [], selection: [] }),
       set: (p) => set(p),
       toast: (text, kind = 'info') => {
@@ -795,13 +889,27 @@ useCadStore.subscribe((s, p) => {
     if (p.tool === 'tubing' && s.tubingTarget && s.modal !== 'tubing') useCadStore.setState({ tubingTarget: null });
     if (p.tool === 'shaft' && s.shaftPick) useCadStore.setState({ shaftPick: null });
     if (p.tool === 'mate' && s.mateFrom) useCadStore.setState({ mateFrom: null });
+    if (p.tool === 'ziptie' && s.tiePick) useCadStore.setState({ tiePick: null });
   }
   if (s.instances === p.instances && s.catalog === p.catalog) return;
   const missing = missingTubingParts(
     s.instances.map((i) => i.sku),
     s.catalog,
   );
-  if (missing.length) useCadStore.setState({ catalog: { ...s.catalog, ...Object.fromEntries(missing.map((m) => [m.sku, m])) } });
+  missing.push(...missingPlateParts(s.instances.map((i) => i.sku), s.catalog));
+  if (missing.length) return useCadStore.setState({ catalog: { ...s.catalog, ...Object.fromEntries(missing.map((m) => [m.sku, m])) } });
+  // bend the plates (solved again only when what holds them changed)
+  let changed = false;
+  if (s.instances.some((i) => isPlateSku(i.sku)) || plateShapeIds().length) {
+    const live = new Set(s.instances.map((i) => i.instanceId));
+    for (const id of plateShapeIds())
+      if (!live.has(id)) {
+        setPlateShape(id, null);
+        changed = true;
+      }
+    changed = updatePlates(s.instances, s.catalog) || changed;
+  }
+  if (changed) useCadStore.setState({ plateVersion: useCadStore.getState().plateVersion + 1 });
 });
 
 /** Move an instance and carry its mated hole axis/pivot along, so R and [ ] keep working about the right axis. */

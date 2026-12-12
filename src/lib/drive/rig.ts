@@ -242,7 +242,8 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
   const notes: string[] = [];
   const nodes: Node[] = [];
   for (const inst of instances) {
-    if (inst.hidden || isChainSku(inst.sku) || isGameElement(inst.sku)) continue;
+    // (zip ties aren't bodies: they tie two parts into one — below)
+    if (inst.hidden || isChainSku(inst.sku) || isGameElement(inst.sku) || inst.tie) continue;
     const part = catalog[inst.sku];
     if (!part) continue;
     const m = instanceMatrix(inst);
@@ -253,6 +254,9 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
     }
   }
   const chainLinks = resolveChains(instances, catalog).flatMap(({ resolved }) => (resolved ? [[resolved.a.inst.instanceId, resolved.b.inst.instanceId] as [string, string]] : []));
+  // zip-tied parts hang together too
+  const tieLinks = instances.filter((i) => i.tie && !i.hidden).map((i) => [i.tie!.a[0], i.tie!.b[0]] as [string, string]);
+  chainLinks.push(...tieLinks);
   const detached = opts.keepDetached ? [] : dropDetached(nodes, notes, chainLinks);
   const N = nodes.length;
   // virtual nodes: one "output" per motor/servo (the shaft/spline that turns)
@@ -617,6 +621,12 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
       if (s === undefined || hw[i] || bearingLike(i) || !isShaft(nodes[s].rp.part)) return;
       if (!weldsJoint(i, s)) rigid.union(i, s, 'bound to shaft');
     });
+    // zip ties: the two parts are tied fast (a cinched tie holds them as one piece)
+    for (const [a, b] of tieLinks) {
+      const na = nodeOf.get(a), nb = nodeOf.get(b);
+      if (na === undefined || nb === undefined || na === nb) continue;
+      if (!weldsJoint(na, nb) && !weldsJoint(nb, na)) rigid.union(na, nb, 'zip tie');
+    }
   }
 
   // ---- 3b. a printed (custom) part or a turret base drawn flat on another part — a turret top on a turntable, a turret

@@ -1,6 +1,7 @@
 // Snap math: world-space snap points and the hole-to-hole mating transform.
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type { CatalogPart, PlacedInstance, Quat, SnapPoint, SnapType, Vec3 } from '../types/cad';
+import { plateShape } from './plate/registry';
 
 export interface WorldSnap {
   instanceId: string;
@@ -64,7 +65,9 @@ export function snapUp(s: SnapPoint) {
 export function worldSnaps(inst: PlacedInstance, part: CatalogPart): WorldSnap[] {
   const m = instanceMatrix(inst);
   const q = q4(inst.quaternion);
-  return part.snapPoints.map((s) => ({
+  // a bent polyurethane plate: its holes are where the sheet is now
+  const snaps = (part.plate && plateShape(inst.instanceId)?.snaps) || part.snapPoints;
+  return snaps.map((s) => ({
     instanceId: inst.instanceId,
     sku: inst.sku,
     snap: s,

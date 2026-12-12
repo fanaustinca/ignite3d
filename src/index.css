@@ -19,6 +19,19 @@
   --shadow: 0 8px 30px rgba(15, 23, 42, 0.12);
   color-scheme: light;
 }
+/* Orange & blue: navy panels, the same Ignite orange */
+:root[data-scheme="orange-blue"] {
+  --accent: #ff6a13;
+  --accent-hover: #ff8236;
+  --accent-soft: rgba(255, 106, 19, 0.15);
+  --bg: #dfe8f5;
+  --panel: #f2f7fe;
+  --panel-2: #e3ecf9;
+  --line: #bfd0e8;
+  --text: #0b1830;
+  --muted: #4b5d7a;
+  --viewport: #d3e0f2;
+}
 .dark {
   --accent-soft: rgba(255, 106, 19, 0.18);
   --bg: #0e0f11;
@@ -30,6 +43,16 @@
   --viewport: #121316;
   --shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
   color-scheme: dark;
+}
+:root.dark[data-scheme="orange-blue"] {
+  --accent-soft: rgba(255, 106, 19, 0.2);
+  --bg: #07101d;
+  --panel: #0c1829;
+  --panel-2: #122238;
+  --line: #1d3352;
+  --text: #e7eef9;
+  --muted: #8ea2c0;
+  --viewport: #091322;
 }
 
 @theme inline {

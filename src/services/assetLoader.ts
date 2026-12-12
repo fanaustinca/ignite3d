@@ -406,7 +406,7 @@ export function fetchGlbVisual(part: CatalogPart, cfg: AssetConfig, repo: RepoRe
         /* corrupt cache entry: fall through to network */
       }
     }
-    if (part.isCustom) return null;
+    if (part.isCustom || part.plate || part.ziptie || part.tubing) return null; // generated parts have no mesh file
     const urls: [string, AssetSource][] = [];
     // parts shipped with this site: same-origin first (always matches the deployed version), CDN as fallback
     urls.push([`${localBase()}parts/${sku}.glb`, 'local']);

@@ -1,7 +1,7 @@
 // Headless end-to-end suite for Ignite3D (real mouse/keyboard against the production build).
 // Usage: npm run build && node tests/e2e.mjs      (CHROME_PATH overrides the browser)
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, copyFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, copyFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer-core';
@@ -82,6 +82,8 @@ async function newPage({ fresh = true } = {}) {
 }
 
 async function test(name, fn) {
+  // ONLY=<regex> runs just the matching tests (debugging)
+  if (process.env.ONLY && !new RegExp(process.env.ONLY, 'i').test(name)) return;
   const t0 = Date.now();
   try {
     await fn();
@@ -587,14 +589,22 @@ await test('share link round-trips the whole build in a fresh tab', async () => 
 });
 
 await test('light / dark themes', async () => {
+  // (Settings → Theme; the toolbar's own toggle is there on wide screens)
   const dark0 = await page.evaluate(() => document.documentElement.classList.contains('dark'));
-  await page.click('[data-testid="theme-toggle"]');
-  await sleep(300);
+  const pickTheme = async (t) => {
+    await st(() => window.__ignite.store.getState().set({ modal: null }));
+    await page.click('[data-testid="open-settings"]');
+    await page.waitForSelector(`[data-testid="settings-theme-${t}"]`);
+    await page.click(`[data-testid="settings-theme-${t}"]`);
+    await page.keyboard.press('Escape');
+    await st(() => window.__ignite.store.getState().set({ modal: null }));
+    await sleep(300);
+  };
+  await pickTheme(dark0 ? 'light' : 'dark');
   const dark1 = await page.evaluate(() => document.documentElement.classList.contains('dark'));
   assert(dark0 !== dark1, 'theme toggled');
   await shot(dark1 ? '11-dark' : '11-light');
-  await page.click('[data-testid="theme-toggle"]');
-  await sleep(300);
+  await pickTheme(dark1 ? 'light' : 'dark');
   await shot(dark1 ? '11-light' : '11-dark');
 });
 
@@ -1461,6 +1471,379 @@ await test('Live Test game field: HIVES, FLOWERS and game pieces; 7 POLLEN in th
   await page.waitForFunction(() => window.__igniteSim && !window.__igniteSim.sim.game, { timeout: 90000 });
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !window.__igniteSim, { timeout: 8000 });
+});
+
+await test('Polyurethane plate: draw it in the sketch window, place it, screw a channel on, a zip tie bends it; exports carry the bent sheet', async () => {
+  await st(() => {
+    const s = window.__ignite.store.getState();
+    s.setInstances([]);
+    s.set({ modal: null, tool: 'select', placingSku: null });
+    document.activeElement?.blur?.();
+  });
+  // Shift+P opens the sketch window
+  await page.mouse.move(800, 450);
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('KeyP');
+  await page.keyboard.up('Shift');
+  await page.waitForSelector('[data-testid="plate-sketch"]', { timeout: 5000 });
+  const nShapes = () => page.$$eval('[data-testid="sketch-shape"]', (e) => e.length);
+  const n0 = await nShapes();
+  const box = await (await page.$('[data-testid="sketch-canvas"]')).boundingBox();
+  // draw a rectangle (drag corner to corner) next to the default one
+  await page.click('[data-testid="sketch-tool-rect"]');
+  await page.mouse.move(box.x + box.width * 0.62, box.y + box.height * 0.3);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.8, box.y + box.height * 0.6, { steps: 6 });
+  await page.mouse.up();
+  assert((await nShapes()) === n0 + 1, 'rectangle drawn');
+  // type an exact width for it
+  await page.click('[data-testid="sk-w"]', { clickCount: 3 });
+  await page.type('[data-testid="sk-w"]', '64');
+  await page.keyboard.press('Enter');
+  // a cut-out circle in the middle of the default plate
+  await page.click('[data-testid="sketch-tool-circle"]');
+  await page.click('[data-testid="sketch-cut"]');
+  const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+  await page.mouse.move(cx - 90, cy);
+  await page.mouse.down();
+  await page.mouse.move(cx - 90 + 40, cy, { steps: 6 });
+  await page.mouse.up();
+  assert((await nShapes()) === n0 + 2, 'circle drawn');
+  await page.select('[data-testid="plate-pattern"]', 'm4');
+  await page.screenshot({ path: join(SHOTS, '40-plate-sketch.png') });
+  const problem = await page.$('[data-testid="plate-problem"]');
+  if (problem) {
+    // the new rectangle may be apart from the plate: join it with a dimension-free move onto the plate
+    throw new Error(`sketch problem: ${await page.$eval('[data-testid="plate-problem"]', (e) => e.textContent)}`);
+  }
+  await page.click('[data-testid="plate-save"]');
+  await sleep(200);
+  const placing = await st(() => window.__ignite.store.getState().placingSku);
+  assert(placing && placing.startsWith('PU-'), `placing ${placing}`);
+  await clickWorld([0, 0, 0]);
+  await sleep(300);
+  const plateId = await st(() => window.__ignite.store.getState().instances.find((i) => i.sku.startsWith('PU-'))?.instanceId);
+  assert(plateId, 'plate placed');
+  const plate = await st((id) => window.__ignite.store.getState().instances.find((i) => i.instanceId === id), plateId);
+  const part = await st((sku) => window.__ignite.store.getState().catalog[sku], plate.sku);
+  assert(part.plate.spec.shapes.length === n0 + 2 && part.plate.regions[0].holes.length === 1, 'cut-out in the plate');
+  // lift it off the floor, put a U-channel under its left end and screw them together
+  await st((id) => window.__ignite.store.getState().updateTransforms({ [id]: { position: [0, 60, 0], quaternion: [0, 0, 0, 1] } }), plateId);
+  await st(() => {
+    const s = window.__ignite.store.getState();
+    s.addInstance({ instanceId: 'ch1', sku: '1120-0005-0144', position: [-200, 0, 200], quaternion: [0, 0, 0, 1] });
+    s.addInstance({ instanceId: 'post', sku: '1120-0005-0144', position: [120, 0, 0], quaternion: [0, 0, 0, 1] });
+  });
+  await st(() => window.__ignite.ensureSnaps(['1120-0005-0144']));
+  await sleep(300);
+  const pick = (id, pred) =>
+    st(
+      (a) => {
+        const list = window.__ignite.plates.snaps(a.id);
+        const f = new Function('s', `return (${a.pred})(s)`);
+        return list.filter((s) => f(s)).sort((x, y) => x.pos[0] - y.pos[0]);
+      },
+      { id, pred: pred.toString() },
+    );
+  // plate holes on the bottom face, left end and right end
+  const bottom = await pick(plateId, (s) => s.normal[1] < -0.9 && s.type === 'm4_hole' && Math.abs(s.pos[2]) < 0.5);
+  assert(bottom.length > 6, `plate bottom holes ${bottom.length}`);
+  const leftHole = bottom[2], rightHole = bottom[bottom.length - 1];
+  // channel: a hole on its outer face that points up once mated -> mate a channel hole (any facing out) onto the plate's bottom hole
+  const chSnaps = await pick('ch1', (s) => s.type === 'm4_hole' && s.normal[1] < -0.9);
+  assert(chSnaps.length, 'channel has downward holes');
+  // (a hole on the channel's bottom face, mated to the plate's bottom face: the channel hangs under the plate)
+  const top = await pick('ch1', (s) => s.type === 'm4_hole' && s.normal[1] > 0.9);
+  // (the web's outside: the lowest of the downward-facing holes, as the U opens upward. Mated to the plate's underside
+  // the channel turns over and hangs below it, open side down)
+  const ymin = Math.min(...chSnaps.map((x) => x.pos[1]));
+  const outer = chSnaps.filter((x) => x.pos[1] < ymin + 0.1).sort((a, b) => Math.abs(a.pos[0] + 200) - Math.abs(b.pos[0] + 200));
+  const ok = await st((a) => window.__ignite.mateOnto('ch1', a.s, a.p, a.h), { s: outer[Math.floor(outer.length / 2)].id, p: plateId, h: leftHole.id });
+  assert(ok, 'channel mated under the plate');
+  // screw them together
+  const plan = await st((a) => window.__ignite.store.getState().fastenAt(a.p, a.h), { p: plateId, h: (await pick(plateId, (s) => s.normal[1] > 0.9 && s.type === 'm4_hole' && Math.abs(s.pos[2]) < 0.5))[2].id });
+  assert(plan && plan.ok, `screwed: ${JSON.stringify(plan)}`);
+  await sleep(200);
+  const cons = await st((id) => window.__ignite.plates.constraints(id), plateId);
+  assert(cons.clamps.some((c) => c.by === 'ch1'), `channel clamps the plate: ${JSON.stringify(cons)}`);
+  // the post sits 50 mm lower at the right end; Ziptie tool (Z): click the plate's right hole, then a post hole
+  await st(() => window.__ignite.store.getState().updateTransforms({ post: { position: [130, -10, 0], quaternion: [0, 0, 0, 1] } }));
+  await sleep(200);
+  // (a hole past the plate's end, so nothing hides it from the camera)
+  const postTop = (await pick('post', (s) => s.type === 'm4_hole' && s.normal[1] > 0.9)).sort((a, b) => Math.hypot(a.pos[0] - rightHole.pos[0] - 36, a.pos[2]) - Math.hypot(b.pos[0] - rightHole.pos[0] - 36, b.pos[2]))[0];
+  await st(() => document.activeElement?.blur?.());
+  await page.keyboard.press('z');
+  assert((await st(() => window.__ignite.store.getState().tool)) === 'ziptie', 'Z picks the Ziptie tool');
+  const topRight = (await pick(plateId, (s) => s.normal[1] > 0.9 && s.type === 'm4_hole' && Math.abs(s.pos[2]) < 0.5)).slice(-1)[0];
+  // (a little off the hole's centre: dead centre the ray goes through the hole)
+  await clickWorld([topRight.pos[0] - 3.2, topRight.pos[1], topRight.pos[2]]);
+  const first = await st(() => window.__ignite.store.getState().tiePick);
+  assert(first && first.instanceId === plateId, `first hole picked: ${JSON.stringify(first)}`);
+  await clickWorld([postTop.pos[0] + 3.2 * Math.sign(postTop.normal[1] > 0 ? 1 : 1), postTop.pos[1], postTop.pos[2]]);
+  await sleep(400);
+  const s1 = await st(() => {
+    const s = window.__ignite.store.getState();
+    return { ties: s.instances.filter((i) => i.tie).map((i) => i.tie), tool: s.tool };
+  });
+  assert(s1.ties.length === 1 && s1.ties[0].a[0] === plateId && s1.ties[0].b[0] === 'post', JSON.stringify(s1));
+  const bent = await st((id) => window.__ignite.plates.bent(id), plateId);
+  assert(bent && !bent.flat, `plate bent: ${JSON.stringify(bent)}`);
+  const after = await st((a) => window.__ignite.plates.snap(a.p, a.h), { p: plateId, h: rightHole.id });
+  assert(after.pos[1] < rightHole.pos[1] - 5, `right end came down: ${rightHole.pos[1]} -> ${after.pos[1]}`);
+  // still flat on the channel where it's screwed
+  const left2 = await st((a) => window.__ignite.plates.snap(a.p, a.h), { p: plateId, h: leftHole.id });
+  assert(Math.abs(left2.pos[1] - leftHole.pos[1]) < 0.05, `screwed end stays: ${leftHole.pos[1]} -> ${left2.pos[1]}`);
+  await st(() => window.__ignite.store.getState().set({ selection: [], tool: 'select' }));
+  await st(() => window.__ignite.fit());
+  await frames(4);
+  await shot('41-plate-bent');
+  // Robot Check: the channel screwed under the sheet doesn't collide with it
+  await st(() => window.__ignite.check.run());
+  await page.waitForFunction(() => !window.__ignite.check.state().running, { timeout: 30000 });
+  const col = await st(() => window.__ignite.check.state().collisions);
+  const bad = col.filter((c) => (c.a === 'ch1' || c.b === 'ch1') && (c.a.length > 30 || c.b.length > 30 || c.skuA.startsWith('PU-') || c.skuB.startsWith('PU-')));
+  if (bad.length) {
+    const diag = await st((id) => {
+      const s = window.__ignite.store.getState();
+      const ch = s.instances.find((i) => i.instanceId === 'ch1');
+      const near = window.__ignite.plates.snaps(id).filter((x) => x.normal[1] < -0.5 && Math.abs(x.pos[2]) < 9 && x.pos[0] > 0 && x.pos[0] < 60).map((x) => x.pos.map((v) => +v.toFixed(2)));
+      return { ch: ch.position, q: ch.quaternion, chSnapsX: window.__ignite.plates.snaps('ch1').map((x) => x.pos[0]).reduce((a, b) => [Math.min(a[0], b), Math.max(a[1], b)], [1e9, -1e9]), near, cons: window.__ignite.plates.constraints(id) };
+    }, plateId);
+    writeFileSync(join(SHOTS, 'plate-scene.json'), JSON.stringify(await st(() => window.__ignite.store.getState().instances)));
+    throw new Error(`plate/channel collide: ${JSON.stringify(bad[0])} ${JSON.stringify(diag)}`);
+  }
+  // inspector: bendier -> it bends further; edit sketch reopens the window with this plate
+  await st((id) => window.__ignite.store.getState().select([id]), plateId);
+  await page.waitForSelector('[data-testid="plate-info"]');
+  const gap0 = (await st((id) => window.__ignite.plates.bent(id), plateId)).ties[0].gap;
+  await st((a) => {
+    const s = window.__ignite.store.getState();
+    const inst = s.instances.find((i) => i.instanceId === a);
+    s.applyPlate(a, { ...s.catalog[inst.sku].plate.spec, bend: 5, t: 6.35 });
+  }, plateId);
+  await sleep(300);
+  const stiff = await st((id) => window.__ignite.plates.bent(id), plateId);
+  assert(stiff.ties[0].gap > gap0 + 1, `stiffer plate closes less: ${gap0} -> ${stiff.ties[0].gap}`);
+  // exports: the STEP has the bent sheet as fitted, STL includes it, the BOM lists the plate (short SKU) and the zip tie
+  const step = await st(() => window.__ignite.exports.step());
+  assert(step.includes('bent as fitted'), 'STEP has the bent plate');
+  assert((await st(() => window.__ignite.exports.stlBytes())) > 10000, 'STL');
+  const bom = await st(() => window.__ignite.exports.bom());
+  assert(bom.some((r) => r.sku.startsWith('PU-')) && bom.some((r) => r.sku === 'ZT-100'), JSON.stringify(bom.map((r) => r.sku)));
+  await page.click('[data-testid="plate-edit"]');
+  await page.waitForSelector('[data-testid="plate-sketch"]');
+  assert((await nShapes()) === n0 + 2, 'edit opens this plate');
+  await page.keyboard.press('Escape');
+  await st(() => window.__ignite.store.getState().set({ modal: null, plateEdit: null }));
+});
+
+await test('Ziptie tool: a loose channel tied in two places sits slanted (no collisions); screwed down it stays; deleting a part drops its tie', async () => {
+  await st(() => {
+    const s = window.__ignite.store.getState();
+    s.setInstances([]);
+    // (open side down: their webs on top, so the loose one rests across them — a channel's upward holes are otherwise
+    // inside its U)
+    s.addInstance({ instanceId: 'low', sku: '1120-0005-0144', position: [0, 0, 0], quaternion: [1, 0, 0, 0] });
+    s.addInstance({ instanceId: 'high', sku: '1120-0005-0144', position: [0, 40, 140], quaternion: [1, 0, 0, 0] });
+    s.addInstance({ instanceId: 'loose', sku: '1120-0005-0144', position: [0, 120, 70], quaternion: [0, Math.SQRT1_2, 0, Math.SQRT1_2] });
+  });
+  await st(() => window.__ignite.ensureSnaps(['1120-0005-0144']));
+  await sleep(200);
+  const snaps = (id) => st((i) => window.__ignite.plates.snaps(i).filter((s) => s.type === 'm4_hole'), id);
+  // the loose channel is turned 90°: its ends sit over the two others; tie each end down
+  const L = await snaps('loose'), lo = await snaps('low'), hi = await snaps('high');
+  const near = (list, p, ny) => list.filter((s) => s.normal[1] * ny > 0.9).sort((a, b) => Math.hypot(a.pos[0] - p[0], a.pos[2] - p[2]) - Math.hypot(b.pos[0] - p[0], b.pos[2] - p[2]))[0];
+  const lA = near(L, [0, 0, 0], -1), lB = near(L, [0, 0, 140], -1);
+  const tA = near(lo, [0, 0, 0], 1), tB = near(hi, [0, 0, 140], 1);
+  const ms1 = await st((a) => {
+    const s = window.__ignite.store.getState();
+    s.set({ tool: 'ziptie' });
+    s.ziptieClick('loose', a.lA);
+    const t0 = performance.now();
+    window.__ignite.store.getState().ziptieClick('low', a.tA);
+    return performance.now() - t0;
+  }, { lA: lA.id, tA: tA.id });
+  assert(ms1 < 4000, `first tie took ${ms1.toFixed(0)} ms`);
+  await st(() => window.__ignite.check.run());
+  await page.waitForFunction(() => !window.__ignite.check.state().running, { timeout: 30000 });
+  const col1 = (await st(() => window.__ignite.check.state().collisions)).filter((c) => c.a === 'loose' || c.b === 'loose');
+  assert(!col1.length, `after the first tie: ${JSON.stringify(col1.map((c) => [c.a, c.b, c.depth.toFixed(2)]))}`);
+  await sleep(200);
+  await st((a) => {
+    const s = window.__ignite.store.getState();
+    s.ziptieClick('loose', a.lB);
+    window.__ignite.store.getState().ziptieClick('high', a.tB);
+  }, { lB: lB.id, tB: tB.id });
+  await sleep(300);
+  const r = await st(() => {
+    const s = window.__ignite.store.getState();
+    return { ties: s.instances.filter((i) => i.tie).length, loose: s.instances.find((i) => i.instanceId === 'loose') };
+  });
+  assert(r.ties === 2, `2 ties: ${r.ties}`);
+  const a2 = await st((id) => window.__ignite.plates.snap('loose', id), lA.id), b2 = await st((id) => window.__ignite.plates.snap('loose', id), lB.id);
+  // slanted: one end ~40 mm higher than the other
+  assert(b2.pos[1] - a2.pos[1] > 20, `slanted ${a2.pos[1]} / ${b2.pos[1]} ${JSON.stringify(await st(() => window.__ignite.tieDebug()))}`);
+  // and both ties actually closed up (holes near their partners)
+  const dA = Math.hypot(...a2.pos.map((v, k) => v - tA.pos[k])), dB = Math.hypot(...b2.pos.map((v, k) => v - tB.pos[k]));
+  // (a rigid channel can't close both when its two holes are a different distance apart than the targets: that much
+  // stays, split between the ties)
+  const span = (p, q) => Math.hypot(p.pos[0] - q.pos[0], p.pos[1] - q.pos[1], p.pos[2] - q.pos[2]);
+  const mismatch = Math.abs(span(lA, lB) - span(tA, tB));
+  assert(dA + dB < mismatch + 8, `ties closed: ${dA.toFixed(1)} / ${dB.toFixed(1)} mm (unavoidable ${mismatch.toFixed(1)}) ${JSON.stringify(await st(() => window.__ignite.tieDebug()))}`);
+  await st(() => window.__ignite.store.getState().set({ tool: 'select', selection: [] }));
+  await st(() => window.__ignite.fit());
+  await frames(4);
+  await shot('42-ziptie-slanted');
+  await st(() => window.__ignite.check.run());
+  await page.waitForFunction(() => !window.__ignite.check.state().running, { timeout: 30000 });
+  const col = await st(() => window.__ignite.check.state().collisions);
+  assert(!col.some((c) => c.a === 'loose' || c.b === 'loose'), `collisions: ${JSON.stringify(col)}`);
+  // deleting the high channel drops the tie that held it
+  await st(() => {
+    const s = window.__ignite.store.getState();
+    s.select(['high']);
+    window.__ignite.store.getState().removeSelected();
+  });
+  assert((await st(() => window.__ignite.store.getState().instances.filter((i) => i.tie).length)) === 1, 'tie to the deleted part dropped');
+});
+
+await test('Settings: its own button (not the GitHub one), Orange & blue colour scheme, graphics quality; GitHub parts repo has its own window', async () => {
+  await st(() => window.__ignite.store.getState().set({ modal: null }));
+  await page.click('[data-testid="open-settings"]');
+  await page.waitForSelector('[data-testid="settings-modal"]');
+  await page.click('[data-testid="settings-scheme-orange-blue"]');
+  await sleep(150);
+  assert((await page.evaluate(() => document.documentElement.dataset.scheme)) === 'orange-blue', 'scheme applied');
+  const panel = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--panel').trim());
+  assert(panel !== '#16171a' && panel !== '#ffffff', `navy/blue panels: ${panel}`);
+  await page.click('[data-testid="settings-quality-fast"]');
+  await sleep(400);
+  await page.screenshot({ path: join(SHOTS, '43-settings-orange-blue.png') });
+  await st(() => {
+    window.__ignite.store.getState().set({ modal: null });
+    window.__ignite.loadExample('mecanum');
+  });
+  await sleep(2500);
+  await st(() => window.__ignite.fit());
+  await frames(4);
+  await page.screenshot({ path: join(SHOTS, '43a-orange-blue-dark.png') });
+  await page.click('[data-testid="open-settings"]');
+  await page.waitForSelector('[data-testid="settings-theme-light"]');
+  await page.click('[data-testid="settings-theme-light"]');
+  await st(() => window.__ignite.store.getState().set({ modal: null }));
+  await sleep(400);
+  await frames(4);
+  await page.screenshot({ path: join(SHOTS, '43b-orange-blue-light.png') });
+  await page.click('[data-testid="open-settings"]');
+  await page.click('[data-testid="settings-repo"]');
+  await page.waitForSelector('[data-testid="repo-modal"]');
+  await st(() => window.__ignite.store.getState().set({ modal: null, scheme: 'classic', quality: 'high', theme: 'dark' }));
+  await sleep(300);
+  await page.click('[data-testid="open-repo"]').catch(() => {});
+  // (the GitHub button may be folded into the tools search on narrow screens)
+  await st(() => window.__ignite.store.getState().set({ modal: null }));
+  // the 3D view only draws when something changes: idle, no frames are rendered
+  const idle = await page.evaluate(async () => {
+    const c = document.querySelector('[data-testid="viewport"] canvas');
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
+    let n = 0;
+    const orig = gl.drawElements.bind(gl), orig2 = gl.drawArrays.bind(gl);
+    gl.drawElements = (...a) => (n++, orig(...a));
+    gl.drawArrays = (...a) => (n++, orig2(...a));
+    await new Promise((r) => setTimeout(r, 1500));
+    gl.drawElements = orig;
+    gl.drawArrays = orig2;
+    return n;
+  });
+  // (one heartbeat frame a second at most)
+  assert(idle < 400, `idle draw calls in 1.5 s: ${idle}`);
+});
+
+await test('offline version control: edits made offline (even across a reload) merge with a teammate’s changes when back online; both sides kept in Version history', async () => {
+  const until = async (p, fn, ms = 8000, ...a) => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      if (await p.evaluate(fn, ...a)) return true;
+      await sleep(150);
+    }
+    return false;
+  };
+  const pA = await newPage({ fresh: false });
+  const pB = await newPage({ fresh: false });
+  try {
+    await pA.goto(`${URL0}?sw`, { waitUntil: 'load' });
+    // (the service worker keeps the app for the offline reload below: let it install first)
+    await pA.waitForFunction(() => window.__ignite?.store);
+    await pA.evaluate(() => navigator.serviceWorker?.ready.then(() => true));
+    await pA.evaluate(() => {
+      localStorage.clear();
+      localStorage.setItem('ignite3d-cloud-mock', '1');
+      localStorage.setItem('ignite3d-welcomed', '1'); // (no first-visit help window over the toolbar)
+    });
+    await pA.reload({ waitUntil: 'load' });
+    await pA.waitForFunction(() => !!navigator.serviceWorker?.controller, { timeout: 30000 });
+    await pA.waitForFunction(() => window.__ignite?.store);
+    await sleep(500);
+    const mk = (id, x) => ({ instanceId: id, sku: '1120-0005-0144', position: [x, 0, 0], quaternion: [0, 0, 0, 1], hidden: false, ghosted: false });
+    await pA.evaluate((l) => window.__ignite.store.getState().setInstances(l), [mk('p1', 0), mk('p2', 100), mk('p3', 200)]);
+    await pA.bringToFront(); // (a background tab gets no animation frames: clicks would wait forever)
+    await pA.click('[data-testid="open-cloud"]');
+    await pA.waitForSelector('[data-testid="cloud-new-name"]');
+    await pA.type('[data-testid="cloud-new-name"]', 'Offline test');
+    await pA.click('[data-testid="cloud-create"]');
+    await pA.waitForSelector('[data-testid="cloud-code"]');
+    const code = await pA.$eval('[data-testid="cloud-code"]', (e) => e.textContent.trim());
+    await pA.keyboard.press('Escape');
+    await pB.goto(`${URL0}?cad=${code}`, { waitUntil: 'load' });
+    assert(await until(pB, () => window.__ignite.store.getState().instances.length === 3), 'B opened the file');
+
+    // A goes offline and edits p1 (moved up 50)
+    await pA.setOfflineMode(true);
+    assert(await until(pA, () => window.__ignite.cloud.getState().status === 'offline'), 'A shows offline');
+    const move = (p, id, y) => p.evaluate((a) => window.__ignite.store.getState().updateTransforms({ [a.id]: { position: [a.x, a.y, 0], quaternion: [0, 0, 0, 1] } }), { id, y, x: { p1: 0, p2: 100, p3: 200 }[id] });
+    await move(pA, 'p1', 50);
+    await sleep(900);
+    assert((await pA.evaluate(() => window.__ignite.cloud.getState().unsynced)) === true, 'A has unsynced edits');
+    // A reloads with no internet: its edit is still there, still linked to the file
+    await pA.reload({ waitUntil: 'load' });
+    await pA.waitForFunction(() => window.__ignite?.store, { timeout: 30000 });
+    assert(await until(pA, () => window.__ignite.cloud.getState().code && window.__ignite.cloud.getState().status === 'offline'), 'A reopened offline');
+    assert(await until(pA, () => window.__ignite.store.getState().instances.find((i) => i.instanceId === 'p1')?.position[1] === 50), 'A kept its offline edit across the reload');
+    await pA.screenshot({ path: join(SHOTS, '44-offline-edit.png') });
+    // meanwhile B (online) moves p2 and also p1 (a conflict), and deletes p3
+    await move(pB, 'p2', 30);
+    await move(pB, 'p1', -20);
+    await pB.evaluate(() => {
+      const s = window.__ignite.store.getState();
+      s.select(['p3']);
+      window.__ignite.store.getState().removeSelected();
+    });
+    await sleep(1500);
+    // back online: A merges
+    await pA.setOfflineMode(false);
+    assert(await until(pA, () => window.__ignite.cloud.getState().status === 'saved' && !window.__ignite.cloud.getState().unsynced, 12000), `A synced: ${JSON.stringify(await pA.evaluate(() => window.__ignite.cloud.getState()))}`);
+    const view = await pA.evaluate(() => Object.fromEntries(window.__ignite.store.getState().instances.map((i) => [i.instanceId, i.position[1]])));
+    assert(view.p1 === 50 && view.p2 === 30 && view.p3 === undefined, `A merged: ${JSON.stringify(view)}`);
+    const online = await pA.evaluate((c) => JSON.parse(localStorage.getItem('ignite3d-mockcad:' + c)), code);
+    assert(online.parts === 2, `cloud has the merge: ${online.parts}`);
+    assert(await until(pB, () => window.__ignite.store.getState().instances.find((i) => i.instanceId === 'p1')?.position[1] === 50), 'B received the merge');
+    // both sides of the clash are in A's Version history
+    const kinds = await pA.evaluate(async () => (await window.__ignite.versions.list()).map((v) => v.kind));
+    assert(kinds.includes('offline-edits') && kinds.includes('teammates'), `versions: ${kinds}`);
+    await pA.bringToFront();
+    await pA.evaluate(() => window.__ignite.store.getState().set({ modal: 'versions' }));
+    await pA.waitForSelector('[data-testid="version-row"]');
+    await pA.screenshot({ path: join(SHOTS, '45-version-history.png') });
+    // restore the teammates' version: p1 goes back to −20 (an ordinary edit: it syncs, Ctrl+Z undoes)
+    await pA.evaluate(() => document.querySelector('[data-kind="teammates"] [data-testid="version-restore"]').click());
+    assert(await until(pA, () => window.__ignite.store.getState().instances.find((i) => i.instanceId === 'p1')?.position[1] === -20), 'restored');
+    assert(await until(pB, () => window.__ignite.store.getState().instances.find((i) => i.instanceId === 'p1')?.position[1] === -20), 'restore synced to B');
+  } finally {
+    await pA.setOfflineMode(false).catch(() => {});
+    await pA.close().catch(() => {});
+    await pB.close().catch(() => {});
+    await page.bringToFront();
+  }
 });
 
 await test('no uncaught errors in the page', async () => {

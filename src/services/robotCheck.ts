@@ -1,6 +1,7 @@
 // Robot Check: collision detection (live, incremental) + structure & stability report.
 import { create } from 'zustand';
-import type { CatalogPart, PlacedInstance, Vec3 } from '../types/cad';
+import { Vector3 } from 'three';
+import type { CatalogPart, PlacedInstance, Quat, Vec3 } from '../types/cad';
 import { useCadStore } from '../store/useCadStore';
 import { fetchGlbVisual, peekVisual, rigVisual, visualTriangles, type PartVisual } from './assetLoader';
 import { ensureAllSnaps } from './visuals';
@@ -8,6 +9,12 @@ import { findCollisions, type Collision } from '../lib/analysis/collide';
 import { analyzeStructure, type StrengthReport } from '../lib/analysis/strength';
 import { setToothPlaneSource, toothPlaneFromMesh } from '../lib/chain';
 import { spinCentreLocal } from '../lib/drive/partInfo';
+import { plateShape } from '../lib/plate/registry';
+import { plateMesh } from '../lib/plate/mesh';
+import type { BendField } from '../lib/plate/bend';
+import { buildCollider, checkPair, quickOverlap } from '../lib/analysis/collide';
+import { setTieColliderFactory } from '../lib/ziptie';
+import { isChainSku } from '../lib/chain';
 
 export interface CheckState {
   open: boolean;
@@ -74,7 +81,20 @@ setToothPlaneSource((part, axis) => {
   return toothPlaneFromMesh(meshOf(part).triangles, axis, spinCentreLocal(part, axis));
 });
 
-export function meshOf(part: CatalogPart) {
+const bentTris = new WeakMap<BendField, Float32Array>();
+/** Best mesh available right now (a bent plate: its mesh as bent for that copy). */
+export function meshOf(part: CatalogPart, inst?: Pick<PlacedInstance, 'instanceId'>) {
+  if (part.plate && inst) {
+    const sh = plateShape(inst.instanceId);
+    if (sh && !sh.field.flat) {
+      let t = bentTris.get(sh.field);
+      if (!t) {
+        t = plateMesh(part, sh.field).position;
+        bentTris.set(sh.field, t);
+      }
+      return { triangles: t };
+    }
+  }
   const v = rigVisual(part);
   let t = tris.get(v);
   if (!t) {
@@ -161,7 +181,7 @@ export async function runRobotCheck() {
 
 // ---------------------------------------------------------------- live collision check
 
-const poseOf = (i: PlacedInstance) => `${i.sku}|${i.hidden}|${i.position.join(',')}|${i.quaternion.join(',')}`;
+const poseOf = (i: PlacedInstance) => `${i.sku}|${i.hidden}|${i.position.join(',')}|${i.quaternion.join(',')}|${plateShape(i.instanceId)?.version ?? ''}`;
 let lastChecked = new Map<string, string>();
 let liveTimer: ReturnType<typeof setTimeout> | undefined;
 let liveBusy = false;
@@ -259,3 +279,59 @@ export function startRobotCheck() {
   });
   schedule(800);
 }
+
+// Ziptie tool: "would this move make parts collide that don't already?" (on the meshes loaded now)
+setTieColliderFactory((instances, catalog) => {
+  const solid = (i: PlacedInstance) => !i.hidden && !i.tie && !isChainSku(i.sku) && catalog[i.sku] && !/^28(00|02|10|11|12)-/.test(i.sku);
+  const list = instances.filter(solid);
+  const cols = new Map<string, ReturnType<typeof buildCollider>>();
+  const col = (i: PlacedInstance) => {
+    let c = cols.get(i.instanceId);
+    if (!c) cols.set(i.instanceId, (c = buildCollider(meshOf(catalog[i.sku], i).triangles)));
+    return c;
+  };
+  const hits = (moved: Map<string, PlacedInstance>) => {
+    const out = new Map<string, { point: Vector3; depth: number }>();
+    for (const [id, a] of moved)
+      for (const b of list) {
+        if (moved.has(b.instanceId)) continue;
+        // (the quick test: settling a tie checks hundreds of positions)
+        const c = quickOverlap(a, col(a), b, col(b));
+        if (c) out.set(`${id}|${b.instanceId}`, c);
+      }
+    return out;
+  };
+  let before: Map<string, { point: Vector3; depth: number }> | null = null;
+  // the exact check (Robot Check's) for the final position
+  let beforeExact: Map<string, number> | null = null;
+  const exactHits = (moved: Map<string, PlacedInstance>) => {
+    const out = new Map<string, number>();
+    for (const [id, a] of moved)
+      for (const b of list) {
+        if (moved.has(b.instanceId)) continue;
+        const c = checkPair(a, catalog[a.sku], col(a), b, catalog[b.sku], col(b));
+        if (c) out.set(`${id}|${b.instanceId}`, c.depth);
+      }
+    return out;
+  };
+  const exact = (moves: Record<string, { position: Vec3; quaternion: Quat }>) => {
+    const ids = Object.keys(moves).filter((id) => list.some((i) => i.instanceId === id));
+    if (!ids.length) return false;
+    beforeExact ??= exactHits(new Map(ids.map((id) => [id, list.find((i) => i.instanceId === id)!])));
+    const now = exactHits(new Map(ids.map((id) => [id, { ...list.find((i) => i.instanceId === id)!, ...moves[id] }])));
+    for (const [k, d] of now) if (!beforeExact.has(k) || d > beforeExact.get(k)! + 0.3) return true;
+    return false;
+  };
+  const quick = (moves: Record<string, { position: Vec3; quaternion: Quat }>) => {
+    const ids = Object.keys(moves).filter((id) => list.some((i) => i.instanceId === id));
+    if (!ids.length) return false;
+    // (collisions it already had where it started don't count — only new ones)
+    before ??= hits(new Map(ids.map((id) => [id, list.find((i) => i.instanceId === id)!])));
+    const now = hits(new Map(ids.map((id) => [id, { ...list.find((i) => i.instanceId === id)!, ...moves[id] }])));
+    // (where it hits: the part can swing about that contact)
+    // (an overlap it started with only counts if it gets deeper)
+    for (const [k, p] of now) if (!before.has(k) || p.depth > before.get(k)!.depth + 0.3) return { point: p.point };
+    return null;
+  };
+  return Object.assign(quick, { exact });
+});

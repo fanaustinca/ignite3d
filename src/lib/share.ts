@@ -34,14 +34,20 @@ export function encodeBuild(instances: PlacedInstance[]): string {
     const s = i.bound && idx.get(i.bound.shaft);
     if (i.bound && s !== undefined) b[k] = [s, ...i.bound.p.map(r3), ...i.bound.q.map(r6)];
   });
-  return compressToEncodedURIComponent(JSON.stringify({ v: 1, s: skus, r: rows, ...(names.some(Boolean) || innerIds.length ? { g: [...names, ...innerNames] } : {}), ...(Object.keys(b).length ? { b } : {}), ...(Object.keys(gi).length ? { gi } : {}) }));
+  // zip ties: row -> [row of hole A's part, snap A, row of hole B's part, snap B]
+  const t: Record<number, (number | string)[]> = {};
+  instances.forEach((i, k) => {
+    const a = i.tie && idx.get(i.tie.a[0]), c = i.tie && idx.get(i.tie.b[0]);
+    if (i.tie && a !== undefined && c !== undefined) t[k] = [a, i.tie.a[1], c, i.tie.b[1]];
+  });
+  return compressToEncodedURIComponent(JSON.stringify({ v: 1, s: skus, r: rows, ...(names.some(Boolean) || innerIds.length ? { g: [...names, ...innerNames] } : {}), ...(Object.keys(b).length ? { b } : {}), ...(Object.keys(gi).length ? { gi } : {}), ...(Object.keys(t).length ? { t } : {}) }));
 }
 
 export function decodeBuild(code: string): PlacedInstance[] | null {
   try {
     const json = decompressFromEncodedURIComponent(code);
     if (!json) return null;
-    const d = JSON.parse(json) as { v: number; s: string[]; r: number[][]; g?: string[]; b?: Record<string, number[]>; gi?: Record<string, number[]> };
+    const d = JSON.parse(json) as { v: number; s: string[]; r: number[][]; g?: string[]; b?: Record<string, number[]>; gi?: Record<string, number[]>; t?: Record<string, (number | string)[]> };
     if (d.v !== 1 || !Array.isArray(d.r)) return null;
     const gids = new Map<number, string>();
     const out: PlacedInstance[] = d.r.map((row, k) => {
@@ -69,6 +75,10 @@ export function decodeBuild(code: string): PlacedInstance[] | null {
     for (const [k, v] of Object.entries(d.b ?? {})) {
       const it = out[Number(k)], sh = out[v[0]];
       if (it && sh) it.bound = { shaft: sh.instanceId, p: [v[1], v[2], v[3]], q: [v[4], v[5], v[6], v[7]] };
+    }
+    for (const [k, v] of Object.entries(d.t ?? {})) {
+      const it = out[Number(k)], a = out[Number(v[0])], c = out[Number(v[2])];
+      if (it && a && c) it.tie = { a: [a.instanceId, String(v[1])], b: [c.instanceId, String(v[3])] };
     }
     return out;
   } catch {

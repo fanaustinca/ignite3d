@@ -229,7 +229,7 @@ export class Sim {
   field: FieldMode = 'practice';
   game: GameField | null = null;
   private spawnCentre = new Vector3();
-  constructor(R: R, rig: Rig, _catalog: Record<string, CatalogPart>, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null, opts: { field?: FieldMode } = {}) {
+  constructor(R: R, rig: Rig, _catalog: Record<string, CatalogPart>, meshOf: (p: CatalogPart, inst?: { instanceId: string }) => { triangles: Float32Array } | null, opts: { field?: FieldMode } = {}) {
     this.field = opts.field ?? 'practice';
     this.half = this.field === 'game' ? GAME_HALF : HALF;
     this.R = R;
@@ -361,7 +361,7 @@ export class Sim {
         const roundStill = !roundOnAxis && (!!wiStill || /\b(REX|D|round)\s+shaft\b/i.test(p.part.name));
         // an uploaded part (a printed ramp, a curved guide) is often sloped or curved: as boxes it would be a staircase
         // that stops a ball dead, so balls meet its real surface
-        const elemCols = p.part.splitOf && p.part.splitOf.piece !== 'pinion' ? turretColliders(R, p.part, p.inst) : roundOnAxis && owner !== chassis.id ? roundCollider(R, p.part, p.inst) : roundStill ? roundCollider(R, p.part, p.inst) : p.part.isCustom ? (meshColliders(R, p.part, p.inst, meshOf) ?? boxColliders(R, p.part, p.inst, meshOf)) : boxColliders(R, p.part, p.inst, meshOf);
+        const elemCols = p.part.splitOf && p.part.splitOf.piece !== 'pinion' ? turretColliders(R, p.part, p.inst) : roundOnAxis && owner !== chassis.id ? roundCollider(R, p.part, p.inst) : roundStill ? roundCollider(R, p.part, p.inst) : p.part.isCustom || p.part.plate ? (meshColliders(R, p.part, p.inst, meshOf) ?? boxColliders(R, p.part, p.inst, meshOf)) : boxColliders(R, p.part, p.inst, meshOf);
         const frE = roundStill ? (wiStill ? 1.2 : 0.3) : fr;
         for (const d of elemCols ?? (hull ? [hull] : [])) {
           d.setFriction(frE).setFrictionCombineRule(R.CoefficientCombineRule.Min).setRestitution(0.1).setDensity(0).setCollisionGroups(grp(ROBOT, ELEM));
@@ -1902,9 +1902,9 @@ function partBox(part: CatalogPart, inst: { position: [number, number, number]; 
 }
 
 /** Convex hull of a part's mesh (sampled), in CAD world metres; falls back to its oriented box. */
-function hullDesc(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
+function hullDesc(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart, inst?: { instanceId: string }) => { triangles: Float32Array } | null) {
   const M = instanceMatrix(inst);
-  const tri = meshOf(part)?.triangles;
+  const tri = meshOf(part, inst as unknown as { instanceId: string })?.triangles;
   if (tri && tri.length >= 36) {
     const nv = tri.length / 3;
     const want = 96;
@@ -1976,8 +1976,8 @@ function turretColliders(R: R, part: CatalogPart, inst: { position: [number, num
   return out;
 }
 
-function boxColliders(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
-  const tri = meshOf(part)?.triangles;
+function boxColliders(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart, inst?: { instanceId: string }) => { triangles: Float32Array } | null) {
+  const tri = meshOf(part, inst as unknown as { instanceId: string })?.triangles;
   if (!tri || tri.length < 36) return null;
   const M = instanceMatrix(inst);
   const q = q4(inst.quaternion);
@@ -1994,8 +1994,8 @@ function boxColliders(R: R, part: CatalogPart, inst: { position: [number, number
  * An uploaded part's own surface: its triangles, in CAD world metres. Exact for slopes and curves (contacts found
  * 30 mm ahead keep a ball from getting inside the shell).
  */
-function meshColliders(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
-  const tri = meshOf(part)?.triangles;
+function meshColliders(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart, inst?: { instanceId: string }) => { triangles: Float32Array } | null) {
+  const tri = meshOf(part, inst as unknown as { instanceId: string })?.triangles;
   if (!tri || tri.length < 36) return null;
   const M = instanceMatrix(inst);
   const v = new Float32Array(tri.length);
@@ -2174,9 +2174,9 @@ function roundCollider(R: R, part: CatalogPart, inst: { position: [number, numbe
 }
 
 /** Hull points of a part (CAD world m), sampled like hullDesc. */
-function hullPoints(part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null) {
+function hullPoints(part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart, inst?: { instanceId: string }) => { triangles: Float32Array } | null) {
   const M = instanceMatrix(inst);
-  const tri = meshOf(part)?.triangles;
+  const tri = meshOf(part, inst as unknown as { instanceId: string })?.triangles;
   const pts: Vector3[] = [];
   if (tri && tri.length >= 36) {
     const nv = tri.length / 3;
@@ -2190,7 +2190,7 @@ function hullPoints(part: CatalogPart, inst: { position: [number, number, number
 }
 
 /** Convex shapes for the hard-stop check: full size (obstacle) and ~1 mm smaller (moving arm part). */
-function stopShape(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart) => { triangles: Float32Array } | null, owner: number) {
+function stopShape(R: R, part: CatalogPart, inst: { position: [number, number, number]; quaternion: [number, number, number, number] }, meshOf: (p: CatalogPart, inst?: { instanceId: string }) => { triangles: Float32Array } | null, owner: number) {
   if (isHardware(part)) return null;
   const pts = hullPoints(part, inst, meshOf);
   if (pts.length < 4) return null;

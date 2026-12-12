@@ -20,6 +20,8 @@ export interface StepFragment {
 }
 
 export interface StepOptions {
+  /** copies with their own shape (bent plates, zip ties): exported faceted, one part each */
+  instanceMesh?: (inst: PlacedInstance) => Float32Array | null;
   name?: string;
   /** Exact manufacturer geometry per SKU (preferred over the procedural model). */
   fragments?: Record<string, StepFragment | undefined>;
@@ -241,7 +243,23 @@ export function exportStep(instances: PlacedInstance[], catalog: Record<string, 
 
   const parts = new Map<string, { pd: string; rep: string; origin: string }>();
   const visible = instances.filter((i) => !i.hidden);
-  for (const sku of [...new Set(visible.map((i) => i.sku))]) {
+  // copies shaped by the robot (a bent plate, a zip tie): one faceted part each
+  const own = new Map<string, string>();
+  for (const inst of visible) {
+    const tris = opts.instanceMesh?.(inst);
+    if (!tris) continue;
+    const cp = catalog[inst.sku];
+    if (!cp) continue;
+    const key = `${inst.sku}@${inst.instanceId}`;
+    const pr = product(`${cp.sku} ${cp.name}${cp.plate ? ' (bent as fitted)' : ''}`, cp.sku, 'part');
+    const origin = w.ax2([0, 0, 0], [0, 0, 1], [1, 0, 0]);
+    const items = tris.length ? [writeMesh(w, tris)] : [];
+    const rep = w.add(`MANIFOLD_SURFACE_SHAPE_REPRESENTATION('${esc(cp.sku)}',(${[origin, ...items].join(',')}),${ctx})`);
+    w.add(`SHAPE_DEFINITION_REPRESENTATION(${pr.pds},${rep})`);
+    parts.set(key, { pd: pr.pd, rep, origin });
+    own.set(inst.instanceId, key);
+  }
+  for (const sku of [...new Set(visible.filter((i) => !own.has(i.instanceId)).map((i) => i.sku))]) {
     const cp = catalog[sku];
     if (!cp) continue;
     const frag = opts.fragments?.[sku];
@@ -283,7 +301,7 @@ export function exportStep(instances: PlacedInstance[], catalog: Record<string, 
   }
 
   visible.forEach((inst, k) => {
-    const p = parts.get(inst.sku);
+    const p = parts.get(own.get(inst.instanceId) ?? inst.sku);
     if (!p) return;
     const m = new Matrix4().compose(new Vector3(...inst.position), new Quaternion(...inst.quaternion), new Vector3(1, 1, 1));
     if (opts.zUp !== false) m.premultiply(ZUP);

@@ -253,16 +253,17 @@ export default function TestDrive() {
         setStatus({ phase: 'loading', msg: 'Starting physics…' });
         const RAPIER = await loadRapier();
         if (disposed) return;
-        const sim = new Sim(RAPIER, r, catalog, (p) => meshOf(p), { field: fieldMode });
+        const sim = new Sim(RAPIER, r, catalog, (p, i) => meshOf(p, i), { field: fieldMode });
         simRef.current = sim;
         setFrontYaw(sim.frontYaw);
         setRig(r);
 
         // ---------------------------------------------------------- three.js scene
         const el = host.current!;
-        const renderer = new WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-        // 1.5× is plenty sharp for a sim and keeps the frame rate up on high-DPI screens
-        renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio));
+        const quality = useCadStore.getState().quality;
+        const renderer = new WebGLRenderer({ antialias: quality !== 'fast', preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+        // 1.5× is plenty sharp for a sim and keeps the frame rate up on high-DPI screens (Fast: 1×, no smoothing)
+        renderer.setPixelRatio(Math.min(quality === 'high' ? 1.5 : quality === 'balanced' ? 1.25 : 1, window.devicePixelRatio));
         renderer.outputColorSpace = SRGBColorSpace;
         renderer.toneMapping = ACESFilmicToneMapping;
         renderer.shadowMap.enabled = false;
