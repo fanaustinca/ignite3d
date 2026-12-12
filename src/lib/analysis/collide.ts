@@ -26,6 +26,63 @@ export interface Collider {
   pos: ArrayLike<number>;
   samples: Float32Array;
   bounds: Box3;
+  /** samples bucketed on a coarse grid (part frame), built on first use: finds the few in a small region fast */
+  grid?: SampleGrid;
+}
+
+interface SampleGrid {
+  c: number;
+  x0: number;
+  y0: number;
+  z0: number;
+  nx: number;
+  ny: number;
+  nz: number;
+  /** cell k's samples: ids[start[k] … start[k+1]) */
+  start: Int32Array;
+  ids: Int32Array;
+}
+
+function sampleGrid(col: Collider): SampleGrid {
+  if (col.grid) return col.grid;
+  const b = col.bounds, S = col.samples, total = S.length / 3;
+  const size = b.getSize(new Vector3());
+  // ~8 samples per cell on average, cells at least 4 mm
+  const vol = Math.max(1, size.x * size.y * size.z);
+  const c = Math.max(4, Math.cbrt((vol * 8) / Math.max(1, total)));
+  const nx = Math.max(1, Math.ceil(size.x / c) + 1), ny = Math.max(1, Math.ceil(size.y / c) + 1), nz = Math.max(1, Math.ceil(size.z / c) + 1);
+  const cell = (i: number) => {
+    const ix = Math.min(nx - 1, Math.max(0, Math.floor((S[3 * i] - b.min.x) / c)));
+    const iy = Math.min(ny - 1, Math.max(0, Math.floor((S[3 * i + 1] - b.min.y) / c)));
+    const iz = Math.min(nz - 1, Math.max(0, Math.floor((S[3 * i + 2] - b.min.z) / c)));
+    return (iz * ny + iy) * nx + ix;
+  };
+  const count = new Int32Array(nx * ny * nz + 1);
+  const at = new Int32Array(total);
+  for (let i = 0; i < total; i++) count[(at[i] = cell(i)) + 1]++;
+  for (let k = 0; k < nx * ny * nz; k++) count[k + 1] += count[k];
+  const fill = count.slice();
+  const ids = new Int32Array(total);
+  for (let i = 0; i < total; i++) ids[fill[at[i]]++] = i;
+  col.grid = { c, x0: b.min.x, y0: b.min.y, z0: b.min.z, nx, ny, nz, start: count, ids };
+  return col.grid;
+}
+
+/** Sample ids of `col` that may lie in `box` (part frame): the grid cells it covers. */
+function samplesIn(col: Collider, box: Box3, out: number[]) {
+  const g = sampleGrid(col);
+  const r = (v: number, o: number, n: number) => Math.min(n - 1, Math.max(0, Math.floor((v - o) / g.c)));
+  const ix0 = r(box.min.x, g.x0, g.nx), ix1 = r(box.max.x, g.x0, g.nx);
+  const iy0 = r(box.min.y, g.y0, g.ny), iy1 = r(box.max.y, g.y0, g.ny);
+  const iz0 = r(box.min.z, g.z0, g.nz), iz1 = r(box.max.z, g.z0, g.nz);
+  out.length = 0;
+  for (let iz = iz0; iz <= iz1; iz++)
+    for (let iy = iy0; iy <= iy1; iy++)
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const k = (iz * g.ny + iy) * g.nx + ix;
+        for (let q = g.start[k]; q < g.start[k + 1]; q++) out.push(g.ids[q]);
+      }
+  return out;
 }
 
 export interface Collision {
@@ -159,7 +216,8 @@ function quickPen(col: Collider, p: Vector3, tol: number): number {
  * A fast "do these two overlap?" for moving a part interactively: up to `max` surface samples of each, tested against
  * the other's mesh by the nearest face's side. Returns the overlap's centre (world) or null.
  */
-export function quickOverlap(A: PlacedInstance, ca: Collider, B: PlacedInstance, cb: Collider, tol = 0.3, max = 240): { point: Vector3; depth: number } | null {
+const cand: number[] = [];
+export function quickOverlap(A: PlacedInstance, ca: Collider, B: PlacedInstance, cb: Collider, tol = 0.3, max = 240, early = false): { point: Vector3; depth: number } | null {
   const ba = worldBox(A, ca), bb = worldBox(B, cb);
   const ov = ba.clone().intersect(bb);
   if (ov.isEmpty() || Math.min(...ov.getSize(new Vector3()).toArray()) <= tol) return null;
@@ -173,25 +231,31 @@ export function quickOverlap(A: PlacedInstance, ca: Collider, B: PlacedInstance,
     const mX = instanceMatrix(X);
     const toY = instanceMatrix(Y).invert().multiply(mX);
     const smp = cx.samples;
-    const total = smp.length / 3;
-    // the samples in the overlap region (cheap), then up to `max` of them spread evenly (the expensive part)
+    // the samples in the overlap region (only the grid cells around it), then up to `max` of them spread evenly (the
+    // expensive part)
     const w = new Vector3(), p = new Vector3();
+    const near = samplesIn(cx, ov.clone().applyMatrix4(mX.clone().invert()), cand);
     const inBox: number[] = [];
-    for (let i = 0; i < total; i++) {
+    for (const i of near) {
       w.set(smp[3 * i], smp[3 * i + 1], smp[3 * i + 2]).applyMatrix4(mX);
       if (ov.containsPoint(w)) inBox.push(i);
     }
     const stride = Math.max(1, inBox.length / max);
+    const yBox = cy.bounds.clone().expandByScalar(-tol);
     for (let k = 0; k < inBox.length; k += stride) {
       const i = inBox[Math.floor(k)];
       p.set(smp[3 * i], smp[3 * i + 1], smp[3 * i + 2]);
       w.copy(p).applyMatrix4(mX);
       p.applyMatrix4(toY);
+      // (outside the other part's box: can't be inside it)
+      if (!yBox.containsPoint(p)) continue;
       const d = quickPen(cy, p, tol);
       if (d > 0) {
         n++;
         deep = Math.max(deep, d);
         sum.add(w);
+        // (only "is there an overlap?" wanted: stop at the first sure sign)
+        if (early && (n >= 2 || deep > 0.6)) return { point: sum.multiplyScalar(1 / n), depth: deep };
       }
     }
   }
@@ -230,7 +294,9 @@ function probe(A: PlacedInstance, ca: Collider, B: PlacedInstance, cb: Collider,
   let depth = 0, n = 0;
   const sum = new Vector3();
   const S = ca.samples;
-  for (let i = 0; i < S.length; i += 3) {
+  // (only samples in the grid cells around the overlap region)
+  for (const id of samplesIn(ca, overlap.clone().expandByScalar(0.01).applyMatrix4(mA.clone().invert()), [])) {
+    const i = 3 * id;
     w.set(S[i], S[i + 1], S[i + 2]).applyMatrix4(mA);
     if (!overlap.containsPoint(w)) continue;
     p.set(S[i], S[i + 1], S[i + 2]).applyMatrix4(toB);

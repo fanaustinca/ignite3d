@@ -7,6 +7,14 @@
 
 ---
 
+## New in v2.2.1
+
+- Bent plates draw as one clean sheet: collision highlights used the flat sheet (a second, offset layer that changed with
+  the view angle), the sheet's far face could show through, and Live Test drew it flat.
+- A zip tie can't pull a plate through other parts any more: the sheet rests on whatever is in its way and bends over it.
+- The screwed end of a plate stays exactly on its screws when a tie bends it (it could slide 0.5 mm onto them).
+- Zip ties are about 6× faster (no more second-long freezes), and bent plates are lighter to draw, check and solve.
+
 ## New in v2.2
 
 - **Polyurethane plates** (toolbar **Plate**, Shift+P, or the top of the parts list): draw a sheet of any shape in a side

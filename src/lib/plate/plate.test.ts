@@ -249,6 +249,28 @@ describe('plates in a robot', () => {
     expect(tied.normal.y).toBeGreaterThan(-0.99);
   });
 
+  it('a zip tie cannot pull the sheet through a part in the way: it bends over it', () => {
+    const { plate, bar: b, post } = scene();
+    const BLOCK: CatalogPart = { sku: 'TEST-BLOCK', name: 'Test block', category: 'Structure', massGrams: 10, priceUsd: 1, snapPoints: [], dimensions: [40, 30, 60], bounds: [[0, -30, -30], [40, 0, 30]] };
+    const cat = { ...catalog, [BLOCK.sku]: BLOCK };
+    const tie = () => tieInstance('tie1', ['plate', holeAt(plateP, 88, 0, 'bottom')], ['post', POST.snapPoints.find((s) => s.normal[1] > 0 && Math.abs(s.position[0]) < 1e-6)!.id], new Vector3());
+    const lowest = () => {
+      const m = plateMesh(plateP, plateShape('plate')!.field).position;
+      let y = Infinity;
+      for (let i = 0; i < m.length; i += 3) if (m[i] > 0 && m[i] < 40) y = Math.min(y, m[i + 1] + 10);
+      return y;
+    };
+    // without the block the sheet drops well below its top (y 0) over x 0 … 40
+    updatePlates([plate, b, post, tie()], cat);
+    expect(lowest()).toBeLessThan(-5);
+    // with it, the sheet rests on it
+    updatePlates([plate, b, post, tie(), I('block', BLOCK.sku)], cat);
+    expect(lowest()).toBeGreaterThan(-0.05);
+    expect(lowest()).toBeLessThan(4);
+    // and the tie is left short of its hole (it can't pull the sheet through)
+    expect(plateShape('plate')!.field.ties[0].gap).toBeGreaterThan(1);
+  });
+
   it('zip ties in different places bend it differently', () => {
     const { plate, bar: b, post } = scene();
     const postTop = POST.snapPoints.find((s) => s.normal[1] > 0 && Math.abs(s.position[0]) < 1e-6)!.id;

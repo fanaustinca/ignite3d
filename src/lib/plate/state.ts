@@ -43,7 +43,9 @@ function plateSnapsWorld(inst: PlacedInstance, part: CatalogPart) {
 function clampFor(c: Ctx, s: WorldSnap, r: WorldSnap, R: PlacedInstance, Rpart: CatalogPart): BendClamp {
   const rest = c.part.snapPoints.find((x) => x.id === s.snap.id)!;
   const sp = v3(rest.position), sn = v3(rest.normal).normalize();
-  const rq = toLocal(c, r.pos), rm = dirLocal(c, r.normal);
+  // (onto R's face along its normal, but not sideways: holes that line up only roughly mustn't drag the sheet over)
+  const onFace = s.pos.clone().addScaledVector(r.normal, r.pos.clone().sub(s.pos).dot(r.normal));
+  const rq = toLocal(c, onFace), rm = dirLocal(c, r.normal);
   // rotation: the plate's face normal onto −(R's hole normal), keeping the sheet's current direction in that plane
   const R1 = new Quaternion().setFromUnitVectors(sn, rm.clone().negate());
   const fr = fieldFrame(c.prev, sp.x, sp.z);
@@ -106,8 +108,18 @@ function gather(c: Ctx, instances: PlacedInstance[], catalog: Record<string, Cat
     if (!op || !box.containsPoint(v3(o.position)) && !instanceWorldBox(o, op).intersectsBox(box)) continue;
     const theirs = worldSnaps(o, op).filter((s) => !s.snap.male);
     if (!theirs.length) continue;
-    for (const s of mine) {
-      for (const r of theirs) {
+    // (a solid part: the hole pair that lines up best — the sheet is pinned so that pair meets exactly, so a pair
+    // that's merely close would shift the whole sheet sideways off its screws)
+    let best: { s: WorldSnap; r: WorldSnap; d: number } | null = null;
+    if (!op.plate)
+      for (const s of mine)
+        for (const r of theirs) {
+          const d = s.pos.distanceToSquared(r.pos);
+          if (d > 1.44 || s.normal.dot(r.normal) > -0.9 || (best && d >= best.d)) continue;
+          best = { s, r, d };
+        }
+    for (const s of best ? [best.s] : op.plate ? mine : []) {
+      for (const r of best ? [best.r] : theirs) {
         if (s.pos.distanceToSquared(r.pos) > 1.44 || s.normal.dot(r.normal) > -0.9) continue;
         if (op.plate) {
           // plate on plate: a screw pulls the two sheets together
@@ -148,6 +160,119 @@ function gather(c: Ctx, instances: PlacedInstance[], catalog: Record<string, Cat
   return { clamps, ties, info, keyParts };
 }
 
+// ---------------------------------------------------------------- other parts in the sheet's way
+
+/** Triangles (xyz per vertex, part frame) of a part as drawn / checked for collisions. Set by the app (Robot Check's
+ * meshes); without it a part is its bounding box. */
+type TriSource = (part: CatalogPart, inst: PlacedInstance) => Float32Array | null;
+let triSource: TriSource | null = null;
+export const setPlateTriangleSource = (f: TriSource | null) => {
+  triSource = f;
+};
+
+function boxTris(b: [Vec3, Vec3]): Float32Array {
+  const [l, h] = b;
+  const c = (i: number) => [i & 1 ? h[0] : l[0], i & 2 ? h[1] : l[1], i & 4 ? h[2] : l[2]];
+  const quads = [
+    [0, 1, 3, 2],
+    [4, 6, 7, 5],
+    [0, 4, 5, 1],
+    [2, 3, 7, 6],
+    [0, 2, 6, 4],
+    [1, 5, 7, 3],
+  ];
+  return Float32Array.from(quads.flatMap(([a, b2, c2, d]) => [a, b2, c2, a, c2, d].flatMap(c)));
+}
+
+/** how far a tie can pull a sheet (mm): parts further than this from it can't be reached */
+const REACH = 120;
+
+/** The parts near a plate that it could bend into: ids (for the solve key) and a height query (BendInput.contact). */
+function obstacles(c: Ctx, instances: PlacedInstance[], catalog: Record<string, CatalogPart>) {
+  const box = instanceWorldBox(c.inst, c.part).expandByScalar(REACH);
+  const near: PlacedInstance[] = [];
+  for (const o of instances) {
+    if (o === c.inst || o.hidden || o.tie || isHardware(o.sku) || isChainSku(o.sku) || isTieSku(o.sku) || isGameElement(o.sku)) continue;
+    const op = catalog[o.sku];
+    if (!op || !instanceWorldBox(o, op).intersectsBox(box)) continue;
+    near.push(o);
+  }
+  const keyParts = near.map((o) => `o:${o.instanceId}:${o.position.join(',')}:${o.quaternion.map((x) => x.toFixed(6)).join(',')}`);
+  let built: ((x: number, z: number, r: number) => [number, number]) | null = null;
+  const t = c.part.plate!.spec.t;
+  const make = () => {
+    // every nearby triangle in the plate's frame, bucketed by its footprint on the sheet (x, z)
+    const reg = c.part.plate!.regions.flatMap((r) => r.outer);
+    const xs = reg.map((p) => p[0]), zs = reg.map((p) => -p[1]);
+    const x0 = Math.min(...xs) - 30, x1 = Math.max(...xs) + 30, z0 = Math.min(...zs) - 30, z1 = Math.max(...zs) + 30;
+    const B = 8;
+    const nbx = Math.max(1, Math.ceil((x1 - x0) / B)), nbz = Math.max(1, Math.ceil((z1 - z0) / B));
+    const buckets: number[][] = Array.from({ length: nbx * nbz }, () => []);
+    const T: number[] = [];
+    const m = new Matrix4(), v = new Vector3();
+    for (const o of near) {
+      const op = catalog[o.sku]!;
+      const tri = triSource?.(op, o) ?? (op.bounds ? boxTris(op.bounds) : null);
+      if (!tri) continue;
+      m.copy(c.inv).multiply(instanceMatrix(o));
+      const e = m.elements;
+      for (let i = 0; i + 8 < tri.length; i += 9) {
+        const q: number[] = [];
+        for (let k = 0; k < 3; k++) {
+          const px = tri[i + 3 * k], py = tri[i + 3 * k + 1], pz = tri[i + 3 * k + 2];
+          q.push(e[0] * px + e[4] * py + e[8] * pz + e[12], e[1] * px + e[5] * py + e[9] * pz + e[13], e[2] * px + e[6] * py + e[10] * pz + e[14]);
+        }
+        const tx0 = Math.min(q[0], q[3], q[6]), tx1 = Math.max(q[0], q[3], q[6]), tz0 = Math.min(q[2], q[5], q[8]), tz1 = Math.max(q[2], q[5], q[8]);
+        if (tx1 < x0 || tx0 > x1 || tz1 < z0 || tz0 > z1) continue;
+        // (seen edge-on from above: no height to give)
+        const area = (q[3] - q[0]) * (q[8] - q[2]) - (q[6] - q[0]) * (q[5] - q[2]);
+        if (Math.abs(area) < 1e-9) continue;
+        const id = T.length / 9;
+        T.push(...q);
+        const bi0 = Math.max(0, Math.floor((tx0 - x0) / B)), bi1 = Math.min(nbx - 1, Math.floor((tx1 - x0) / B));
+        const bj0 = Math.max(0, Math.floor((tz0 - z0) / B)), bj1 = Math.min(nbz - 1, Math.floor((tz1 - z0) / B));
+        for (let bj = bj0; bj <= bj1; bj++) for (let bi = bi0; bi <= bi1; bi++) buckets[bj * nbx + bi].push(id);
+      }
+    }
+    void v;
+    const eps = 0.3;
+    /** heights where the vertical line through (x, z) crosses a part: below the sheet -> lo, above it -> hi */
+    const column = (x: number, z: number, out: [number, number]) => {
+      const bi = Math.floor((x - x0) / B), bj = Math.floor((z - z0) / B);
+      if (bi < 0 || bj < 0 || bi >= nbx || bj >= nbz) return;
+      for (const id of buckets[bj * nbx + bi]) {
+        const k = 9 * id;
+        const ax = T[k], az = T[k + 2], bx = T[k + 3], bz = T[k + 5], cx = T[k + 6], cz = T[k + 8];
+        const d = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
+        const l1 = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / d;
+        const l2 = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / d;
+        const l3 = 1 - l1 - l2;
+        if (l1 < -1e-9 || l2 < -1e-9 || l3 < -1e-9) continue;
+        const y = l1 * T[k + 1] + l2 * T[k + 4] + l3 * T[k + 7];
+        // (crossings inside the sheet's own thickness: something already through it, e.g. at a hole — not in the way)
+        if (y <= eps) out[0] = Math.max(out[0], y);
+        else if (y >= t - eps) out[1] = Math.min(out[1], y);
+      }
+    };
+    return (x: number, z: number, r: number): [number, number] => {
+      const out: [number, number] = [-Infinity, Infinity];
+      // the whole patch of sheet around the node (between nodes the sheet must clear thin walls too)
+      const n = Math.max(1, Math.ceil(r / 3));
+      for (let j = -n; j <= n; j++) for (let i = -n; i <= n; i++) column(x + (i * r) / n, z + (j * r) / n, out);
+      return [out[0] + t / 2, out[1] - t / 2];
+    };
+  };
+  return {
+    keyParts,
+    contact: near.length
+      ? (x: number, z: number, r: number) => {
+          if (!built) built = make();
+          return built(x, z, r);
+        }
+      : undefined,
+  };
+}
+
 const lastInfo = new Map<string, PlateConstraints>();
 /** What holds a plate (for the Inspector). */
 export const plateConstraints = (id: string) => lastInfo.get(id);
@@ -185,16 +310,19 @@ export function updatePlates(instances: PlacedInstance[], catalog: Record<string
       // clamps are found against the sheet's current shape; a new shape can line up other holes: settle (≤3 passes)
       let field = old?.field ?? null;
       let key = '';
+      const obs = obstacles(c, instances, catalog);
       for (let pass = 0; pass < 3; pass++) {
         const g = gather(c, instances, catalog, byId);
-        key = `${inst.sku}|${inst.position.join(',')}|${inst.quaternion.map((x) => x.toFixed(6)).join(',')}|${g.keyParts.sort().join(';')}`;
+        // (parts in the way only matter once something bends it)
+        const bends = g.clamps.length + g.ties.length > 0;
+        key = `${inst.sku}|${inst.position.join(',')}|${inst.quaternion.map((x) => x.toFixed(6)).join(',')}|${g.keyParts.sort().join(';')}${bends ? '|' + obs.keyParts.join(';') : ''}`;
         if (pass === 0 && old && old.key === key) {
           field = old.field;
           lastInfo.set(inst.instanceId, g.info);
           break;
         }
         lastInfo.set(inst.instanceId, g.info);
-        field = solveBend({ regions: plate.regions, t: plate.spec.t, D: plateRigidity(plate.spec), clamps: g.clamps, ties: g.ties, warm: field });
+        field = solveBend({ regions: plate.regions, t: plate.spec.t, D: plateRigidity(plate.spec), clamps: g.clamps, ties: g.ties, warm: field, contact: obs.contact });
         setPlateShape(inst.instanceId, { key, field, snaps: field.flat ? part.snapPoints : bentSnaps(part, field) });
         changed = true;
         c.prev = field;

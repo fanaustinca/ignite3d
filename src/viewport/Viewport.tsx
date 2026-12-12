@@ -298,8 +298,9 @@ function ChainMesh({ id, sku, mats, color, ghost }: { id: string; sku: string; m
 // ------------------------------------------------------------------ polyurethane plates (drawn bent) and zip ties
 
 const plateMats = new Map<string, MeshStandardMaterial>();
-/** smooth-shaded (a bent sheet), slightly glossy like cast polyurethane */
-const plateMat = (color: string) => plateMats.get(color) ?? plateMats.set(color, new MeshStandardMaterial({ color: new Color(color), roughness: 0.55, metalness: 0, side: DoubleSide })).get(color)!;
+/** smooth-shaded (a bent sheet), slightly glossy like cast polyurethane. Front faces only: the sheet is a closed
+ * shell, and drawing its back faces too let the far face show through the near one on a thin sheet seen from afar */
+const plateMat = (color: string) => plateMats.get(color) ?? plateMats.set(color, new MeshStandardMaterial({ color: new Color(color), roughness: 0.55, metalness: 0 })).get(color)!;
 const plateGeos = new Map<string, { v: number; g: BufferGeometry }>();
 /** The plate's mesh on its current bent shape (rebuilt when the shape changes). */
 export function plateGeometry(inst: PlacedInstance, part: CatalogPart) {
@@ -1602,6 +1603,12 @@ const focusMat = new MeshBasicMaterial({ color: '#f59e0b', transparent: true, op
 
 function ClashPart({ inst, mat }: { inst: PlacedInstance; mat: Material }) {
   const visual = useVisual(inst.sku);
+  const part = useCadStore((s) => s.catalog[inst.sku]);
+  useCadStore((s) => s.plateVersion);
+  if (inst.tie) return null;
+  // a polyurethane plate is drawn on its bent shape (its catalog mesh is the flat sheet)
+  if (part?.plate)
+    return <mesh geometry={plateGeometry(inst, part)} position={inst.position} quaternion={q4(inst.quaternion)} material={mat} raycast={() => null} renderOrder={5} />;
   if (!visual) return null;
   return (
     <group position={inst.position} quaternion={q4(inst.quaternion)} raycast={() => null}>

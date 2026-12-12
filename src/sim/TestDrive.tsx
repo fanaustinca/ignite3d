@@ -33,6 +33,7 @@ import {
   LineDashedMaterial,
   Vector3,
   WebGLRenderer,
+  BufferAttribute,
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
@@ -40,6 +41,8 @@ import { Gamepad2, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCadStore } from '../store/useCadStore';
 import { gameElement } from '../lib/gameElements';
 import { ensureMeshes, meshOf, withMeshBounds } from '../services/robotCheck';
+import { plateShape } from '../lib/plate/registry';
+import { plateMesh } from '../lib/plate/mesh';
 import { rigVisual } from '../services/assetLoader';
 import { drawGeometry, liteSettled } from '../services/liteMesh';
 import { instanceMatrix } from '../lib/snap';
@@ -399,6 +402,18 @@ export default function TestDrive() {
           for (const p of b.parts) {
             const v = rigVisual(p.part);
             const m = instanceMatrix(p.inst);
+            // a polyurethane plate: drawn on its bent shape (as its colliders are), not the flat catalog sheet
+            const sh = p.part.plate ? plateShape(p.inst.instanceId) : null;
+            if (p.part.plate && v.meshes.length) {
+              const pm = plateMesh(p.part, sh && !sh.field.flat ? sh.field : null);
+              const geo = new BufferGeometry();
+              geo.setAttribute('position', new BufferAttribute(pm.position, 3));
+              geo.setAttribute('normal', new BufferAttribute(pm.normal, 3));
+              const mat0 = v.meshes[0].material;
+              const mat = Array.isArray(mat0) ? mat0[0] : mat0;
+              (batches.get(mat.uuid) ?? batches.set(mat.uuid, { material: mat, geos: [] }).get(mat.uuid)!).geos.push(geo.applyMatrix4(m));
+              continue;
+            }
             for (const vm of v.meshes) {
               const { material } = vm;
               // surgical tubing: only the holder here; the tubes are drawn bent (below)

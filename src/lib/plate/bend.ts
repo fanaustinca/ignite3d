@@ -66,6 +66,11 @@ export interface BendInput {
   warm?: BendField | null;
   /** max node spacing on the finest grid (default: from the plate size) */
   h?: number;
+  /**
+   * Other parts the sheet can't pass through: for the patch of sheet within `r` of rest point (x, z), the lowest and
+   * highest the mid-surface may sit (plate-frame y; ±Infinity when nothing is there). The sheet rests on them.
+   */
+  contact?: (x: number, z: number, r: number) => [number, number];
 }
 
 /** The solved sheet: mid-surface positions on a regular grid (plate frame). */
@@ -129,6 +134,9 @@ interface System {
   bends: Int32Array;
   bendAlpha: Float64Array;
   pins: { k: number; to: [number, number, number] }[];
+  /** per node: lowest / highest mid-surface y allowed (other parts in the way) */
+  lo: Float64Array | null;
+  hi: Float64Array | null;
 }
 
 function build(regions: PlateRegion[], g: Grid, D: number, t: number): System {
@@ -172,7 +180,7 @@ function build(regions: PlateRegion[], g: Grid, D: number, t: number): System {
         alpha.push(a);
       }
     }
-  return { g, n, p, w, edges: Int32Array.from(edges), rest: Float64Array.from(rest), bends: Int32Array.from(bends), bendAlpha: Float64Array.from(alpha), pins: [] };
+  return { g, n, p, w, edges: Int32Array.from(edges), rest: Float64Array.from(rest), bends: Int32Array.from(bends), bendAlpha: Float64Array.from(alpha), pins: [], lo: null, hi: null };
 }
 
 /** bilinear weights of (x, z) on the grid: 4 node indices + weights (inactive corners dropped, the rest renormalised) */
@@ -261,8 +269,8 @@ class Band {
   }
   /** add v at (i, j) and (j, i) — only the lower band is stored */
   add(i: number, j: number, v: number) {
-    if (j > i) [i, j] = [j, i];
-    this.a[i * (this.bw + 1) + (i - j)] += v;
+    if (j > i) this.a[j * (this.bw + 1) + (j - i)] += v;
+    else this.a[i * (this.bw + 1) + (i - j)] += v;
   }
   get(i: number, j: number) {
     if (j > i) [i, j] = [j, i];
@@ -322,7 +330,18 @@ function solveLevel(sys: System, _input: BendInput, ties: BendTie[], iters: numb
   const anchor = !sys.pins.length;
   const wa = anchor ? Math.max(wbMax, kt, 1e-3) * 1e-4 : 0;
   const anchorPos = Float64Array.from(p);
-  const N = 3 * n, bw = 3 * (2 * g.nx + 2) + 2;
+  // (nodes numbered across the sheet's short side: the matrix band — and the factorisation's cost — is set by it)
+  const N = 3 * n;
+  const across = g.nx > g.nz;
+  const bw = 3 * (2 * (across ? g.nz : g.nx) + 2) + 2;
+  const P = new Int32Array(N);
+  for (let k = 0; k < n; k++) {
+    const o = across ? (k % g.nx) * g.nz + Math.floor(k / g.nx) : k;
+    for (let d = 0; d < 3; d++) P[3 * k + d] = 3 * o + d;
+  }
+  // contact with other parts: a stiff one-sided spring on each node's height (the sheet rests on what's under it)
+  const { lo, hi } = sys;
+  const kc = 100 * Math.max(wbMax, kt, 1e-3);
 
   const tieTerm = (ti: number, q: Float64Array) => {
     const t = ties[ti], { k, b } = tw[ti];
@@ -350,6 +369,13 @@ function solveLevel(sys: System, _input: BendInput, ties: BendTie[], iters: numb
     }
     for (let ti = 0; ti < ties.length; ti++) E += tieTerm(ti, q).E;
     if (anchor) for (let i = 0; i < N; i++) E += (wa / 2) * (q[i] - anchorPos[i]) ** 2;
+    if (lo && hi)
+      for (let k = 0; k < n; k++) {
+        if (fixed[k]) continue;
+        const y = q[3 * k + 1];
+        if (y < lo[k]) E += (kc / 2) * (lo[k] - y) ** 2;
+        else if (y > hi[k]) E += (kc / 2) * (y - hi[k]) ** 2;
+      }
     return E;
   };
 
@@ -359,6 +385,7 @@ function solveLevel(sys: System, _input: BendInput, ties: BendTie[], iters: numb
   for (; it < iters; it++) {
     grad.fill(0);
     const H = new Band(N, bw);
+    const Hadd = (i: number, j: number, v: number) => H.add(P[i], P[j], v);
     // edges
     for (let e = 0; e < rest.length; e++) {
       const a = edges[2 * e], b = edges[2 * e + 1];
@@ -374,10 +401,10 @@ function solveLevel(sys: System, _input: BendInput, ties: BendTie[], iters: numb
       for (let d = 0; d < 3; d++)
         for (let d2 = 0; d2 <= d; d2++) {
           const h = ks * u[d] * u[d2] + (d === d2 ? s : 0) - s * u[d] * u[d2];
-          H.add(3 * a + d, 3 * a + d2, h);
-          H.add(3 * b + d, 3 * b + d2, h);
-          H.add(3 * a + d, 3 * b + d2, -h);
-          if (d !== d2) H.add(3 * a + d2, 3 * b + d, -h);
+          Hadd(3 * a + d, 3 * a + d2, h);
+          Hadd(3 * b + d, 3 * b + d2, h);
+          Hadd(3 * a + d, 3 * b + d2, -h);
+          if (d !== d2) Hadd(3 * a + d2, 3 * b + d, -h);
         }
     }
     // bends (quadratic: constant Hessian)
@@ -386,7 +413,7 @@ function solveLevel(sys: System, _input: BendInput, ties: BendTie[], iters: numb
       for (let d = 0; d < 3; d++) {
         const C = p[3 * id[0] + d] + p[3 * id[2] + d] - 2 * p[3 * id[1] + d];
         for (let r = 0; r < 3; r++) grad[3 * id[r] + d] += wb * c[r] * C;
-        for (let r = 0; r < 3; r++) for (let r2 = 0; r2 <= r; r2++) H.add(3 * id[r] + d, 3 * id[r2] + d, wb * c[r] * c[r2] * (r === r2 ? 1 : 1));
+        for (let r = 0; r < 3; r++) for (let r2 = 0; r2 <= r; r2++) Hadd(3 * id[r] + d, 3 * id[r2] + d, wb * c[r] * c[r2] * (r === r2 ? 1 : 1));
       }
     }
     // ties
@@ -404,29 +431,42 @@ function solveLevel(sys: System, _input: BendInput, ties: BendTie[], iters: numb
               const i = 3 * k[r] + d, j = 3 * k[r2] + d2;
               if (j > i) continue; // lower triangle once
               const h = b[r] * b[r2] * (kk * T.u[d] * T.u[d2] + (d === d2 ? s : 0) - s * T.u[d] * T.u[d2]);
-              H.add(i, j, h);
+              Hadd(i, j, h);
             }
     }
     if (anchor) for (let i = 0; i < N; i++) grad[i] += wa * (p[i] - anchorPos[i]);
+    if (lo && hi)
+      for (let k = 0; k < n; k++) {
+        if (fixed[k]) continue;
+        const y = p[3 * k + 1];
+        const d = y < lo[k] ? y - lo[k] : y > hi[k] ? y - hi[k] : 0;
+        if (!d) continue;
+        grad[3 * k + 1] += kc * d;
+        Hadd(3 * k + 1, 3 * k + 1, kc);
+      }
     // fixed DOFs: identity rows, zero gradient
     let gmax = 0;
     const scaleDiag = ks * 1e-9 + 1e-9; // tiny regularisation
     for (let k = 0; k < n; k++)
       for (let d = 0; d < 3; d++) {
         const i = 3 * k + d;
+        const pi = P[i];
         if (fixed[k]) {
           grad[i] = 0;
-          for (let j = Math.max(0, i - bw); j <= Math.min(N - 1, i + bw); j++) if (j !== i) H.a[Math.max(i, j) * (bw + 1) + Math.abs(i - j)] = 0;
-          H.a[i * (bw + 1)] = 1;
+          for (let j = Math.max(0, pi - bw); j <= Math.min(N - 1, pi + bw); j++) if (j !== pi) H.a[Math.max(pi, j) * (bw + 1) + Math.abs(pi - j)] = 0;
+          H.a[pi * (bw + 1)] = 1;
         } else {
-          H.a[i * (bw + 1)] += scaleDiag + wa;
+          H.a[pi * (bw + 1)] += scaleDiag + wa;
           gmax = Math.max(gmax, Math.abs(grad[i]));
         }
       }
     if (gmax < tol) break;
     H.factor();
-    const step = Float64Array.from(grad, (x) => -x);
-    H.solve(step);
+    const rhs = new Float64Array(N);
+    for (let i = 0; i < N; i++) rhs[P[i]] = -grad[i];
+    H.solve(rhs);
+    const step = new Float64Array(N);
+    for (let i = 0; i < N; i++) step[i] = rhs[P[i]];
     // backtracking line search
     let alpha = 1;
     const trial = new Float64Array(N);
@@ -443,6 +483,13 @@ function solveLevel(sys: System, _input: BendInput, ties: BendTie[], iters: numb
     E0 = E1;
     if (dE < 1e-9 * Math.max(1, Math.abs(E0)) && alpha === 1) break;
   }
+  // what's left of a contact spring's give (a fraction of a mm): the sheet sits on the part, not in it
+  if (lo && hi)
+    for (let k = 0; k < n; k++) {
+      if (fixed[k]) continue;
+      if (p[3 * k + 1] < lo[k]) p[3 * k + 1] = lo[k];
+      else if (p[3 * k + 1] > hi[k]) p[3 * k + 1] = hi[k];
+    }
   const tieF = Float64Array.from(ties, (_t, ti) => -tieTerm(ti, p).f);
   return { it, tieLam: tieF };
 }
@@ -548,6 +595,18 @@ export function solveBend(input: BendInput): BendField {
           sys.pins.push({ k, to });
           break;
         }
+      }
+    }
+    if (input.contact) {
+      sys.lo = new Float64Array(sys.n).fill(-Infinity);
+      sys.hi = new Float64Array(sys.n).fill(Infinity);
+      for (let k = 0; k < sys.n; k++) {
+        if (!g.active[k]) continue;
+        const [a, b] = input.contact(rest[3 * k], rest[3 * k + 2], h);
+        // (squeezed between two parts: stay where it is)
+        if (a > b) continue;
+        sys.lo[k] = a;
+        sys.hi[k] = b;
       }
     }
     const fine = li === levels.length - 1;

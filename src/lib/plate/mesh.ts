@@ -1,10 +1,13 @@
-// Triangle mesh of a (bent) polyurethane plate: the flat outline + holes triangulated, split into small triangles so
-// the sheet can curve, then every vertex carried onto the bent mid-surface (top and bottom faces offset along its
-// normal). Used to draw it, pick it, check collisions and export it.
+// Triangle mesh of a (bent) polyurethane plate. The flat outline + holes are cut into small grid cells and each cell
+// triangulated on its own (so no triangle spans more than a cell, and none needs splitting to follow the curve), then
+// every vertex is carried onto the bent mid-surface (top and bottom faces offset along its normal). The flat layout is
+// worked out once per plate design and cached: bending again only moves vertices. Used to draw it, pick it, check
+// collisions and export it.
 import { ShapeUtils, Vector2 } from 'three';
+import polygonClipping, { type Polygon, type Ring } from 'polygon-clipping';
 import type { CatalogPart, Pt2 } from '../../types/cad';
 import { holePts, outlinePts, signedArea } from '../../geometry/recipe';
-import { fieldFrame, type BendField } from './bend';
+import { defaultSpacing, fieldFrame, type BendField } from './bend';
 
 export interface PlateMeshData {
   /** xyz per vertex, 3 vertices per triangle (plate frame) */
@@ -15,27 +18,128 @@ export interface PlateMeshData {
 const ccw = (pts: Pt2[]) => (signedArea(pts) < 0 ? [...pts].reverse() : pts);
 const cw = (pts: Pt2[]) => (signedArea(pts) > 0 ? [...pts].reverse() : pts);
 
-/** Split 2D triangles until no edge is longer than `L`. */
-function subdivide(tris: Pt2[][], L: number): Pt2[][] {
-  const out: Pt2[][] = [];
-  const L2 = L * L;
-  const stack = [...tris];
-  while (stack.length) {
-    const t = stack.pop()!;
-    const d = [0, 1, 2].map((i) => {
-      const a = t[i], b = t[(i + 1) % 3];
-      return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
-    });
-    const k = d.indexOf(Math.max(...d));
-    if (d[k] <= L2 || out.length + stack.length > 60000) {
-      out.push(t);
-      continue;
-    }
-    const a = t[k], b = t[(k + 1) % 3], c = t[(k + 2) % 3];
-    const m: Pt2 = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-    stack.push([a, m, c], [m, b, c]);
+/** The flat layout: unique outline points (u, v), face triangles (CCW, indices) and wall segments (index pairs, outward). */
+interface Topo {
+  uv: Float64Array;
+  faces: Uint32Array;
+  walls: Uint32Array;
+}
+
+const topoCache = new WeakMap<CatalogPart, Topo>();
+
+/** cell size: about ¾ of the bend grid spacing (the curve is smooth on that scale), 2.5–10 mm */
+export const cellSize = (part: CatalogPart) => Math.max(2.5, Math.min(0.75 * (part.plate ? defaultSpacing(part.plate.regions) : 1e9), 10));
+
+const bbox = (pts: Pt2[]) => {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of pts) {
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    if (y > y1) y1 = y;
   }
-  return out;
+  return [x0, y0, x1, y1] as const;
+};
+const open = (r: Pt2[]) => (r.length > 1 && r[0][0] === r[r.length - 1][0] && r[0][1] === r[r.length - 1][1] ? r.slice(0, -1) : r);
+
+export function plateTopo(part: CatalogPart): Topo {
+  const hit = topoCache.get(part);
+  if (hit) return hit;
+  const L = cellSize(part);
+  const uv: number[] = [];
+  const ids = new Map<string, number>();
+  const vid = (u: number, v: number) => {
+    const k = `${Math.round(u * 1e4)},${Math.round(v * 1e4)}`;
+    let i = ids.get(k);
+    if (i === undefined) {
+      i = uv.length / 2;
+      ids.set(k, i);
+      uv.push(u, v);
+    }
+    return i;
+  };
+  const faces: number[] = [];
+  const walls: number[] = [];
+  for (const e of part.procedural?.solids ?? []) {
+    const outer = ccw(outlinePts(e.outline));
+    const holes = (e.holes ?? []).map((h) => cw(holePts(h)));
+    const hb = holes.map(bbox);
+    const [ox0, oy0, ox1, oy1] = bbox(outer);
+    const nx = Math.max(1, Math.ceil((ox1 - ox0) / L)), ny = Math.max(1, Math.ceil((oy1 - oy0) / L));
+    const cx = (ox1 - ox0) / nx, cy = (oy1 - oy0) / ny;
+    const outerRing = outer.map((p) => [p[0], p[1]] as [number, number]);
+    // a cell entirely inside the outline and away from every hole is just two triangles
+    const insideOuter = (x: number, y: number) => {
+      let inside = false;
+      for (let i = 0, j = outer.length - 1; i < outer.length; j = i++) {
+        const [xi, yi] = outer[i], [xj, yj] = outer[j];
+        if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+      }
+      return inside;
+    };
+    const crossesOuter = (x0: number, y0: number, x1: number, y1: number) => {
+      for (let i = 0, j = outer.length - 1; i < outer.length; j = i++) {
+        const a = outer[j], b = outer[i];
+        if (Math.max(a[0], b[0]) >= x0 && Math.min(a[0], b[0]) <= x1 && Math.max(a[1], b[1]) >= y0 && Math.min(a[1], b[1]) <= y1) return true;
+      }
+      return false;
+    };
+    for (let j = 0; j < ny; j++)
+      for (let i = 0; i < nx; i++) {
+        const x0 = ox0 + i * cx, y0 = oy0 + j * cy, x1 = i === nx - 1 ? ox1 : x0 + cx, y1 = j === ny - 1 ? oy1 : y0 + cy;
+        const near = hb.flatMap((b, k) => (b[2] > x0 && b[0] < x1 && b[3] > y0 && b[1] < y1 ? [k] : []));
+        const edge = crossesOuter(x0, y0, x1, y1);
+        if (!near.length && !edge) {
+          if (!insideOuter((x0 + x1) / 2, (y0 + y1) / 2)) continue;
+          const a = vid(x0, y0), b = vid(x1, y0), c = vid(x1, y1), d = vid(x0, y1);
+          faces.push(a, b, c, a, c, d);
+          continue;
+        }
+        const cell: Polygon = [
+          [
+            [x0, y0],
+            [x1, y0],
+            [x1, y1],
+            [x0, y1],
+          ],
+        ];
+        // the sheet in this cell: the outline (whole — only its edges near the cell matter) minus the holes near it
+        let pieces = edge ? polygonClipping.intersection(cell, [outerRing]) : [cell];
+        if (near.length) pieces = polygonClipping.difference(pieces, ...near.map((k) => [holes[k].map((p) => [p[0], p[1]] as [number, number])] as Polygon));
+        for (const poly of pieces) {
+          const contour = ccw(open(poly[0] as Pt2[]));
+          const inner = poly.slice(1).map((r: Ring) => cw(open(r as Pt2[])));
+          if (contour.length < 3) continue;
+          const all = [...contour, ...inner.flat()];
+          const idx = all.map((p) => vid(p[0], p[1]));
+          for (const t of ShapeUtils.triangulateShape(
+            contour.map((p) => new Vector2(p[0], p[1])),
+            inner.map((h) => h.map((p) => new Vector2(p[0], p[1]))),
+          )) {
+            const [p, q, r] = t.map((k) => all[k]);
+            const area = (q[0] - p[0]) * (r[1] - p[1]) - (r[0] - p[0]) * (q[1] - p[1]);
+            if (Math.abs(area) < 1e-10) continue;
+            if (area < 0) faces.push(idx[t[0]], idx[t[2]], idx[t[1]]);
+            else faces.push(idx[t[0]], idx[t[1]], idx[t[2]]);
+          }
+        }
+      }
+    // walls (outline CCW, holes CW: the material is on the left, so edge × up points out of it), split along their length
+    for (const ring of [outer, ...holes])
+      for (let i = 0; i < ring.length; i++) {
+        const p = ring[i], q = ring[(i + 1) % ring.length];
+        const n = Math.max(1, Math.ceil(Math.hypot(q[0] - p[0], q[1] - p[1]) / L));
+        let prev = vid(p[0], p[1]);
+        for (let s = 1; s <= n; s++) {
+          const cur = s === n ? vid(q[0], q[1]) : vid(p[0] + ((q[0] - p[0]) * s) / n, p[1] + ((q[1] - p[1]) * s) / n);
+          walls.push(prev, cur);
+          prev = cur;
+        }
+      }
+  }
+  const topo = { uv: Float64Array.from(uv), faces: Uint32Array.from(faces), walls: Uint32Array.from(walls) };
+  topoCache.set(part, topo);
+  return topo;
 }
 
 /**
@@ -43,89 +147,61 @@ function subdivide(tris: Pt2[][], L: number): Pt2[][] {
  * with thickness along +Y.
  */
 export function plateMesh(part: CatalogPart, field: BendField | null): PlateMeshData {
-  const pos: number[] = [];
-  const nor: number[] = [];
   const t = part.plate?.spec.t ?? 3;
-  const L = field ? Math.max(2.5, Math.min(field.h * 0.75, 10)) : 1e9;
-  const frameCache = new Map<string, ReturnType<typeof fieldFrame>>();
-  const frame = (x: number, z: number) => {
-    const k = `${x.toFixed(3)},${z.toFixed(3)}`;
-    let f = frameCache.get(k);
-    if (!f) {
-      f = field ? fieldFrame(field, x, z) : { p: [x, t / 2, z] as [number, number, number], tx: [1, 0, 0] as [number, number, number], tz: [0, 0, 1] as [number, number, number], n: [0, 1, 0] as [number, number, number] };
-      frameCache.set(k, f);
-    }
-    return f;
-  };
-  /** point at outline (u, v), height y (0 … t) */
-  const at = (u: number, v: number, y: number) => {
-    const f = frame(u, -v);
-    const o = y - t / 2;
-    return [f.p[0] + f.n[0] * o, f.p[1] + f.n[1] * o, f.p[2] + f.n[2] * o, f.n] as const;
-  };
-  const vert = (u: number, v: number, y: number, n: readonly number[] | null) => {
-    const q = at(u, v, y);
-    pos.push(q[0], q[1], q[2]);
-    const nn = n ?? q[3].map((x) => (y > t / 2 ? x : -x));
-    nor.push(nn[0], nn[1], nn[2]);
-  };
-  for (const e of part.procedural?.solids ?? []) {
-    const outer = ccw(outlinePts(e.outline));
-    const holes = (e.holes ?? []).map((h) => cw(holePts(h)));
-    const all: Pt2[] = [...outer, ...holes.flat()];
-    const tri = ShapeUtils.triangulateShape(
-      outer.map((p) => new Vector2(p[0], p[1])),
-      holes.map((h) => h.map((p) => new Vector2(p[0], p[1]))),
-    ).map((ix) => {
-      const tt = ix.map((i) => all[i]);
-      const area = (tt[1][0] - tt[0][0]) * (tt[2][1] - tt[0][1]) - (tt[2][0] - tt[0][0]) * (tt[1][1] - tt[0][1]);
-      return area < 0 ? [tt[0], tt[2], tt[1]] : tt;
-    });
-    for (const [a, b, c] of field ? subdivide(tri, L) : tri) {
-      // top (+n)
-      vert(a[0], a[1], t, null);
-      vert(b[0], b[1], t, null);
-      vert(c[0], c[1], t, null);
-      // bottom
-      vert(a[0], a[1], 0, null);
-      vert(c[0], c[1], 0, null);
-      vert(b[0], b[1], 0, null);
-    }
-    // walls (outline and holes), split along their length
-    const ring = (pts: Pt2[], hole: boolean) => {
-      for (let i = 0; i < pts.length; i++) {
-        const p = pts[i], q = pts[(i + 1) % pts.length];
-        const len = Math.hypot(q[0] - p[0], q[1] - p[1]);
-        const n = field ? Math.max(1, Math.ceil(len / L)) : 1;
-        for (let s = 0; s < n; s++) {
-          const u0 = p[0] + ((q[0] - p[0]) * s) / n, v0 = p[1] + ((q[1] - p[1]) * s) / n;
-          const u1 = p[0] + ((q[0] - p[0]) * (s + 1)) / n, v1 = p[1] + ((q[1] - p[1]) * (s + 1)) / n;
-          const b0 = at(u0, v0, 0), b1 = at(u1, v1, 0), t0 = at(u0, v0, t), t1 = at(u1, v1, t);
-          // outward normal: (edge × sheet normal), flipped for holes
-          const ex = b1[0] - b0[0], ey = b1[1] - b0[1], ez = b1[2] - b0[2];
-          const sn = b0[3];
-          let nx = ey * sn[2] - ez * sn[1], ny = ez * sn[0] - ex * sn[2], nz = ex * sn[1] - ey * sn[0];
-          const nl = Math.hypot(nx, ny, nz) || 1;
-          nx /= nl;
-          ny /= nl;
-          nz /= nl;
-          void hole;
-          const N = [nx, ny, nz];
-          const push = (v: readonly [number, number, number, unknown]) => {
-            pos.push(v[0], v[1], v[2]);
-            nor.push(N[0], N[1], N[2]);
-          };
-          push(b0);
-          push(b1);
-          push(t1);
-          push(b0);
-          push(t1);
-          push(t0);
-        }
+  const { uv, faces, walls } = plateTopo(part);
+  const nv = uv.length / 2;
+  // every vertex's top and bottom point, and the sheet normal there
+  const top = new Float32Array(nv * 3), bot = new Float32Array(nv * 3), nrm = new Float32Array(nv * 3);
+  for (let i = 0; i < nv; i++) {
+    const u = uv[2 * i], v = uv[2 * i + 1];
+    if (field) {
+      const f = fieldFrame(field, u, -v);
+      for (let d = 0; d < 3; d++) {
+        top[3 * i + d] = f.p[d] + (f.n[d] * t) / 2;
+        bot[3 * i + d] = f.p[d] - (f.n[d] * t) / 2;
+        nrm[3 * i + d] = f.n[d];
       }
-    };
-    ring(outer, false);
-    holes.forEach((h) => ring(h, true));
+    } else {
+      top.set([u, t, -v], 3 * i);
+      bot.set([u, 0, -v], 3 * i);
+      nrm.set([0, 1, 0], 3 * i);
+    }
   }
-  return { position: Float32Array.from(pos), normal: Float32Array.from(nor) };
+  const nt = (faces.length / 3) * 2 + (walls.length / 2) * 2;
+  const pos = new Float32Array(nt * 9), nor = new Float32Array(nt * 9);
+  let o = 0;
+  const put = (src: Float32Array, i: number, nx: number, ny: number, nz: number) => {
+    pos[o] = src[3 * i];
+    pos[o + 1] = src[3 * i + 1];
+    pos[o + 2] = src[3 * i + 2];
+    nor[o] = nx;
+    nor[o + 1] = ny;
+    nor[o + 2] = nz;
+    o += 3;
+  };
+  for (let f = 0; f < faces.length; f += 3) {
+    const a = faces[f], b = faces[f + 1], c = faces[f + 2];
+    // top (+n): outline CCW in (u, v) is CCW seen from +Y after v -> −z
+    for (const k of [a, b, c]) put(top, k, nrm[3 * k], nrm[3 * k + 1], nrm[3 * k + 2]);
+    // bottom (−n)
+    for (const k of [a, c, b]) put(bot, k, -nrm[3 * k], -nrm[3 * k + 1], -nrm[3 * k + 2]);
+  }
+  for (let w = 0; w < walls.length; w += 2) {
+    const a = walls[w], b = walls[w + 1];
+    // outward normal: edge × sheet normal
+    const ex = bot[3 * b] - bot[3 * a], ey = bot[3 * b + 1] - bot[3 * a + 1], ez = bot[3 * b + 2] - bot[3 * a + 2];
+    const sx = nrm[3 * a], sy = nrm[3 * a + 1], sz = nrm[3 * a + 2];
+    let nx = ey * sz - ez * sy, ny = ez * sx - ex * sz, nz = ex * sy - ey * sx;
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    nx /= nl;
+    ny /= nl;
+    nz /= nl;
+    put(bot, a, nx, ny, nz);
+    put(bot, b, nx, ny, nz);
+    put(top, b, nx, ny, nz);
+    put(bot, a, nx, ny, nz);
+    put(top, b, nx, ny, nz);
+    put(top, a, nx, ny, nz);
+  }
+  return { position: pos, normal: nor };
 }

@@ -14,6 +14,7 @@ import { plateMesh } from '../lib/plate/mesh';
 import type { BendField } from '../lib/plate/bend';
 import { buildCollider, checkPair, quickOverlap } from '../lib/analysis/collide';
 import { setTieColliderFactory } from '../lib/ziptie';
+import { setPlateTriangleSource } from '../lib/plate/state';
 import { isChainSku } from '../lib/chain';
 
 export interface CheckState {
@@ -281,6 +282,9 @@ export function startRobotCheck() {
 }
 
 // Ziptie tool: "would this move make parts collide that don't already?" (on the meshes loaded now)
+// a bending plate rests on the parts around it (their collision meshes)
+setPlateTriangleSource((part, inst) => meshOf(part, inst).triangles);
+
 setTieColliderFactory((instances, catalog) => {
   const solid = (i: PlacedInstance) => !i.hidden && !i.tie && !isChainSku(i.sku) && catalog[i.sku] && !/^28(00|02|10|11|12)-/.test(i.sku);
   const list = instances.filter(solid);
@@ -290,14 +294,21 @@ setTieColliderFactory((instances, catalog) => {
     if (!c) cols.set(i.instanceId, (c = buildCollider(meshOf(catalog[i.sku], i).triangles)));
     return c;
   };
-  const hits = (moved: Map<string, PlacedInstance>) => {
+  /** overlaps of the moved parts with the rest; `stop`: return at the first new one (a pose being tried) */
+  const hits = (moved: Map<string, PlacedInstance>, stop?: Map<string, { point: Vector3; depth: number }>) => {
     const out = new Map<string, { point: Vector3; depth: number }>();
     for (const [id, a] of moved)
       for (const b of list) {
         if (moved.has(b.instanceId)) continue;
-        // (the quick test: settling a tie checks hundreds of positions)
-        const c = quickOverlap(a, col(a), b, col(b));
-        if (c) out.set(`${id}|${b.instanceId}`, c);
+        const k = `${id}|${b.instanceId}`;
+        // (the quick test: settling a tie checks hundreds of positions. A pair that didn't touch at the start: any
+        // overlap is new, so the first sure sign will do)
+        const fresh = !!stop && !stop.has(k);
+        const c = quickOverlap(a, col(a), b, col(b), 0.3, stop ? 120 : 240, fresh);
+        if (c) {
+          out.set(k, c);
+          if (fresh) return out;
+        }
       }
     return out;
   };
@@ -327,7 +338,7 @@ setTieColliderFactory((instances, catalog) => {
     if (!ids.length) return false;
     // (collisions it already had where it started don't count — only new ones)
     before ??= hits(new Map(ids.map((id) => [id, list.find((i) => i.instanceId === id)!])));
-    const now = hits(new Map(ids.map((id) => [id, { ...list.find((i) => i.instanceId === id)!, ...moves[id] }])));
+    const now = hits(new Map(ids.map((id) => [id, { ...list.find((i) => i.instanceId === id)!, ...moves[id] }])), before);
     // (where it hits: the part can swing about that contact)
     // (an overlap it started with only counts if it gets deeper)
     for (const [k, p] of now) if (!before.has(k) || p.depth > before.get(k)!.depth + 0.3) return { point: p.point };

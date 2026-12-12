@@ -1601,6 +1601,9 @@ await test('Polyurethane plate: draw it in the sketch window, place it, screw a 
   await st(() => window.__ignite.check.run());
   await page.waitForFunction(() => !window.__ignite.check.state().running, { timeout: 30000 });
   const col = await st(() => window.__ignite.check.state().collisions);
+  // (nor does anything else touching the bent sheet: its screw stays on its hole's axis when it bends)
+  const onPlate = col.filter((c) => c.a === plateId || c.b === plateId);
+  assert(!onPlate.length, `bent plate collides: ${JSON.stringify(onPlate.map((c) => [c.skuA.slice(0, 12), c.skuB.slice(0, 12), c.depth.toFixed(2)]))}`);
   const bad = col.filter((c) => (c.a === 'ch1' || c.b === 'ch1') && (c.a.length > 30 || c.b.length > 30 || c.skuA.startsWith('PU-') || c.skuB.startsWith('PU-')));
   if (bad.length) {
     const diag = await st((id) => {
@@ -1612,6 +1615,26 @@ await test('Polyurethane plate: draw it in the sketch window, place it, screw a 
     writeFileSync(join(SHOTS, 'plate-scene.json'), JSON.stringify(await st(() => window.__ignite.store.getState().instances)));
     throw new Error(`plate/channel collide: ${JSON.stringify(bad[0])} ${JSON.stringify(diag)}`);
   }
+  // a part in the way: the sheet can't be pulled through it — it bends over it (and still nothing collides)
+  const h64 = (await pick(plateId, (s) => s.normal[1] < -0.3 && s.type === 'm4_hole' && Math.abs(s.pos[2]) < 0.5)).sort((a, b) => Math.abs(a.pos[0] - 64) - Math.abs(b.pos[0] - 64))[0].id;
+  const y59 = (await st((a) => window.__ignite.plates.snap(a.p, a.h), { p: plateId, h: h64 })).pos[1];
+  const blk = await st(() => {
+    const s = window.__ignite.store.getState();
+    const p = s.catalog['1116-0040-0056'];
+    const b = p.bounds ?? [p.dimensions.map((d) => -d / 2), p.dimensions.map((d) => d / 2)];
+    // flat, its top face at y 50, centred under x 64 (where the sheet now hangs below 50)
+    s.addInstance({ instanceId: 'blk', sku: p.sku, position: [64 - (b[0][0] + b[1][0]) / 2, 50 - b[1][1], -(b[0][2] + b[1][2]) / 2], quaternion: [0, 0, 0, 1] });
+    return b;
+  });
+  await sleep(300);
+  const y59b = (await st((a) => window.__ignite.plates.snap(a.p, a.h), { p: plateId, h: h64 })).pos[1];
+  assert(y59 < 49 && y59b > 49.9, `the sheet rests on the part in its way: ${y59.toFixed(1)} -> ${y59b.toFixed(1)} (part ${JSON.stringify(blk)})`);
+  await st(() => window.__ignite.check.run());
+  await page.waitForFunction(() => !window.__ignite.check.state().running, { timeout: 30000 });
+  const colB = (await st(() => window.__ignite.check.state().collisions)).filter((c) => c.a === plateId || c.b === plateId);
+  assert(!colB.length, `sheet bent over a part collides: ${JSON.stringify(colB.map((c) => [c.skuA.slice(0, 12), c.skuB.slice(0, 12), c.depth.toFixed(2)]))}`);
+  await st(() => window.__ignite.store.getState().setInstances(window.__ignite.store.getState().instances.filter((i) => i.instanceId !== 'blk')));
+  await sleep(200);
   // inspector: bendier -> it bends further; edit sketch reopens the window with this plate
   await st((id) => window.__ignite.store.getState().select([id]), plateId);
   await page.waitForSelector('[data-testid="plate-info"]');
@@ -1669,11 +1692,15 @@ await test('Ziptie tool: a loose channel tied in two places sits slanted (no col
   const col1 = (await st(() => window.__ignite.check.state().collisions)).filter((c) => c.a === 'loose' || c.b === 'loose');
   assert(!col1.length, `after the first tie: ${JSON.stringify(col1.map((c) => [c.a, c.b, c.depth.toFixed(2)]))}`);
   await sleep(200);
-  await st((a) => {
+  const ms2 = await st((a) => {
     const s = window.__ignite.store.getState();
     s.ziptieClick('loose', a.lB);
+    const t0 = performance.now();
     window.__ignite.store.getState().ziptieClick('high', a.tB);
+    return performance.now() - t0;
   }, { lB: lB.id, tB: tB.id });
+  // (each tie settles without a noticeable hitch)
+  assert(ms1 < 1500 && ms2 < 1500, `ties took ${ms1.toFixed(0)} / ${ms2.toFixed(0)} ms`);
   await sleep(300);
   const r = await st(() => {
     const s = window.__ignite.store.getState();
