@@ -6,16 +6,18 @@ import type { CatalogPart, PlacedInstance, SnapPoint } from '../types/cad';
 import { anyPerp, compatible, instanceMatrix, mateTransform, toQuat, toVec3, v3, worldSnaps, type WorldSnap } from './snap';
 import { chainInstance, checkChain, sprocketOf, TREAD_KINDS, treadOut } from './chain';
 import { planJointFasteners, uid } from '../store/useCadStore';
+import { buildStarterBot } from './starterBot';
 
 type Cat = Record<string, CatalogPart>;
 const pick = (cat: Cat, ...skus: string[]) => skus.find((s) => cat[s]) ?? skus[0];
 
-export type ExampleKind = 'tank' | 'mecanum' | 'xdrive' | 'tread';
+export type ExampleKind = 'tank' | 'mecanum' | 'xdrive' | 'tread' | 'starterbot';
 export const EXAMPLE_KINDS: { kind: ExampleKind; name: string; blurb: string }[] = [
   { kind: 'mecanum', name: 'Mecanum', blurb: '4 × 104 mm GripForce mecanum (40A rollers) — drives, strafes, turns' },
   { kind: 'tank', name: 'Tank', blurb: '4 × 96 mm Rhino traction wheels — pushes hard, can’t strafe' },
   { kind: 'xdrive', name: 'X-drive', blurb: '4 × 96 mm omni wheels on 45° corner channels — fast, strafes' },
   { kind: 'tread', name: 'Tank treads', blurb: '24 mm pitch track sprockets + 48 mm Badlands tracks' },
+  { kind: 'starterbot', name: 'StarterBot (mecanum)', blurb: 'goBILDA’s 2026-27 FTC StarterBot on mecanum: miter-gear drive, 7-Gecko intake, servo funnel wheels' },
 ];
 
 export function exampleSkus(cat: Cat) {
@@ -190,6 +192,7 @@ export function mountWheel(cat: Cat, S: ReturnType<typeof exampleSkus>, spot: Mo
  * - tread: 12T track sprockets on the motors, a 48 mm Badlands track round each side (drawn with the Tread tool)
  */
 export function buildExampleRobot(cat: Cat, kind: ExampleKind = 'tank'): PlacedInstance[] {
+  if (kind === 'starterbot') return buildStarterBot(cat);
   const S = exampleSkus(cat);
   const RAIL = kind === 'xdrive' ? S.RAIL_X : S.RAIL;
   const CROSS = kind === 'xdrive' ? S.RAIL_X : S.CROSS;

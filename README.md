@@ -7,6 +7,15 @@
 
 ---
 
+## New in v2.3
+
+- **goBILDA StarterBot (mecanum)** example: goBILDA's 2026-27 FTC StarterBot built on mecanum wheels, laid out from
+  goBILDA's assembly guide — 15-hole rails with miter-gear drive to hub-shafts (back motors standing, front motors inside
+  the rails), the 16-roller bumper bar, the 7-Gecko intake on a 50.9:1 motor (100T -> 20T), and a servo-spun 72 mm Gecko
+  funnel wheel at each front corner. Load it from Help, the empty-robot panel, Tools search or the Assemblies library;
+  Live Test drives it as a mecanum robot (through its miter gears) and runs the intake and both funnel servos.
+- The battery mount's weight and price now include the battery drawn in it.
+
 ## New in v2.2.1
 
 - Bent plates draw as one clean sheet: collision highlights used the flat sheet (a second, offset layer that changed with

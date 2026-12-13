@@ -937,7 +937,16 @@ const REAL = gobildaIndex as CatalogPart[];
 const procBySku = new Map(PROCEDURAL_CATALOG.map((p) => [p.sku, p]));
 export const USING_REAL_CATALOG = REAL.length > 0;
 export const BUILTIN_CATALOG: CatalogPart[] = [
-  ...(USING_REAL_CATALOG ? REAL.map((p) => ({ ...p, snapPoints: [], procedural: undefined, tags: procBySku.get(p.sku)?.tags })) : PROCEDURAL_CATALOG),
+  ...(USING_REAL_CATALOG
+    ? REAL.map((p) => ({
+        ...p,
+        snapPoints: [],
+        procedural: undefined,
+        tags: procBySku.get(p.sku)?.tags,
+        // the battery mount is drawn with its battery in it: count the battery's mass and price too
+        ...(p.sku === BATTERY_MOUNT_PART.sku ? { name: BATTERY_MOUNT_PART.name, massGrams: BATTERY_MOUNT_PART.massGrams, priceUsd: BATTERY_MOUNT_PART.priceUsd } : {}),
+      }))
+    : PROCEDURAL_CATALOG),
   // chains are drawn between two sprockets with the Chain tool (no mesh of their own)
   ...CHAIN_PARTS.filter((c) => !REAL.some((p) => p.sku === c.sku)),
   // goBILDA battery mount, drawn with its 12V NiMH battery in it (real mesh)

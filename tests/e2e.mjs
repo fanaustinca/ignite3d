@@ -1369,6 +1369,42 @@ await test('example drivetrains: mecanum (104 mm), X-drive, tank treads — no c
   await shot('26c-relative-move');
 });
 
+await test('goBILDA StarterBot (mecanum) example: no collisions; Live Test drives it through its miter gears, finds the intake and both funnel servos', async () => {
+  await st(() => window.__ignite.store.getState().set({ modal: null }));
+  await st(() => window.__ignite.loadExample('starterbot'));
+  await sleep(300);
+  const r = await st(async () => {
+    const x = await window.__ignite.check.run();
+    const s = window.__ignite.store.getState();
+    return { col: x.collisions.map((c) => [c.skuA, c.skuB, +c.depth.toFixed(2)]), n: s.instances.length, mec: s.instances.filter((i) => i.sku.startsWith('3625-0202-0104')).length };
+  });
+  assert(r.col.length === 0, `StarterBot collisions: ${JSON.stringify(r.col)}`);
+  assert(r.n > 80 && r.mec === 4, JSON.stringify(r));
+  await st(() => window.__ignite.fit());
+  await frames(4);
+  await shot('27b-starterbot');
+  await page.click('[data-testid="open-test"]');
+  await page.waitForFunction(() => !!window.__igniteSim, { timeout: 90000 });
+  const label = await page.$eval('[data-testid="sim-drive-kind"]', (e) => e.textContent);
+  assert(label.includes('Mecanum') && label.includes('4 motors'), `StarterBot drive: ${label}`);
+  const m = await st(() => {
+    const { sim, rig } = window.__igniteSim;
+    const run = (cmd) => {
+      sim.resetRobot();
+      for (let i = 0; i < 60; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {} }, 1 / 120);
+      const p0 = sim.chassis.translation();
+      for (let i = 0; i < 120; i++) sim.step({ fwd: 0, strafe: 0, turn: 0, act: {}, ...cmd }, 1 / 120);
+      const p = sim.chassis.translation();
+      return Math.hypot(p.x - p0.x, p.z - p0.z);
+    };
+    return { fwd: run({ fwd: 1 }), strafe: run({ strafe: 1 }), kinds: rig.actuators.map((a) => a.kind) };
+  });
+  assert(m.fwd > 0.5 && m.strafe > 0.5, `StarterBot drives and strafes: ${JSON.stringify(m)}`);
+  assert(m.kinds.filter((k) => k === 'servo').length === 2 && m.kinds.length >= 7, `StarterBot actuators: ${JSON.stringify(m.kinds)}`);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !window.__igniteSim, { timeout: 8000 });
+});
+
 await test('Live Test (beta): finds the drivetrain, drives with the keyboard mapping, adds game elements, Esc returns to CAD', async () => {
   await st(() => window.__ignite.loadExample('tank'));
   await page.click('[data-testid="open-test"]');

@@ -5,6 +5,7 @@ import { Matrix4, Quaternion, Vector3 } from 'three';
 import type { CatalogPart, PlacedInstance, Vec3 } from '../types/cad';
 import { bestMate, buildExampleRobot, EXAMPLE_KINDS, exampleSkus, mk, mountWheel, type ExampleKind } from './example';
 import { instanceMatrix, toQuat, toVec3, worldSnaps } from './snap';
+import { STARTERBOT_SKUS } from './starterBot';
 import { planJointFasteners, uid } from '../store/useCadStore';
 
 type Cat = Record<string, CatalogPart>;
@@ -69,10 +70,10 @@ export const ASSEMBLIES: AssemblyDef[] = [
   ...EXAMPLE_KINDS.map(
     (k): AssemblyDef => ({
       id: `drive-${k.kind}`,
-      name: `${k.name} drivetrain`,
+      name: k.kind === 'starterbot' ? 'goBILDA StarterBot (mecanum)' : `${k.name} drivetrain`,
       blurb: k.blurb,
       group: 'Drivetrains',
-      skus: [...Object.values(exampleSkus({})), '2812-0004-0007'],
+      skus: k.kind === 'starterbot' ? Object.values(STARTERBOT_SKUS) : [...Object.values(exampleSkus({})), '2812-0004-0007'],
       build: (cat) => buildExampleRobot(cat, k.kind as ExampleKind),
     }),
   ),
