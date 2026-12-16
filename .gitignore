@@ -7,3 +7,4 @@ tests/fixtures
 .env
 .env.*
 !.env.example
+.firebase/

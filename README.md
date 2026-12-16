@@ -2,7 +2,7 @@
 
 <h1 align="center">Ignite3D</h1>
 <p align="center"><b>Fast browser CAD for goBILDA FTC robots.</b> 100% frontend — no account, no server.<br>
-<a href="https://fanaustinca.github.io/ignite3d/">Open the app →</a><br><br>
+<a href="https://ignite3d-6944b.web.app/">Open the app →</a><br><br>
 <i>Made by Spark Servos</i></p>
 
 ---
@@ -200,12 +200,15 @@ again when you're back online.
 2. **Build → Firestore Database → Create database** (production mode, any region).
 3. **Firestore → Rules:** paste [`firestore.rules`](firestore.rules) and publish. Anyone can read or write a file
    whose code they know. Listing the collection is denied, so codes can't be enumerated, and nothing can be deleted.
-4. **Project settings → Your apps → Web (`</>`):** register an app (no Hosting needed) and copy the `firebaseConfig`
+4. **Project settings → Your apps → Web (`</>`):** register an app and copy the `firebaseConfig`
    values into `PASTE_HERE` in [`src/config/firebase.ts`](src/config/firebase.ts). These are public identifiers, so
    committing them is fine. Alternatively, set `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`,
    `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID` and
    `VITE_FIREBASE_APP_ID` at build time.
-5. Push. The Cloud button switches from "not connected" to working.
+5. **Firebase Hosting:** [`firebase.json`](firebase.json) and [`.firebaserc`](.firebaserc) target the `ignite3d-6944b`
+   project (`dist/`). Deploy manually with `npm run deploy` (after `npx -y firebase-tools@latest login`), or push to
+   `main` to deploy via [`.github/workflows/firebase-hosting.yml`](.github/workflows/firebase-hosting.yml) (requires the
+   `FIREBASE_SERVICE_ACCOUNT_IGNITE3D` GitHub Actions secret).
 
 Each file is one document `cad/{code}` holding the lz-string-compressed build (under 1 MB, which is about 10,000
 parts). Custom parts used by a file live in `customParts/{sha256}` with the mesh split into base64 chunk documents
