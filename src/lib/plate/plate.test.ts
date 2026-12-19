@@ -67,6 +67,26 @@ describe('plate sketch -> part', () => {
     expect(p.massGrams).toBeGreaterThan(0);
   });
 
+  it('a hand-edited or cut-off plate SKU is no plate (and never throws)', async () => {
+    const { compressToEncodedURIComponent } = await import('lz-string');
+    const raw = (d: unknown) => `PU-${compressToEncodedURIComponent(JSON.stringify(d))}`;
+    const good = { v: 1, shapes: [{ id: 'a', kind: 'rect', x: 0, y: 0, w: 96, h: 48 }], pattern: 'gobilda', t: 3.175, bend: 50, color: '#e8a33a' };
+    expect(platePart(raw(good))).not.toBeNull();
+    for (const bad of [
+      { ...good, shapes: [{ id: 'a', kind: 'poly' }] },
+      { ...good, shapes: [{ id: 'a', kind: 'rect', x: 0, y: 0, w: null, h: 48 }] },
+      { ...good, shapes: [{ id: 'a', kind: 'star', x: 0, y: 0 }] },
+      { ...good, shapes: [null] },
+      { ...good, dims: { a: 1 } },
+      { ...good, dims: [null] },
+    ]) {
+      expect(() => platePart(raw(bad))).not.toThrow();
+      expect(platePart(raw(bad))).toBeNull();
+    }
+    expect(platePart('PU-garbage')).toBeNull();
+    expect(platePart(plateSku(DEFAULT_PLATE).slice(0, 30))).toBeNull();
+  });
+
   it('adds shapes together and cuts holes out of them', () => {
     const joined = plateRegions(spec({ shapes: [{ id: 'a', kind: 'rect', x: 0, y: 0, w: 100, h: 20 }, { id: 'b', kind: 'rect', x: 0, y: 0, w: 20, h: 100 }] }));
     expect(joined).toHaveLength(1); // a plus sign: one piece

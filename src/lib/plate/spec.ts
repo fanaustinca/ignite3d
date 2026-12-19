@@ -323,11 +323,29 @@ export function normalizeSpec(s: PlateSpec): PlateSpec {
 export function plateSku(spec: PlateSpec) {
   return `PU-${compressToEncodedURIComponent(JSON.stringify(normalizeSpec(spec)))}`;
 }
+/** A shape with every number it needs (a hand-edited or cut-off SKU must not throw while the plate is built). */
+function shapeOk(sh: SketchShape | null): boolean {
+  const fin = (...v: unknown[]) => v.every((x) => typeof x === 'number' && Number.isFinite(x));
+  if (!sh || typeof sh !== 'object') return false;
+  switch (sh.kind) {
+    case 'rect':
+      return fin(sh.x, sh.y, sh.w, sh.h) && (sh.r === undefined || fin(sh.r)) && (sh.rot === undefined || fin(sh.rot));
+    case 'circle':
+      return fin(sh.x, sh.y, sh.d);
+    case 'slot':
+      return fin(sh.x, sh.y, sh.len, sh.w) && (sh.rot === undefined || fin(sh.rot));
+    case 'poly':
+      return Array.isArray(sh.pts) && sh.pts.every((p) => Array.isArray(p) && fin(p[0], p[1]));
+    default:
+      return false;
+  }
+}
 export function parsePlateSku(sku: string): PlateSpec | null {
   if (!isPlateSku(sku)) return null;
   try {
     const s = JSON.parse(decompressFromEncodedURIComponent(sku.slice(3)) || 'null') as PlateSpec | null;
-    if (!s || s.v !== 1 || !Array.isArray(s.shapes)) return null;
+    if (!s || s.v !== 1 || !Array.isArray(s.shapes) || !s.shapes.every(shapeOk)) return null;
+    if (s.dims !== undefined && !(Array.isArray(s.dims) && s.dims.every((d) => d && typeof d === 'object' && Number.isFinite(d.value)))) return null;
     return s;
   } catch {
     return null;
