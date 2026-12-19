@@ -29,10 +29,12 @@ import {
   SRGBColorSpace,
   Vector2,
   Line,
+  LineSegments,
   LineBasicMaterial,
   LineDashedMaterial,
   Vector3,
   WebGLRenderer,
+  WebGLRenderTarget,
   BufferAttribute,
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
@@ -57,6 +59,13 @@ import { AutoPanel } from './AutoPanel';
 import { buildGameVisuals } from './fieldVisuals';
 import { Btn } from '../components/ui';
 import { TUBING_HOLDER_COLOR } from '../lib/tubing';
+import { findBlobs, LIMELIGHT_3A, limelightCamera, limelightsOf, LL_ASPECT, PIPELINES, poseLimelight, type Blob, type Pipeline } from './limelight';
+
+/** Layer of the Limelight's field-of-view outline (the main camera draws it, the Limelight's own view doesn't). */
+const LL_LAYER = 2;
+/** the Limelight view in the corner (CSS px) and the resolution its color pipeline runs at */
+const LL_W = 320, LL_H = Math.round(LL_W / LL_ASPECT);
+const LL_PIPE_W = 160, LL_PIPE_H = Math.round(LL_PIPE_W / LL_ASPECT);
 
 /** Layer of the coarse shadow-casting copies of the robot (the main camera never draws them). */
 const SHADOW_LAYER = 1;
@@ -192,6 +201,12 @@ export default function TestDrive() {
   const pickingRef = useRef(false);
   pickingRef.current = picking;
   const [turret, setTurret] = useState<TurretAim | null>(null);
+  // Limelight 3A: how many the robot has, which one is shown, the view on / off and its color pipeline
+  const [llCount, setLlCount] = useState(0);
+  const [ll, setLl] = useState<{ on: boolean; idx: number; pipe: Pipeline }>({ on: true, idx: 0, pipe: 'pollen' });
+  const llRef = useRef(ll);
+  llRef.current = ll;
+  const [llBlobs, setLlBlobs] = useState<Blob[]>([]);
   const turretRef = useRef<TurretAim | null>(null);
   turretRef.current = turret;
   const [score, setScore] = useState<{ flowers: number[]; cells: number[]; tips: number[] } | null>(null);
@@ -444,6 +459,34 @@ export default function TestDrive() {
           groups.set(b.id, g);
         }
         const S = new Matrix4().makeScale(MM, MM, MM);
+        // Limelight 3A: its own camera at the lens (real FOV), an outline of what it sees, and a small render target its
+        // color pipeline reads back
+        const lls = limelightsOf(r.bodies);
+        setLlCount(lls.length);
+        const llCam = limelightCamera();
+        const llTarget = new WebGLRenderTarget(LL_PIPE_W, LL_PIPE_H);
+        llTarget.texture.colorSpace = SRGBColorSpace;
+        const llPx = new Uint8Array(LL_PIPE_W * LL_PIPE_H * 4);
+        let llBlobsNow: Blob[] = [];
+        let llT = 0;
+        cam.layers.enable(LL_LAYER);
+        const llFrustum = (() => {
+          const L = 0.9; // m drawn
+          const tx = Math.tan(((LIMELIGHT_3A.hFovDeg / 2) * Math.PI) / 180) * L, ty = Math.tan(((LIMELIGHT_3A.vFovDeg / 2) * Math.PI) / 180) * L;
+          const c = [new Vector3(-tx, -ty, -L), new Vector3(tx, -ty, -L), new Vector3(tx, ty, -L), new Vector3(-tx, ty, -L)];
+          const o = new Vector3();
+          const pts = [o, c[0], o, c[1], o, c[2], o, c[3], c[0], c[1], c[1], c[2], c[2], c[3], c[3], c[0]];
+          const g = new BufferGeometry().setFromPoints(pts);
+          const line = new LineSegments(g, new LineBasicMaterial({ color: 0x39ff6a, transparent: true, opacity: 0.55 }));
+          line.layers.set(LL_LAYER);
+          line.visible = false;
+          scene.add(line);
+          return line;
+        })();
+        cleanup.push(() => {
+          llTarget.dispose();
+          llFrustum.geometry.dispose();
+        });
         // chains: links ride round the sprockets as they turn
         const chainMeshes = r.chains.map((c) => {
           const k = chainKind(c.rc.chain.sku);
@@ -833,7 +876,35 @@ export default function TestDrive() {
           }
           prevChassis.copy(c);
           orbit.update();
+          const llOn = llRef.current.on && lls.length > 0;
+          const llSel = lls[Math.min(llRef.current.idx, lls.length - 1)];
+          if (llSel) {
+            poseLimelight(llCam, sim.bodyWorld(llSel.body, cm), llSel.inst, MM);
+            llFrustum.position.copy(llCam.position);
+            llFrustum.quaternion.copy(llCam.quaternion);
+          }
+          llFrustum.visible = llOn;
           renderer.render(scene, cam);
+          if (llOn) {
+            // its color pipeline, ~10× a second, on what it actually sees (so it can't see through the robot)
+            if (now - llT > 100) {
+              llT = now;
+              renderer.setRenderTarget(llTarget);
+              renderer.render(scene, llCam);
+              renderer.readRenderTargetPixels(llTarget, 0, 0, LL_PIPE_W, LL_PIPE_H, llPx);
+              renderer.setRenderTarget(null);
+              llBlobsNow = findBlobs(llPx, LL_PIPE_W, LL_PIPE_H, llRef.current.pipe);
+            }
+            // the view, top right of the canvas
+            const W = el.clientWidth, H = el.clientHeight;
+            const x = W - LL_W - 12, y = H - LL_H - 12;
+            renderer.setScissorTest(true);
+            renderer.setScissor(x, y, LL_W, LL_H);
+            renderer.setViewport(x, y, LL_W, LL_H);
+            renderer.render(scene, llCam);
+            renderer.setScissorTest(false);
+            renderer.setViewport(0, 0, W, H);
+          }
           if (match.phase !== 'idle') {
             const ev = match.events.shift();
             if (ev) {
@@ -845,6 +916,7 @@ export default function TestDrive() {
           if (now - teleT > 120) {
             teleT = now;
             setTele(sim.telemetry());
+            setLlBlobs(llRef.current.on && lls.length ? llBlobsNow.slice(0, 6) : []);
             const running = runner ?? (match.phase === 'auto' ? matchRunner : null);
             setAutoStep(running && !running.done ? running.step : null);
             if (!running) {
@@ -883,7 +955,7 @@ export default function TestDrive() {
         prevChassis.copy(c0);
         raf = requestAnimationFrame(tick);
         setStatus({ phase: 'ready', msg: '' });
-        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, keys, read, cam, orbit, setFollow, renderer, scene, Plane, groups, match, matchCtl, bot: () => bot, autoCtl };
+        (window as unknown as { __igniteSim?: unknown }).__igniteSim = { sim, rig: r, llCam, lls, llBlobs: () => llBlobsNow, keys, read, cam, orbit, setFollow, renderer, scene, Plane, groups, match, matchCtl, bot: () => bot, autoCtl };
 
         cleanup.push(() => {
           ro.disconnect();
@@ -939,6 +1011,7 @@ export default function TestDrive() {
             {tele.tipped && <div className="text-red-300">Tipped over — press Backspace to reset</div>}
           </div>
         )}
+        {status.phase === 'ready' && llCount > 0 && ll.on && <LimelightOverlay blobs={llBlobs} pipe={ll.pipe} />}
       </div>
 
       <aside className="flex w-[330px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-white/10 bg-[#202329] p-4" data-testid="sim-panel">
@@ -1129,6 +1202,44 @@ export default function TestDrive() {
               />
             )}
 
+            {llCount > 0 && (
+              <section className="rounded-lg bg-white/5 p-3" data-testid="sim-limelight">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium">Limelight 3A</span>
+                  <label className="flex items-center gap-1.5 text-[12px] text-white/75">
+                    <input type="checkbox" data-testid="sim-limelight-on" checked={ll.on} onChange={(e) => setLl((o) => ({ ...o, on: e.target.checked }))} />
+                    Camera view
+                  </label>
+                </div>
+                <div className="mt-1 text-[11.5px] text-white/55">
+                  FOV {LIMELIGHT_3A.hFovDeg}° × {LIMELIGHT_3A.vFovDeg}° · {LIMELIGHT_3A.res[0]}×{LIMELIGHT_3A.res[1]} @ {LIMELIGHT_3A.fps} fps (limelightvision.io)
+                </div>
+                {llCount > 1 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {Array.from({ length: llCount }, (_, i) => (
+                      <Btn key={i} data-testid="sim-limelight-pick" active={ll.idx === i} onClick={() => setLl((o) => ({ ...o, idx: i }))}>
+                        Camera {i + 1}
+                      </Btn>
+                    ))}
+                  </div>
+                )}
+                <label className="mt-2 flex items-center justify-between gap-2 text-[12px] text-white/75">
+                  Color pipeline
+                  <select
+                    data-testid="sim-limelight-pipe"
+                    className="rounded bg-black/40 px-1.5 py-1 text-[12px] text-white"
+                    value={ll.pipe}
+                    onChange={(e) => setLl((o) => ({ ...o, pipe: e.target.value as Pipeline }))}
+                  >
+                    {PIPELINES.map((p) => (
+                      <option key={p.k} value={p.k}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </section>
+            )}
             <section className="rounded-lg bg-white/5 p-3" data-testid="sim-mechanisms">
               <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-white/50">Mechanisms</div>
               {controls.length || rig.bodies.some((b) => b.passive) ? (
@@ -1456,6 +1567,36 @@ function ServoDial({ range, value, actual, label, onChange, turret }: { range: n
         <button type="button" className="mt-0.5 text-sky-300/80 hover:underline" onClick={() => onChange(0)}>
           centre (0°)
         </button>
+      </div>
+    </div>
+  );
+}
+
+/** What the Limelight sees (drawn by the sim's renderer under this box) with its color pipeline's targets on top. */
+function LimelightOverlay({ blobs, pipe }: { blobs: Blob[]; pipe: Pipeline }) {
+  const k = LL_W / LL_PIPE_W;
+  const best = blobs[0];
+  return (
+    <div className="pointer-events-none absolute right-3 top-3" style={{ width: LL_W }} data-testid="sim-limelight-view">
+      <div className="relative overflow-hidden rounded-sm ring-1 ring-white/30" style={{ width: LL_W, height: LL_H }}>
+        <svg className="absolute inset-0" width={LL_W} height={LL_H}>
+          <line x1={LL_W / 2 - 9} x2={LL_W / 2 + 9} y1={LL_H / 2} y2={LL_H / 2} stroke="#39ff6a" strokeWidth={1} />
+          <line y1={LL_H / 2 - 9} y2={LL_H / 2 + 9} x1={LL_W / 2} x2={LL_W / 2} stroke="#39ff6a" strokeWidth={1} />
+          {blobs.map((b, i) => (
+            <rect key={i} x={b.x0 * k} y={b.y0 * k} width={(b.x1 - b.x0) * k} height={(b.y1 - b.y0) * k} fill="none" stroke={i === 0 ? '#39ff6a' : '#39ff6a99'} strokeWidth={i === 0 ? 2 : 1} />
+          ))}
+          {best && <circle cx={best.cx * k} cy={best.cy * k} r={2.5} fill="#ff2fd0" />}
+        </svg>
+        <div className="absolute left-1.5 top-1 font-mono text-[10.5px] text-[#39ff6a]">LL3A · {PIPELINES.find((p) => p.k === pipe)?.label}</div>
+      </div>
+      <div className="mt-1 rounded-sm bg-black/60 px-2 py-1 font-mono text-[11px] num text-white/85" data-testid="sim-limelight-read">
+        {best ? (
+          <>
+            tv 1 · tx {best.tx.toFixed(1)}° · ty {best.ty.toFixed(1)}° · ta {best.ta.toFixed(2)}%{blobs.length > 1 ? ` · ${blobs.length} blobs` : ''}
+          </>
+        ) : (
+          <span className="text-white/50">tv 0 · no target</span>
+        )}
       </div>
     </div>
   );

@@ -7,6 +7,16 @@
 
 ---
 
+## New in v2.4
+
+- **Limelight 3A** smart camera (Electronics), from Limelight's official STEP: black housing, white logo, dark lens;
+  its 6 M4 tapped holes (8 mm grid) and 4 #10 thru holes snap to goBILDA parts. 72.11 × 48.11 × 16.80 mm, 0.20 lb.
+- **Limelight view in Live Test**: a window showing what the camera sees from its lens, with its real field of view
+  (H 54.5° × V 42°, 640×480, from docs.limelightvision.io), an outline of that view on the field, and a color pipeline
+  (POLLEN yellow, red or blue NECTAR) run on its own pixels — target boxes, crosshair and tx / ty / ta like Limelight OS.
+- REV Control Hub and Expansion Hub in their real colors: black housing, white JST ports, yellow XT30s, orange label
+  panels under the port rows, and the striped lid (Control Hub orange + white, Expansion Hub grey + white).
+
 ## New in v2.3
 
 - **goBILDA StarterBot (mecanum)** example: goBILDA's 2026-27 FTC StarterBot built on mecanum wheels, laid out from

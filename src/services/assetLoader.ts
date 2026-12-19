@@ -218,32 +218,6 @@ let silicone: MeshStandardMaterial | null = null;
 /** the colours a part's meshes came with (a custom part's tint can be cleared back to them) */
 const originalMats = new WeakMap<PartVisual['meshes'][number], Material>();
 
-/** Split a mesh's triangles in two by a test on each triangle (centroid, normal): [matching, rest]. */
-function splitTris(g: BufferGeometry, test: (c: Vector3, n: Vector3) => boolean): [BufferGeometry | null, BufferGeometry | null] {
-  const src = g.index ? g.toNonIndexed() : g;
-  const pos = src.attributes.position;
-  const a: number[] = [], b: number[] = [];
-  const p0 = new Vector3(), p1 = new Vector3(), p2 = new Vector3(), c = new Vector3(), n = new Vector3();
-  for (let t = 0; t < pos.count; t += 3) {
-    p0.fromBufferAttribute(pos, t);
-    p1.fromBufferAttribute(pos, t + 1);
-    p2.fromBufferAttribute(pos, t + 2);
-    c.copy(p0).add(p1).add(p2).multiplyScalar(1 / 3);
-    n.subVectors(p1, p0).cross(p2.clone().sub(p0)).normalize();
-    (test(c, n) ? a : b).push(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z);
-  }
-  const mk = (arr: number[]) => {
-    if (!arr.length) return null;
-    const out = new BufferGeometry();
-    out.setAttribute('position', new BufferAttribute(new Float32Array(arr), 3));
-    out.computeVertexNormals();
-    out.computeBoundingBox();
-    out.computeBoundingSphere();
-    return out;
-  };
-  return [mk(a), mk(b)];
-}
-
 /** A rounded block (battery pack) from min to max, as triangles. */
 function blockGeometry(min: Vector3, max: Vector3) {
   return boxGeometry(new Box3(min, max));
@@ -267,16 +241,7 @@ export function rubberize(part: CatalogPart, v: PartVisual): PartVisual {
       }
     }
   }
-  // REV Control / Expansion Hub: black housing, a dark-grey label on top
-  if (/^REV-31-(1595|1153)$/.test(part.sku) && v.meshes.length === 1) {
-    const g = v.meshes[0].geometry;
-    g.computeBoundingBox();
-    const top = g.boundingBox!.max.y;
-    const [label, body] = splitTris(g, (c, n) => n.y > 0.95 && c.y > top - 1.2);
-    v.meshes = [];
-    if (body) v.meshes.push({ geometry: body, material: new MeshStandardMaterial({ color: '#1d1e21', metalness: 0.05, roughness: 0.55, flatShading: true }) });
-    if (label) v.meshes.push({ geometry: label, material: new MeshStandardMaterial({ color: part.sku === 'REV-31-1595' ? '#3a3e45' : '#2c3036', metalness: 0.05, roughness: 0.4, flatShading: true }) });
-  }
+  // (REV Control / Expansion Hubs and the Limelight 3A come coloured from the asset pipeline: revcolor.py, stepcolor.py)
   // goBILDA battery mount: the nested 12V NiMH battery sits in it (black wrap, yellow label band)
   if (part.sku === BATTERY_MOUNT_SKU) {
     const mount = new MeshStandardMaterial({ color: '#2a2b2f', metalness: 0.05, roughness: 0.6, flatShading: true });

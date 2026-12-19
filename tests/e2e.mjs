@@ -1405,6 +1405,66 @@ await test('goBILDA StarterBot (mecanum) example: no collisions; Live Test drive
   await page.waitForFunction(() => !window.__igniteSim, { timeout: 8000 });
 });
 
+await test('Limelight 3A: bolts on by its M4 holes; Live Test shows its view (real FOV) and its color pipeline finds POLLEN', async () => {
+  await st(() => window.__ignite.store.getState().set({ modal: null }));
+  await st(() => window.__ignite.loadExample('starterbot'));
+  await sleep(300);
+  // on the back of the back cross member (its web holes at x −192), lens looking backward, upright (logo under the lens)
+  await st(() => window.__ignite.store.getState().addInstance({ instanceId: 'LL', sku: 'LL-3A', position: [-192, 68, 4], quaternion: [0.5, -0.5, 0.5, 0.5] }));
+  await sleep(200);
+  const col = await st(async () => (await window.__ignite.check.run()).collisions.filter((c) => c.skuA === 'LL-3A' || c.skuB === 'LL-3A').map((c) => [c.skuA, c.skuB, +c.depth.toFixed(2)]));
+  assert(col.length === 0, 'Limelight collides: ' + JSON.stringify(col));
+  await page.click('[data-testid="open-test"]');
+  await page.waitForFunction(() => !!window.__igniteSim, { timeout: 90000 });
+  await page.waitForSelector('[data-testid="sim-limelight-view"]', { timeout: 8000 });
+  const info = await st(() => {
+    const { sim, llCam, lls } = window.__igniteSim;
+    // the camera rides on the chassis (bolted on), looks backward, level
+    const d = llCam.getWorldDirection(llCam.position.clone());
+    const back = sim.frontAxes().fwd.clone().transformDirection(sim.chassisMatrix()).negate();
+    // a POLLEN ball on the floor 0.45 m in front of the lens
+    const at = llCam.position.clone().addScaledVector(d.clone().setY(0).normalize(), 0.45);
+    at.y = 0.2;
+    sim.addElement('pollen', at);
+    // pin it on the floor (a fixed body) so it can't roll while the pipeline looks
+    const e = sim.elements[sim.elements.length - 1];
+    e.body.setTranslation({ x: at.x, y: e.r, z: at.z }, true);
+    e.body.setBodyType(1, true);
+    return { n: lls.length, fov: llCam.fov, aspect: llCam.aspect, dy: d.y, along: d.dot(back), h: llCam.position.y };
+  });
+  assert(info.n === 1 && info.fov === 42 && Math.abs(info.aspect - 1.3416) < 0.01, JSON.stringify(info));
+  assert(Math.abs(info.dy) < 0.02 && info.h > 0.05 && info.h < 0.09, 'Limelight pose: ' + JSON.stringify(info));
+  await page.waitForFunction(() => window.__igniteSim.llBlobs().length > 0, { timeout: 15000 });
+  await sleep(400);
+  const blob = await st(() => {
+    const { sim, llCam, llBlobs } = window.__igniteSim;
+    const e = sim.elements[sim.elements.length - 1];
+    const t = e.body.translation();
+    // where the ball should be in the image: its centre projected through the Limelight camera
+    const v = llCam.position.clone().set(t.x, t.y, t.z).project(llCam);
+    const deg = (n, half) => (Math.atan(n * Math.tan((half * Math.PI) / 180)) * 180) / Math.PI;
+    const ex = deg(v.x, 27.25), ey = deg(v.y, 21);
+    // (the practice field has other POLLEN lying about: the blob nearest where this one should be)
+    const b = llBlobs().slice().sort((p, q) => Math.hypot(p.tx - ex, p.ty - ey) - Math.hypot(q.tx - ex, q.ty - ey))[0];
+    return { ...b, ex, ey, n: llBlobs().length };
+  });
+  // ball centre a few cm below the lens, 0.45 m out: below the crosshair, about where the projection says
+  const ok = Math.abs(blob.tx - blob.ex) < 3 && Math.abs(blob.ty - blob.ey) < 3 && blob.ty < 0 && blob.ta > 0.3;
+  if (!ok) {
+    await shot('27c-limelight-fail');
+    await page.keyboard.press('Escape');
+  }
+  assert(ok, 'pipeline target: ' + JSON.stringify(blob));
+  await page.waitForFunction(() => /tx/.test(document.querySelector('[data-testid="sim-limelight-read"]')?.textContent ?? ''), { timeout: 8000 });
+  await shot('27c-limelight-view');
+  // the view can be switched off
+  await page.click('[data-testid="sim-limelight-on"]');
+  await page.waitForFunction(() => !document.querySelector('[data-testid="sim-limelight-view"]'), { timeout: 4000 });
+  await page.evaluate(() => document.activeElement?.blur()); // (keys typed into a checkbox don't reach the sim)
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !window.__igniteSim, { timeout: 8000 });
+});
+
 await test('Live Test (beta): finds the drivetrain, drives with the keyboard mapping, adds game elements, Esc returns to CAD', async () => {
   await st(() => window.__ignite.loadExample('tank'));
   await page.click('[data-testid="open-test"]');
