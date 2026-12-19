@@ -46,7 +46,8 @@ function Num({ label, value, set, step = 1, min, testid }: { label: string; valu
   useEffect(() => setText(String(r1(value))), [value]);
   const commit = () => {
     // (a little arithmetic is fine: "96+24", "200/2")
-    let v = Number(text);
+    // (an emptied field is Number('') = 0: put the value back instead)
+    let v = text.trim() ? Number(text) : NaN;
     if (!Number.isFinite(v) && /^[\d+\-*/. ()]+$/.test(text))
       try {
         v = Number(Function(`"use strict";return (${text})`)());

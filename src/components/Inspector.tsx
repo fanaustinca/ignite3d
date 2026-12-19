@@ -23,11 +23,12 @@ import { viewportBus } from '../viewport/Viewport';
 import { holderDims, tubeSizeLabel } from '../lib/tubing';
 import type { PlacedInstance } from '../types/cad';
 
-function NumField({ value, onCommit, suffix, testid }: { value: number; onCommit: (v: number) => void; suffix: string; testid?: string }) {
+function NumField({ value, onCommit, suffix, testid, label }: { value: number; onCommit: (v: number) => void; suffix: string; testid?: string; label?: string }) {
   const [txt, setTxt] = useState(value.toFixed(2));
   useEffect(() => setTxt(value.toFixed(2)), [value]);
   const commit = () => {
-    const v = Number(txt);
+    // (an emptied field is Number('') = 0: put the value back instead of moving the part to 0)
+    const v = txt.trim() ? Number(txt) : NaN;
     if (Number.isFinite(v) && Math.abs(v - value) > 1e-9) onCommit(v);
     else setTxt(value.toFixed(2));
   };
@@ -35,6 +36,7 @@ function NumField({ value, onCommit, suffix, testid }: { value: number; onCommit
     <label className="flex items-center gap-1">
       <input
         data-testid={testid}
+        aria-label={label}
         className="field w-full px-1.5 py-1 text-right font-mono text-[12px] num"
         value={txt}
         onChange={(e) => setTxt(e.target.value)}
@@ -418,7 +420,7 @@ function ShaftInfo({ id }: { id: string }) {
         <div className="mt-1 flex items-center gap-1.5">
           <span className="text-muted">at</span>
           <div className="flex-1">
-            <NumField testid="shaft-along" value={boundAlong(inst)} suffix="mm" onCommit={(v) => st.slideBound(id, v)} />
+            <NumField testid="shaft-along" label="Position along the shaft (mm)" value={boundAlong(inst)} suffix="mm" onCommit={(v) => st.slideBound(id, v)} />
           </div>
         </div>
         <div className="mt-0.5 text-[11px] text-muted num">
@@ -543,7 +545,7 @@ export function Inspector() {
             {AX.map((a, k) => (
               <div key={a} className="contents">
                 <span className={`text-[11px] font-semibold ${AXC[k]}`}>{a}</span>
-                <NumField testid={`pos-${a}`} value={one.position[k]} suffix="mm" onCommit={(v) => setPos(k, v)} />
+                <NumField testid={`pos-${a}`} label={`Position ${a} (mm)`} value={one.position[k]} suffix="mm" onCommit={(v) => setPos(k, v)} />
               </div>
             ))}
           </div>
@@ -552,7 +554,7 @@ export function Inspector() {
             {AX.map((a, k) => (
               <div key={a} className="contents">
                 <span className={`text-[11px] font-semibold ${AXC[k]}`}>{a}</span>
-                <NumField testid={`rot-${a}`} value={([euler.x, euler.y, euler.z][k] * 180) / Math.PI} suffix="°" onCommit={(v) => setRot(k, v)} />
+                <NumField testid={`rot-${a}`} label={`Rotation ${a} (°)`} value={([euler.x, euler.y, euler.z][k] * 180) / Math.PI} suffix="°" onCommit={(v) => setRot(k, v)} />
               </div>
             ))}
           </div>
