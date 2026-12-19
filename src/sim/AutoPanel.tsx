@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { ArrowDown, ArrowUp, Download, Play, Square, Trash2 } from 'lucide-react';
 import { Btn } from '../components/ui';
 import { FLOWERS, FRAME, GAME_HALF, ZONES } from './field';
-import { IN, plan, toJava, type AutoRoutine, type AutoStep, type Pose2 } from './auto';
+import { IN, javaClassName, plan, toJava, type AutoRoutine, type AutoStep, type Pose2 } from './auto';
 
 const HALF_IN = GAME_HALF / IN; // 72
 const MAP = 236;
@@ -77,7 +77,7 @@ export function AutoPanel(props: {
   const exportJava = () => {
     if (!start) return;
     const src = toJava(routine, start, { name, strafes: props.canStrafe, mechanisms: mechs });
-    const cls = name.replace(/[^A-Za-z0-9]/g, '') || 'IgniteAuto';
+    const cls = javaClassName(name);
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([src], { type: 'text/x-java' }));
     a.download = `${cls}.java`;
