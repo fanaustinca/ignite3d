@@ -181,8 +181,10 @@ export function shownSku(sku: string) {
 
 export function bomCsv(rows: BomRow[]) {
   const q = (s: string | number) => {
-    const t = String(s);
-    return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+    let t = String(s);
+    // a custom part named "=…" / "+…" / "@…" would run as a formula in Excel / Sheets: keep it as text
+    if (typeof s === 'string' && /^[=+\-@\t\r]/.test(t)) t = `'${t}`;
+    return /[",\n\r]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
   };
   const head = ['SKU', 'Name', 'Category', 'Qty', 'Unit Mass (g)', 'Total Mass (g)', 'Unit Price (USD)', 'Total Price (USD)'];
   const lines = [head.join(',')];
