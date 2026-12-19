@@ -1,4 +1,4 @@
-import type { ReactNode, ButtonHTMLAttributes } from 'react';
+import { useId, type ReactNode, type ButtonHTMLAttributes } from 'react';
 
 export function Tip({ label, keys, children, side = 'bottom' }: { label: string; keys?: string; children: ReactNode; side?: 'bottom' | 'top' | 'right' }) {
   const pos = side === 'bottom' ? 'top-full mt-2 left-1/2 -translate-x-1/2' : side === 'top' ? 'bottom-full mb-2 left-1/2 -translate-x-1/2' : 'left-full ml-2 top-1/2 -translate-y-1/2';
@@ -50,16 +50,21 @@ export function Divider() {
 }
 
 export function Modal({ title, onClose, children, wide, testid }: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean; testid?: string }) {
+  // the title names the dialog for screen readers
+  const titleId = useId();
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div
         data-testid={testid}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         className={`flex max-h-[90vh] w-full ${wide ? 'max-w-5xl' : 'max-w-2xl'} flex-col overflow-hidden rounded-xl border border-line bg-panel shadow-2xl`}
       >
         <div className="flex items-center justify-between border-b border-line px-5 py-3">
-          <div className="text-[15px] font-semibold">{title}</div>
+          <div id={titleId} className="text-[15px] font-semibold">
+            {title}
+          </div>
           <button type="button" aria-label="Close" className="rounded-md px-2 py-1 text-muted hover:bg-panel-2 hover:text-ink" onClick={onClose}>
             ✕
           </button>
