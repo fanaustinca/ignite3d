@@ -27,6 +27,11 @@ async function parseFile(file: File, dracoPath: string): Promise<Baked> {
   const out: Baked = [];
   if (/\.stl$/i.test(file.name)) {
     const g = new STLLoader().parse(buf);
+    // an empty or cut-off STL parses to no triangles (or NaN corners): say so instead of baking a part with no size
+    const pos = g.attributes.position;
+    if (!pos?.count) throw new Error('No triangles in file');
+    g.computeBoundingBox();
+    if (!Number.isFinite(g.boundingBox!.min.x + g.boundingBox!.max.x + g.boundingBox!.min.y + g.boundingBox!.max.y + g.boundingBox!.min.z + g.boundingBox!.max.z)) throw new Error('The STL has broken triangles (not-a-number corners)');
     g.computeVertexNormals();
     out.push({ geometry: g, material: new MeshStandardMaterial({ color: '#b9a1f5', metalness: 0.1, roughness: 0.6 }) });
     return out;
