@@ -248,7 +248,7 @@ To contribute a mesh: drop `{sku}.glb` in `public/parts/`, run `npm run catalog`
 ```bash
 npm install
 npm run dev          # http://localhost:5173
-npm test             # typecheck + unit tests + build + headless browser e2e (20 tests)
+npm test             # typecheck + unit tests + build + headless browser e2e
 ```
 
 The e2e suite drives the real app with a mouse and keyboard (snapping, fastening, exports, share links,
