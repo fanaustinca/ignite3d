@@ -50,7 +50,12 @@ export function decodeBuild(code: string): PlacedInstance[] | null {
     const d = JSON.parse(json) as { v: number; s: string[]; r: number[][]; g?: string[]; b?: Record<string, number[]>; gi?: Record<string, number[]>; t?: Record<string, (number | string)[]> };
     if (d.v !== 1 || !Array.isArray(d.r)) return null;
     const gids = new Map<number, string>();
-    const out: PlacedInstance[] = d.r.map((row, k) => {
+    // a cut-off or hand-edited link can carry rows with no part or no numbers: those are left out (null until the end,
+    // so the row numbers the bindings / ties / inner groups use stay right)
+    const ok = (row: unknown): row is number[] =>
+      Array.isArray(row) && typeof d.s?.[row[0]] === 'string' && row.slice(1, 8).length === 7 && row.slice(1, 8).every(Number.isFinite);
+    const out: (PlacedInstance | null)[] = d.r.map((row, k) => {
+      if (!ok(row)) return null;
       const [si, x, y, z, qx, qy, qz, qw, flags, g] = row;
       if (g >= 0 && !gids.has(g)) gids.set(g, `g${g}-${Math.random().toString(36).slice(2, 8)}`);
       return {
@@ -80,7 +85,7 @@ export function decodeBuild(code: string): PlacedInstance[] | null {
       const it = out[Number(k)], a = out[Number(v[0])], c = out[Number(v[2])];
       if (it && a && c) it.tie = { a: [a.instanceId, String(v[1])], b: [c.instanceId, String(v[3])] };
     }
-    return out;
+    return out.filter((i): i is PlacedInstance => !!i);
   } catch {
     return null;
   }
@@ -105,7 +110,7 @@ export function toBuildFile(instances: PlacedInstance[]): BuildFile {
 export function fromBuildFile(data: unknown): PlacedInstance[] | null {
   const d = data as Partial<BuildFile> & { instances?: PlacedInstance[] };
   if (!d || !Array.isArray(d.instances)) return null;
-  return d.instances.filter((i) => typeof i.sku === 'string' && Array.isArray(i.position) && Array.isArray(i.quaternion));
+  return d.instances.filter((i) => !!i && typeof i.sku === 'string' && Array.isArray(i.position) && Array.isArray(i.quaternion));
 }
 
 export type _Row = Row;
