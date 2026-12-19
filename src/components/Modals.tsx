@@ -488,8 +488,7 @@ export function RepoModal() {
     clearMissingCache();
     clearGlbIndex();
     resetUpgradeAttempts();
-    const custom = await listCustomParts();
-    const res = await loadFullCatalog(c, custom);
+    const res = await loadFullCatalog(c, listCustomParts());
     st.setCatalog(res.parts);
     st.set({ assetStatus: {} });
     st.bumpVisuals();

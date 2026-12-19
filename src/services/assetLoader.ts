@@ -111,9 +111,14 @@ export function mergeCatalogs(base: CatalogPart[], remote: CatalogFile | null, t
   return [...map.values()];
 }
 
-export async function loadFullCatalog(cfg: AssetConfig, custom: CatalogPart[]) {
-  const remote = cfg.useCdn ? await fetchRepoCatalog(cfg.primary, cfg) : null;
-  const team = (await Promise.all(cfg.teamRepos.map((r) => fetchRepoCatalog(r, cfg)))).filter((x): x is CatalogFile => !!x);
+export async function loadFullCatalog(cfg: AssetConfig, customParts: CatalogPart[] | Promise<CatalogPart[]>) {
+  // all repos (and the custom parts from IndexedDB) at once: one slow source no longer holds up the others
+  const [remote, teamAll, custom] = await Promise.all([
+    cfg.useCdn ? fetchRepoCatalog(cfg.primary, cfg) : null,
+    Promise.all(cfg.teamRepos.map((r) => fetchRepoCatalog(r, cfg))),
+    customParts,
+  ]);
+  const team = teamAll.filter((x): x is CatalogFile => !!x);
   return { parts: mergeCatalogs(BUILTIN_CATALOG, remote, team, custom), remoteOk: !!remote, teamLoaded: team.length };
 }
 

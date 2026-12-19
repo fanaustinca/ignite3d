@@ -78,8 +78,8 @@ function useBoot() {
     useCadStore.temporal.getState().clear();
     // 2. catalog: built-in now, remote + team + custom parts merged when they arrive
     (async () => {
-      const custom = await listCustomParts();
-      const res = await loadFullCatalog(useCadStore.getState().assetConfig, custom);
+      // the catalog fetch and the custom parts read (IndexedDB) run side by side
+      const res = await loadFullCatalog(useCadStore.getState().assetConfig, listCustomParts());
       useCadStore.getState().setCatalog(res.parts);
       pruneMeshCache(new Set(res.parts.filter((p) => !p.isCustom).map((p) => p.sku))).catch(() => {});
     })();
