@@ -58,6 +58,11 @@ describe('share links', () => {
     expect(back[0].bound).toBeUndefined();
     expect(back[0].tie).toBeUndefined();
   });
+
+  it('reads an all-zero rotation as no rotation', () => {
+    const back = decodeBuild(link({ v: 1, s: ['A'], r: [[0, 1, 2, 3, 0, 0, 0, 0, 0, -1]] }))!;
+    expect(back[0].quaternion).toEqual([0, 0, 0, 1]);
+  });
 });
 
 describe('build files', () => {

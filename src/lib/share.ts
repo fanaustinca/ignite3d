@@ -62,7 +62,8 @@ export function decodeBuild(code: string): PlacedInstance[] | null {
         instanceId: `s${k}-${Math.random().toString(36).slice(2, 10)}`,
         sku: d.s[si],
         position: [x, y, z] as Vec3,
-        quaternion: [qx, qy, qz, qw] as Quat,
+        // (an all-zero rotation would squash the part to a point: read it as no rotation)
+        quaternion: (Math.hypot(qx, qy, qz, qw) < 1e-6 ? [0, 0, 0, 1] : [qx, qy, qz, qw]) as Quat,
         hidden: !!(flags & 1),
         ghosted: !!(flags & 2),
         groupId: g >= 0 ? gids.get(g) : undefined,
