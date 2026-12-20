@@ -12,7 +12,6 @@ import { triangulateRecipe } from '../geometry/recipe';
 import { chainKind, isChainSku, linkGeometry } from '../lib/chain';
 import { gameElement } from '../lib/gameElements';
 import { BUILTIN_CATALOG, BUILTIN_CATALOG_VERSION } from '../data/catalog';
-import { BATTERY_BOX, BATTERY_MOUNT_SKU } from '../data/battery';
 import { pieceLabels, pieceOf, splitGeometry, type PieceLabels } from '../lib/drive/turret';
 
 export type AssetSource = 'procedural' | 'cached' | 'remote' | 'local' | 'custom' | 'loading';
@@ -223,11 +222,6 @@ let silicone: MeshStandardMaterial | null = null;
 /** the colours a part's meshes came with (a custom part's tint can be cleared back to them) */
 const originalMats = new WeakMap<PartVisual['meshes'][number], Material>();
 
-/** A rounded block (battery pack) from min to max, as triangles. */
-function blockGeometry(min: Vector3, max: Vector3) {
-  return boxGeometry(new Box3(min, max));
-}
-
 /** Real-life colours the STEP files don't carry, and pieces they leave out. */
 export function rubberize(part: CatalogPart, v: PartVisual): PartVisual {
   if (part.category === 'Wheels' && SOFT_WHEEL.test(part.name)) {
@@ -247,19 +241,7 @@ export function rubberize(part: CatalogPart, v: PartVisual): PartVisual {
     }
   }
   // (REV Control / Expansion Hubs and the Limelight 3A come coloured from the asset pipeline: revcolor.py, stepcolor.py)
-  // goBILDA battery mount: the nested 12V NiMH battery sits in it (black wrap, yellow label band)
-  if (part.sku === BATTERY_MOUNT_SKU) {
-    const mount = new MeshStandardMaterial({ color: '#2a2b2f', metalness: 0.05, roughness: 0.6, flatShading: true });
-    for (const m of v.meshes) m.material = mount;
-    const B = BATTERY_BOX;
-    v.meshes.push({ geometry: blockGeometry(new Vector3(B[0][0], B[0][1], B[0][2]), new Vector3(B[1][0], B[1][1], B[1][2])), material: new MeshStandardMaterial({ color: '#16171a', metalness: 0, roughness: 0.5, flatShading: true }) });
-    v.meshes.push({ geometry: blockGeometry(new Vector3(B[0][0] - 0.4, B[0][1] - 0.4, -18), new Vector3(B[1][0] + 0.4, B[1][1] - 6, 18)), material: new MeshStandardMaterial({ color: '#f5c518', metalness: 0, roughness: 0.45, flatShading: true }) });
-    // the XT30 lead out of one end
-    v.meshes.push({ geometry: blockGeometry(new Vector3(-5, B[0][1] + 12, B[1][2]), new Vector3(5, B[0][1] + 20, B[1][2] + 14)), material: new MeshStandardMaterial({ color: '#c8402a', metalness: 0, roughness: 0.5, flatShading: true }) });
-    for (const m of v.meshes) m.geometry.computeBoundingBox();
-    v.bounds = new Box3();
-    for (const m of v.meshes) v.bounds.union(m.geometry.boundingBox!);
-  }
+  // (the goBILDA battery mount comes with its 12V NiMH battery in it, in real colours: batterymount.py)
   if (part.isCustom) tintVisual(v, part.tint);
   return v;
 }
@@ -346,8 +328,8 @@ export function forgetVisual(sku: string) {
  * Try to upgrade a part to its real .glb. Resolves to the visual (or null if none exists).
  * Never throws; procedural stays in place on any failure.
  */
-/** Bump when shipped meshes change (v2: coloured motors) so browsers drop their cached copies. */
-const MESH_REV = 3;
+/** Bump when shipped meshes change (v2: coloured motors; v4: REV hubs / battery coloured in the pipeline) so browsers drop their cached copies. */
+const MESH_REV = 4;
 export const meshCacheKey = (part: CatalogPart) => (part.isCustom ? `part-mesh-${part.sku}` : `part-mesh-v${MESH_REV}-${part.sku}`);
 
 /** Remove cached meshes of shipped parts from older mesh revisions (custom parts are never touched). */

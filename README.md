@@ -7,6 +7,13 @@
 
 ---
 
+## New in v2.4.1
+
+- The **goBILDA battery mount** now carries goBILDA's own model of the 12V 3000mAh NiMH nested battery
+  (3100-0012-0020) instead of a plain box: the scalloped nested-cell pack in black wrap, white label with the yellow
+  goBILDA band, its strap, and the red / black lead with the inline fuse holder and yellow XT30.
+- REV hubs (and the battery) show their colors again in browsers that had kept an older copy of the model.
+
 ## New in v2.4
 
 - **Limelight 3A** smart camera (Electronics), from Limelight's official STEP: black housing, white logo, dark lens;
