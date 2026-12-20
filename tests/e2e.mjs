@@ -1446,10 +1446,14 @@ await test('Limelight 3A: bolts on by its M4 holes; Live Test shows its view (re
     const ex = deg(v.x, 27.25), ey = deg(v.y, 21);
     // (the practice field has other POLLEN lying about: the blob nearest where this one should be)
     const b = llBlobs().slice().sort((p, q) => Math.hypot(p.tx - ex, p.ty - ey) - Math.hypot(q.tx - ex, q.ty - ey))[0];
-    return { ...b, ex, ey, n: llBlobs().length };
+    // the projected centre in pipeline pixels (160 × 119, top-left origin)
+    return { ...b, ex, ey, px: ((v.x + 1) / 2) * 160, py: ((1 - v.y) / 2) * 119, n: llBlobs().length };
   });
-  // ball centre a few cm below the lens, 0.45 m out: below the crosshair, about where the projection says
-  const ok = Math.abs(blob.tx - blob.ex) < 3 && Math.abs(blob.ty - blob.ey) < 3 && blob.ty < 0 && blob.ta > 0.3;
+  // ball centre a few cm below the lens, 0.45 m out: below the crosshair, about where the projection says. A random
+  // practice POLLEN touching it in the image merges into one blob (its centroid moves), so: the projected centre is
+  // inside the blob's box, and either the centroid agrees or the box is bigger than one ball
+  const inBox = blob.px >= blob.x0 - 1 && blob.px <= blob.x1 + 1 && blob.py >= blob.y0 - 1 && blob.py <= blob.y1 + 1;
+  const ok = inBox && blob.ta > 0.3 && blob.ey < 0 && (Math.abs(blob.tx - blob.ex) < 3 && Math.abs(blob.ty - blob.ey) < 3 || blob.area > 900);
   if (!ok) {
     await shot('27c-limelight-fail');
     await page.keyboard.press('Escape');
