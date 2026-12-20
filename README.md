@@ -7,6 +7,12 @@
 
 ---
 
+## New in v2.4.2
+
+- Live Test: a printed intake bar that pivots on a shaft and lies flat against the channel its shaft turns in now
+  swings freely (it was held still as if glued to the channel). Two side bars on one pivot line tied by a cross
+  shaft swing together as one piece.
+
 ## New in v2.4.1
 
 - The **goBILDA battery mount** now carries goBILDA's own model of the 12V 3000mAh NiMH nested battery

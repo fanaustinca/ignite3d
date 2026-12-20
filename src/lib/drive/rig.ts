@@ -666,20 +666,78 @@ export function buildRig(instances: PlacedInstance[], catalog: Record<string, Ca
             }
         }
       }
-      return Math.max(viaHoles.size, viaFace.size);
+      return { n: Math.max(viaHoles.size, viaFace.size), holes: viaHoles.size };
+    };
+    // joined to it only through a chain of joints (bar → bearing → pivot shaft → bearing → channel): turning, not held
+    const jointLinked = (i: number, j: number) => {
+      const goal = rigid.find(j);
+      const seen = new Set([rigid.find(i)]);
+      const todo = [rigid.find(i)];
+      while (todo.length) {
+        const g = todo.pop()!;
+        for (const e of revolute) {
+          const x = rigid.find(e.a), y = rigid.find(e.b);
+          const o = x === g ? y : y === g ? x : -1;
+          if (o < 0 || seen.has(o)) continue;
+          if (o === goal) return true;
+          seen.add(o);
+          todo.push(o);
+        }
+      }
+      return false;
     };
     nodes.forEach((n, i) => {
       if (hw[i] || !(n.rp.part.isCustom || n.rp.part.splitOf?.piece === 'base')) return;
       const near = n.box.clone().expandByScalar(SEAT_GAP + 0.5);
-      let best = -1, bestCount = 0;
+      let best = -1, bestCount = 0, bestHoles = 0;
       nodes.forEach((o, j) => {
         if (j === i || hw[j] || rigid.find(j) === rigid.find(i) || (roundish(j) && !o.rp.part.splitOf) || isShaft(o.rp.part) || bearingLike(j) || isMotor(o.rp.part) || !o.box.intersectsBox(near)) return;
         const c = seats(i, j);
-        if (c >= 3 && c > bestCount) (bestCount = c), (best = j);
+        if (c.n >= 3 && c.n > bestCount) (bestCount = c.n), (bestHoles = c.holes), (best = j);
       });
       if (best < 0 || weldsJoint(i, best)) return;
+      // a printed arm whose own holes don't line up with any screw holes there (only its bearing / pivot holes), lying
+      // against the plate its pivot shaft turns in: it rubs on that plate as it swings (a passive intake bar)
+      if (bestHoles < 3 && !nodes[best].rp.part.splitOf && jointLinked(i, best)) return;
       rigid.union(i, best, 'sits flat on');
     });
+  }
+
+  // ---- 3c. two arms swinging on one pivot line, tied by a cross shaft through both (an intake's two side bars with a
+  // bar or roller shaft across their far ends): neither can turn without the other, they are one piece
+  {
+    const sameLine = (a: { o: Vector3; d: Vector3 }, b: { o: Vector3; d: Vector3 }) => {
+      if (Math.abs(a.d.dot(b.d)) < 0.999) return false;
+      const off = b.o.clone().sub(a.o);
+      return off.addScaledVector(a.d, -off.dot(a.d)).length() < 1;
+    };
+    for (let pass = 0; pass < 3; pass++) {
+      let merged = false;
+      // per group: its joints (the group on the other side, and the joint's line)
+      const joints = new Map<number, { other: number; o: Vector3; d: Vector3 }[]>();
+      for (const e of revolute) {
+        const x = rigid.find(e.a), y = rigid.find(e.b);
+        if (x === y) continue;
+        for (const [g, o] of [[x, y], [y, x]] as const) {
+          if (!joints.has(g)) joints.set(g, []);
+          joints.get(g)!.push({ other: o, o: e.o, d: e.d });
+        }
+      }
+      const gs = [...joints.keys()];
+      for (let u = 0; u < gs.length && !merged; u++)
+        for (let v = u + 1; v < gs.length && !merged; v++) {
+          const A = joints.get(gs[u])!, B = joints.get(gs[v])!;
+          if (A.some((j) => j.other === gs[v])) continue; // jointed to each other directly
+          // a shaft both turn on (same line), and a second line, parallel and apart, that both also pivot on
+          const tie = A.find((ja) => B.some((jb) => jb.other === ja.other && sameLine(ja, jb)));
+          if (!tie) continue;
+          const pivot = A.find((ja) => !sameLine(ja, tie) && Math.abs(ja.d.dot(tie.d)) > 0.999 && B.some((jb) => sameLine(ja, jb)));
+          if (!pivot) continue;
+          rigid.union(gs[u], gs[v], 'tied by a cross shaft');
+          merged = true;
+        }
+      if (!merged) break;
+    }
   }
 
   // ---- 4. tolerance: parts that touch nothing ride along with what their box overlaps most (else the heaviest body)

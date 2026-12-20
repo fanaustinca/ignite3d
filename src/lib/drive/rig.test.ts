@@ -1605,3 +1605,47 @@ describe.skipIf(!real)('autonomous builder', () => {
     expect(j).toContain('turretTo(45.0)');
   });
 });
+
+// ---------------------------------------------------------------- printed intake bars (user report, robot 403529)
+describe.skipIf(!real)('passive intake bars on a pivot shaft, a cross shaft through their far ends', () => {
+  // two printed bars (only 14 mm bearing holes, 224 mm apart) lying flat against the outside of two 7-hole channels,
+  // each on a short REX shaft turning in bearings in its channel; a 432 mm shaft across their far ends
+  const BAR: CatalogPart = {
+    sku: '9000-1138-0001', name: 'Intake Bars 1.0', category: 'Custom', isCustom: true, dimensions: [248.96, 24.99, 5], massGrams: 25, priceUsd: 0,
+    bounds: [[-124.478, -12.496, -2.5], [124.478, 12.496, 2.5]],
+    snapPoints: ([[112, 'c1'], [-112, 'c2']] as const).flatMap(([x, h]) => [1, -1].map((s) => ({ id: `${h}${s > 0 ? 'a' : 'b'}`, type: 'bearing_14mm', position: [x, 0, 1.5 * s], normal: [0, 0, s], depth: 3, holeId: h }) as SnapPoint)),
+  };
+  const R = (q: number[]) => q as [number, number, number, number];
+  const at = (id: string, sku: string, position: [number, number, number], q: number[]): PlacedInstance => ({ instanceId: id, sku, position, quaternion: R(q), hidden: false, ghosted: false });
+  const h = Math.SQRT1_2;
+  const list = (): PlacedInstance[] => [
+    at('CH1', '1120-0007-0192', [-200, 144, 352], [0, 0, h, h]),
+    at('CH2', '1120-0007-0192', [-200, 144, 40], [0, 0, h, h]),
+    at('BAR1', BAR.sku, [-88, 168, 67], [0, 0, 0, 1]),
+    at('BAR2', BAR.sku, [-88, 168, 325], [0, 0, 0, 1]),
+    at('b1', '1611-0514-4008', [-200, 168, 69], [h, 0, 0, h]),
+    at('b2', '1611-0514-4008', [-200, 168, 61], [-h, 0, 0, h]),
+    at('b3', '1611-0514-4008', [-200, 168, 19], [0, h, h, 0]),
+    at('S1', '2106-4008-0640', [-200, 168, 42], [0.707099, 0.003338, 0.003338, 0.707099]),
+    at('CROSS', '2106-4008-4320', [24, 168, 210], [0.5, 0.5, 0.5, 0.5]),
+    at('b4', '1611-0514-4008', [24, 168, 69], [h, 0, 0, h]),
+    at('b5', '1611-0514-4008', [24, 168, 323], [0, h, -h, 0]),
+    at('b6', '1611-0514-4008', [-200, 168, 323], [0, h, -h, 0]),
+    at('b7', '1611-0514-4008', [-200, 168, 373], [0, h, -h, 0]),
+    at('b8', '1611-0514-4008', [-200, 168, 331], [h, 0, 0, h]),
+    at('S2', '2106-4008-0640', [-200, 168, 350], [-0.003338, -0.707099, 0.707099, 0.003338]),
+    // the two channels are one frame (on the robot: bolted to its chassis)
+    { ...at('TIE', 'ZT-100', [-200, 120, 196], [0, 0, 0, 1]), tie: { a: ['CH1', ''], b: ['CH2', ''] } },
+  ];
+  it('swing together as one free pivot (not held flat against the channels)', () => {
+    const c = { ...cat, [BAR.sku]: BAR };
+    const rig = buildRig(list(), c);
+    const bodyOf = (id: string) => rig.bodies.find((b) => b.parts.some((p) => p.instanceId === id))!;
+    const bar = bodyOf('BAR1');
+    expect(bar.id, 'both bars are one piece (the cross shaft ties them)').toBe(bodyOf('BAR2').id);
+    expect(bar.id).not.toBe(bodyOf('CH2').id);
+    expect(bar.passive, rig.notes.join(' | ')).toBe(true);
+    expect(Math.abs(bar.axis!.z)).toBeCloseTo(1, 3);
+    expect(bar.pivot!.x).toBeCloseTo(-200, 0);
+  });
+});
